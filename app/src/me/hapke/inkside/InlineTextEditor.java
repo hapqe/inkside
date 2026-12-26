@@ -67,10 +67,24 @@ final class InlineTextEditor {
     }
 
     void begin(String id) {
+        begin(id, true);
+    }
+
+    /** {@code keyboard} false: the box opens for dictation, and the keyboard stays down. */
+    void begin(String id, boolean keyboard) {
         CanvasTextField tf = canvas.findTextField(id);
         if (tf == null) return;
         if (isActive()) {
-            if (id.equals(fieldId)) return;
+            if (id.equals(fieldId)) {
+                // Already open (e.g. its keyboard did not come up, or was swiped away):
+                // asking again for the keyboard must bring it, not do nothing.
+                if (keyboard) {
+                    input.setShowSoftInputOnFocus(true);
+                    input.requestFocus();
+                    showKeyboard(input);
+                }
+                return;
+            }
             dismiss(true);
         }
 
@@ -79,9 +93,12 @@ final class InlineTextEditor {
 
         fieldId = id;
         lastTextPx = -1f;
+        cursorScale = -1f;
         canvas.setEditingTextField(id);
 
         input = new EditText(context);
+        // Its cursor follows the field's text colour (refreshCursor), not the guard's primary.
+        ThemeGuard.ownColors(input);
         // The overlay must be invisible: the canvas text it replaces has no chrome.
         input.setBackground(null);
         input.setPadding(0, 0, 0, 0);
@@ -123,10 +140,71 @@ final class InlineTextEditor {
         parent.addView(input, lp);
         reposition();
 
+        if (!keyboard) input.setShowSoftInputOnFocus(false);
         input.requestFocus();
+        if (keyboard) {
+            showKeyboard(input);
+        } else {
+            // A tap into the box afterwards brings the keyboard as usual.
+            final EditText box = input;
+            box.post(() -> box.setShowSoftInputOnFocus(true));
+        }
+    }
+
+    /**
+     * Brings the keyboard up for the box.
+     *
+     * <p>Asking right after {@code addView} + {@code requestFocus} is not enough: the
+     * input method does not serve the brand-new EditText yet and drops the request
+     * ("Ignoring showSoftInput() as view is not served"), and a box drawn with the text
+     * tool also follows a hideSoftInput from the tool switch. So ask now, again once the
+     * box is laid out and focused, and once more a little later if it is still down.
+     * The user asked for typing (setting "Keyboard", or the edit button), so the request
+     * is explicit, not SHOW_IMPLICIT, which keyboards may ignore.
+     */
+    private void showKeyboard(EditText box) {
+        requestKeyboard(box);
+        box.post(() -> requestKeyboard(box));
+        box.postDelayed(() -> {
+            if (!keyboardVisible(box)) requestKeyboard(box);
+        }, 250L);
+    }
+
+    private void requestKeyboard(EditText box) {
+        if (box != input || !box.isAttachedToWindow()) return;  // closed meanwhile
+        if (!box.hasFocus()) box.requestFocus();
         InputMethodManager imm =
                 (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+        if (imm != null) imm.showSoftInput(box, 0);
+        android.view.WindowInsetsController wic = box.getWindowInsetsController();
+        if (wic != null) wic.show(android.view.WindowInsets.Type.ime());
+    }
+
+    private static boolean keyboardVisible(View v) {
+        android.view.WindowInsets wi = v.getRootWindowInsets();
+        return wi != null && wi.isVisible(android.view.WindowInsets.Type.ime());
+    }
+
+    private float cursorScale = -1f;
+    private int cursorColor;
+
+    /**
+     * The editor is laid out at world size and scaled by the zoom, and the stock cursor
+     * (2dp) was scaled with it: several times too thick zoomed in. This one is sized
+     * against the zoom, so it stays a thin line on screen.
+     */
+    private void applyCursor(float scale) {
+        if (input == null) return;
+        int color = input.getCurrentTextColor();
+        if (cursorScale > 0f && Math.abs(scale - cursorScale) < cursorScale * 0.02f && color == cursorColor) return;
+        cursorScale = scale;
+        cursorColor = color;
+        float density = context.getResources().getDisplayMetrics().density;
+        int w = Math.max(1, Math.round(1.25f * density / Math.max(0.05f, scale)));
+        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
+        d.setColor(color);
+        d.setSize(w, w);
+        input.setTextCursorDrawable(d);
     }
 
     /** Re-reads the field's style, for when it changes while the editor is open. */
@@ -136,6 +214,7 @@ final class InlineTextEditor {
         if (tf == null) return;
         applyStyle(tf);
         lastTextPx = -1f;
+        cursorScale = -1f;
         reposition();
     }
 
@@ -147,6 +226,9 @@ final class InlineTextEditor {
         else base = Typeface.SANS_SERIF;
         input.setTypeface(Typeface.create(base, tf.typefaceStyle));
         input.setTextColor(tf.color);
+        // Same faint hint the canvas draws for an empty box, so opening one changes nothing.
+        input.setHint(CanvasTextField.PLACEHOLDER);
+        input.setHintTextColor((tf.color & 0x00FFFFFF) | 0x66000000);
         // Must mirror CanvasTextField.ensureLayout, or the committed text reflows.
         input.setIncludeFontPadding(false);
         input.setLineSpacing(0f, 1.15f);
@@ -184,6 +266,7 @@ final class InlineTextEditor {
         input.setPivotY(0f);
         input.setScaleX(scale);
         input.setScaleY(scale);
+        applyCursor(scale);
 
         int left = Math.round(r.left + padX);
         int top = Math.round(r.top + padY);

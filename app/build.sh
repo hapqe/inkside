@@ -82,6 +82,17 @@ fi
     -A assets "${LIB_ASSETS[@]}" \
     --java "$OUT/gen"
 
+echo "== theme lint"
+# Every colour from the app theme: fails on a new hard-coded or system colour, a stock widget,
+# or a window ThemeGuard does not watch (tests/theme_lint.py). THEME_LINT=0 skips it.
+if [ "${THEME_LINT:-1}" != 0 ]; then
+    if command -v python3 > /dev/null; then
+        python3 tests/theme_lint.py
+    else
+        echo "python3 not found: theme lint skipped"
+    fi
+fi
+
 echo "== javac"
 find src "$OUT/gen" -name '*.java' | sort > "$OUT/sources.txt"
 "$JAVA_BIN/javac" --release 11 -cp "$PLATFORM:$LIB_CP" \

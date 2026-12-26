@@ -24,6 +24,16 @@ final class OverflowMenu {
     private final MainActivity act;
 
     private FrameLayout overflowOverlay;
+    /** Opens the list the shown submenu came from; null for a menu that is no submenu. */
+    private Runnable submenuParent;
+
+    /** Android back in a submenu: up to the list it came from, as its own back row does. */
+    boolean backFromSubmenu(View overlay) {
+        Runnable up = submenuParent;
+        if (up == null || overlay != overflowOverlay) return false;
+        up.run();
+        return true;
+    }
 
     OverflowMenu(MainActivity act) {
         this.act = act;
@@ -32,6 +42,7 @@ final class OverflowMenu {
     void dismissOverflowMenu() {
         final FrameLayout overlay = overflowOverlay;
         overflowOverlay = null;
+        submenuParent = null;
         if (overlay == null || act.rootLayout == null) return;
         overlay.setClickable(false);
         overlay.setOnClickListener(null);
@@ -58,11 +69,10 @@ final class OverflowMenu {
         menu.setOrientation(LinearLayout.VERTICAL);
         menu.setPadding(0, act.dp(MainActivity.SPACE_SM), 0, act.dp(MainActivity.SPACE_SM));
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(act.dp(16));
-        // Same surface + hairline as the tool pills and the settings card, but opaque:
-        // the pills' slight translucency let ink show through a list of text.
-        bg.setColor(act.M3_SURFACE_CONTAINER_HIGH | 0xFF000000);
-        bg.setStroke(act.dp(1), (act.M3_OUTLINE_VARIANT & 0x00FFFFFF) | 0x55000000);
+        bg.setCornerRadius(act.dp(18));
+        // The same card as M3Menu's: every menu in the app is one kind of thing.
+        bg.setColor(act.M3_SURFACE_CONTAINER_HIGHEST | 0xFF000000);
+        bg.setStroke(Math.max(1, act.dp(1) / 2), (act.M3_OUTLINE_VARIANT & 0x00FFFFFF) | 0x66000000);
         menu.setBackground(bg);
         SketchStyle.elevate(menu, 8);
         menu.setClickable(true);
@@ -77,7 +87,7 @@ final class OverflowMenu {
         menu.setTranslationY(-act.dp(10));
         menu.setPivotY(0f);
         menu.setScaleX(0.96f);
-        menu.setScaleY(0.86f);
+        menu.setScaleY(0.92f);
         menu.animate()
                 .alpha(1f)
                 .translationY(0f)
@@ -86,13 +96,12 @@ final class OverflowMenu {
                 .setDuration(Motion.ENTER_MS)
                 .setInterpolator(Motion.LAND)
                 .start();
-        // Rows follow the surface down, one after another.
-        if (menu instanceof ViewGroup) Motion.stagger((ViewGroup) menu, 40L, -6f);
     }
 
     /** Small dropdown under the three-dot button. */
     void showOverflowMenu() {
-        showOverflowMenu(act.settingsButton, false);
+        showOverflowMenu(act.phoneToolMenu != null
+                ? act.phoneToolMenu.anchorFor(act.settingsButton) : act.settingsButton, false);
     }
 
     /**
@@ -110,13 +119,50 @@ final class OverflowMenu {
 
         LinearLayout menu = buildDropdownMenu();
         menu.setPadding(act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD));
+        boolean fileOpen = !library && !act.editorCollapsed && act.editorPanel != null
+                && act.scriptEditorPath != null;
+        if (fileOpen) {
+            // A file is the document on screen: its name, and on a phone the tools the bar has
+            // no room for. The PDF's Document menu is for when the PDF is back.
+            TextView name = new TextView(act);
+            name.setText(DocSwitcherView.title(act.scriptEditorPath));
+            name.setTextColor(act.M3_ON_SURFACE_VARIANT);
+            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            name.setPadding(act.dp(16), act.dp(MainActivity.SPACE_MD), act.dp(16), act.dp(MainActivity.SPACE_MD));
+            menu.addView(name, MainActivity.matchWrap());
+            if (act.compactScreen() && act.codeEditor.sourceShown()) {
+                addOverflowRow(menu, overflowItem(R.drawable.ic_visibility,
+                        act.editorViewOnly ? "Edit" : "View only", () -> {
+                    dismissOverflowMenu();
+                    act.codeEditor.toggleViewOnly();
+                }));
+                addOverflowRow(menu, overflowItem(R.drawable.ic_play, "Run", () -> {
+                    dismissOverflowMenu();
+                    act.codeEditor.runOpenFile();
+                }));
+            }
+            addMenuDivider(menu);
+        }
         if (!library) {
             addOverflowRow(menu, overflowItem(R.drawable.ic_folder_open, "All Projects", () -> {
                 dismissOverflowMenu();
                 act.projects.showAllProjects();
             }));
-            addOverflowRow(menu, submenuItem(R.drawable.ic_pages, "Document",
-                    () -> showDocumentMenu(anchor)));
+            if (!fileOpen) {
+                addOverflowRow(menu, submenuItem(R.drawable.ic_pages, "Document",
+                        () -> showDocumentMenu(anchor)));
+            }
+        }
+        // The agent explains at this page: speaking, writing and drawing, with a pointer.
+        if (!library && !fileOpen && act.professor.available()) {
+            addOverflowRow(menu, overflowItem(R.drawable.ic_professor,
+                    act.professor.isActive() ? "End Professor mode" : "Professor mode", () -> {
+                dismissOverflowMenu();
+                if (act.professor.isActive()) act.professor.end();
+                else act.professor.start();
+            }));
         }
         addOverflowRow(menu, submenuItem(R.drawable.ic_lightbulb, "Learning",
                 () -> showLearningMenu(anchor, library)));
@@ -132,7 +178,7 @@ final class OverflowMenu {
         }));
         final PairedHosts.Host linked = PairedHosts.remote(act);
         addOverflowRow(menu, overflowItem(R.drawable.ic_link,
-                linked == null ? "Connect a computer" : "Remote: " + linked.name, () -> {
+                linked == null ? "Connect a computer" : "Computer: " + linked.name, () -> {
             dismissOverflowMenu();
             act.computers.showRemoteMenu();
         }));
@@ -146,10 +192,14 @@ final class OverflowMenu {
         removeOverlayNow();
         LinearLayout menu = buildDropdownMenu();
         menu.setPadding(act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD));
-        addOverflowRow(menu, overflowItem(R.drawable.ic_chevron_left, title, () -> {
+        Runnable up = () -> {
             removeOverlayNow();
             showOverflowMenu(anchor, library);
-        }));
+        };
+        submenuParent = up;
+        View back = overflowItem(R.drawable.ic_chevron_left, title, up);
+        back.setContentDescription("Back from " + title);
+        addOverflowRow(menu, back);
         addMenuDivider(menu);
         return menu;
     }
@@ -176,24 +226,29 @@ final class OverflowMenu {
                 dismissOverflowMenu();
                 act.pdfExport.exportCurrentPdf();
             }));
+            if (act.neoPen.available()) {
+                addOverflowRow(menu, overflowItem(R.drawable.ic_ink, "Print for NeoPen", () -> {
+                    dismissOverflowMenu();
+                    act.neoPen.printExisting(act.canvas.getDocumentPath());
+                }));
+            }
+            // Every copy of this document's handwriting that was kept when something replaced it.
+            addOverflowRow(menu, overflowItem(R.drawable.ic_history, "Earlier versions", () -> {
+                dismissOverflowMenu();
+                InkVersions.show(act);
+            }));
         }
         showDropdownUnder(anchor, menu);
     }
 
     /**
-     * ⋮ → Learning: checking your work, what to study next (across every project),
+     * ⋮ → Learning: what to study next (across every project),
      * progress, the weekly goal and the study week.
      */
     private void showLearningMenu(View anchor, boolean library) {
         if (act.rootLayout == null || anchor == null) return;
         LinearLayout menu = openSubmenu(anchor, library, "Learning");
         boolean host = act.aiEnabled && act.computers.hasHost();
-        if (host && !library && act.canvas != null && act.canvas.hasDocument()) {
-            addOverflowRow(menu, overflowItem(R.drawable.ic_check_circle, "Check my work", () -> {
-                dismissOverflowMenu();
-                act.conversations.checkMyWork();
-            }));
-        }
         if (host) {
             addOverflowRow(menu, overflowItem(R.drawable.ic_bolt, "What to do next", () -> {
                 dismissOverflowMenu();
@@ -244,6 +299,7 @@ final class OverflowMenu {
     private void removeOverlayNow() {
         FrameLayout overlay = overflowOverlay;
         overflowOverlay = null;
+        submenuParent = null;
         if (overlay != null && act.rootLayout != null) act.rootLayout.removeView(overlay);
     }
 
@@ -271,6 +327,7 @@ final class OverflowMenu {
         // Right-align to the button so the menu never runs off the edge.
         lp.leftMargin = Math.max(act.dp(MainActivity.SPACE_SM),
                 loc[0] - rootLoc[0] + anchor.getWidth() - act.dp(OVERFLOW_MENU_W));
+        aboveIfNoRoom(anchor, loc[1] - rootLoc[1], menu, act.dp(OVERFLOW_MENU_W), lp);
         overlay.addView(menu, lp);
         // Above the floating chat, which otherwise sat over the menu's rows.
         act.liftPanel(overlay);
@@ -281,6 +338,23 @@ final class OverflowMenu {
     }
 
     private static final int OVERFLOW_MENU_W = 244;
+
+    /**
+     * A menu that would run off the bottom opens above its button instead (the phone's floating
+     * tools button sits at the bottom of the screen).
+     */
+    private void aboveIfNoRoom(View anchor, int anchorTop, View menu, int menuW, FrameLayout.LayoutParams lp) {
+        int rootH = act.rootLayout.getHeight();
+        if (rootH <= 0) return;
+        menu.measure(View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int h = menu.getMeasuredHeight();
+        int gap = act.dp(MainActivity.SPACE_SM);
+        if (lp.topMargin + h <= rootH - gap) return;
+        lp.topMargin = Math.max(act.statusBarHeight() + gap, anchorTop - gap - h);
+        // Taller than the room above: it scrolls (its own scroll view) instead of running off.
+        if (lp.topMargin + h > anchorTop - gap) lp.height = Math.max(act.dp(120), anchorTop - gap - lp.topMargin);
+    }
 
     /** The selection bar's ⋮: layer, flip and presentation visibility of the selection. */
     void showSelectionMenu(View anchor) {
@@ -304,21 +378,41 @@ final class OverflowMenu {
             dismissOverflowMenu();
             if (canvas.moveSelectionToLayer(false)) act.persistence.scheduleSave();
         }));
+        final int[] look = canvas.selectionShapeLook();
+        if (look != null) {
+            // A shape stays editable: another shape in the same frame, its fill, its line.
+            addOverflowRow(menu, overflowItem(R.drawable.ic_shapes, "Change shape", () -> {
+                dismissOverflowMenu();
+                act.penTools.showShapePicker(look[0], act.M3_ON_SURFACE, look[1], kind -> {
+                    if (canvas.setSelectionShapeKind(kind)) act.persistence.scheduleSave();
+                });
+            }));
+            addOverflowRow(menu, overflowItem(R.drawable.ic_format_color_fill, "Fill", () -> {
+                dismissOverflowMenu();
+                act.penTools.showShapeColorPicker("Fill", look[1], color -> {
+                    if (canvas.setSelectionShapeFill(color)) act.persistence.scheduleSave();
+                });
+            }));
+            addOverflowRow(menu, overflowItem(R.drawable.ic_line_style, "Line style", () -> {
+                dismissOverflowMenu();
+                showShapeLineDialog(canvas, look[2]);
+            }));
+        }
         if (canvas.selectionHasThickness()) {
             addOverflowRow(menu, overflowItem(R.drawable.ic_tune, "Thickness", () -> {
                 dismissOverflowMenu();
                 showThicknessDialog(canvas);
             }));
         }
-        if (act.aiEnabled && act.computers.hasHost()) {
-            addOverflowRow(menu, overflowItem(R.drawable.ic_check_circle, "Check this", () -> {
-                dismissOverflowMenu();
-                act.conversations.checkMyWork();
-            }));
-        }
         addOverflowRow(menu, overflowItem(R.drawable.ic_sticker, "Save as sticker", () -> {
             dismissOverflowMenu();
             act.stickers.saveSelection();
+        }));
+        addOverflowRow(menu, overflowItem(R.drawable.ic_star, "Add to quick favorites", () -> {
+            dismissOverflowMenu();
+            String sid = act.stickers.storeSelection(false);
+            // Opens the Quick favorites menu on the new entry, to place it on the ring.
+            if (sid != null) FavoritesStore.get(act).setFavorite(FavoritesStore.stickerId(sid), true);
         }));
         if (canvas.selectionHasInkOrImages()) {
             addOverflowRow(menu, overflowItem(R.drawable.ic_flip_horizontal, "Flip horizontal", () -> {
@@ -379,6 +473,18 @@ final class OverflowMenu {
     }
 
     private static final int SELECTION_MENU_W = 244;
+
+    /** The selected shapes' border: solid, dashed, dotted…; applied as it is tapped. */
+    private void showShapeLineDialog(CodeCanvasView canvas, int current) {
+        View row = act.settingsPanel.optionsSegmentRow(PenTools.LINE_SHORT, current, i -> {
+            if (canvas.setSelectionShapeDash(i)) act.persistence.scheduleSave();
+        });
+        new M3Dialog.Builder(act)
+                .setTitle("Line style")
+                .setView(row)
+                .setPositiveButton("Done", null)
+                .show();
+    }
 
     /** A slider for the selection's line width, previewed on the page as it moves. */
     private void showThicknessDialog(CodeCanvasView canvas) {
@@ -450,13 +556,28 @@ final class OverflowMenu {
 
         LinearLayout menu = buildDropdownMenu();
         menu.setPadding(act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD));
+        // The chat's model and effort, as on the composer chip (shown where the chip is).
+        if (act.modelChoice != null && act.aiEnabled && act.computers.hasHost() && !act.modelChoice.fixed) {
+            act.modelChoice.ensureCatalog();
+            ChatSession chat = act.conversations.findChat(act.activeChatId);
+            addOverflowRow(menu, overflowItem(R.drawable.ic_model,
+                    "Model: " + act.modelChoice.describeChat(chat), () -> {
+                dismissOverflowMenu();
+                act.modelChoice.showChatMenu(anchor, act.conversations.findChat(act.activeChatId));
+            }));
+            addMenuDivider(menu);
+        }
         addOverflowRow(menu, overflowItem(R.drawable.ic_upload, "Upload file", () -> {
             dismissOverflowMenu();
-            act.conversations.openAttachmentPicker(act.attachRoleMode, false);
+            act.conversations.openAttachmentPicker(act.attachRoleMode);
         }));
-        addOverflowRow(menu, overflowItem(R.drawable.ic_pdf, "Upload document", () -> {
+        addOverflowRow(menu, overflowItem(R.drawable.ic_photo_camera, "Camera", () -> {
             dismissOverflowMenu();
-            act.conversations.openAttachmentPicker(act.attachRoleMode, true);
+            act.photos.camera(PhotoPicker.toChat(act.attachRoleMode));
+        }));
+        addOverflowRow(menu, overflowItem(R.drawable.ic_image, "Gallery", () -> {
+            dismissOverflowMenu();
+            act.photos.gallery(PhotoPicker.toChat(act.attachRoleMode), true);
         }));
         addMenuDivider(menu);
         // Toggles, not actions: they stay as set (the menu stays open) and shape what is
@@ -482,6 +603,20 @@ final class OverflowMenu {
             act.visualizeMode = on;
             act.conversations.refreshAttachButton();
         }));
+        // Voice mode for this chat (the Quick chat has its own): replies read aloud.
+        if (act.aiEnabled && act.computers.hasHost()) {
+            addOverflowRow(menu, toggleItem(R.drawable.ic_volume_up, "Voice mode",
+                    VoiceMode.get(act).isOn(false), (sw, on) -> VoiceMode.get(act).setOn(false, on, act.bridge)));
+            // Brief replies (one switch for the device; the Quick chat's header has it too).
+            addOverflowRow(menu, toggleItem(R.drawable.ic_short_text, "Short answers",
+                    ShortAnswers.isOn(act), (sw, on) -> ShortAnswers.setOn(act, on)));
+            // Which microphone dictation records with: this device's or one the phone lends.
+            addOverflowRow(menu, overflowItem(R.drawable.ic_mic, "Microphone: " + act.dictation.micLabel(), () -> {
+                dismissOverflowMenu();
+                act.dictation.showMicMenu(act.chatMicButton != null && act.chatMicButton.isShown()
+                        ? act.chatMicButton : anchor);
+            }));
+        }
 
         int[] loc = new int[2];
         anchor.getLocationInWindow(loc);
@@ -544,6 +679,21 @@ final class OverflowMenu {
         act.recentDocs.add(0, path);
         while (act.recentDocs.size() > MainActivity.RECENT_DOCS_MAX) act.recentDocs.remove(act.recentDocs.size() - 1);
         syncQuickSwitchButton();
+        act.shortcuts.scheduleUpdate();
+    }
+
+    /**
+     * A file opened in place (code, Markdown, a visualization) is a document like a PDF: it
+     * goes into the same recents, so the quick switcher and the three-finger switcher list it.
+     * Only the list: study sessions and a project's "last document" stay with the PDFs.
+     */
+    void noteRecentFile(String path) {
+        if (path == null || path.isEmpty()) return;
+        act.recentDocs.remove(path);
+        act.recentDocs.add(0, path);
+        while (act.recentDocs.size() > MainActivity.RECENT_DOCS_MAX) act.recentDocs.remove(act.recentDocs.size() - 1);
+        syncQuickSwitchButton();
+        act.persistence.scheduleSave();
     }
 
     /**
@@ -551,19 +701,31 @@ final class OverflowMenu {
      * back and forth between two documents.
      */
     void openLastDocument() {
-        String current = act.canvas != null ? act.canvas.getDocumentPath() : "";
+        String last = lastDocument(false);
+        if (last != null) act.openRecent(last);
+        else act.snackbar("No other document opened yet", false);
+    }
+
+    /** The most recently opened PDF other than the one on screen, or null. */
+    String lastDocument() {
+        return lastDocument(true);
+    }
+
+    /** The most recently opened document (a PDF, or with {@code pdfOnly} false any file) other than the one on screen. */
+    String lastDocument(boolean pdfOnly) {
+        String current = act.currentDocumentPath();
         for (String p : new java.util.ArrayList<>(act.recentDocs)) {
-            if (p != null && !p.isEmpty() && !p.equals(current)) {
-                act.documents.openPdfDocument(p);
-                return;
+            if (p != null && !p.isEmpty() && !p.equals(current)
+                    && (!pdfOnly || p.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf"))) {
+                return p;
             }
         }
-        act.snackbar("No other document opened yet", false);
+        return null;
     }
 
     /** True when there is somewhere else to go. */
     private boolean hasOtherRecentDoc() {
-        String current = act.canvas != null ? act.canvas.getDocumentPath() : "";
+        String current = act.currentDocumentPath();
         for (String p : act.recentDocs) {
             if (p != null && !p.isEmpty() && !p.equals(current)) return true;
         }
@@ -579,7 +741,7 @@ final class OverflowMenu {
     void showRecentDocsMenu() {
         if (act.rootLayout == null || act.quickSwitchButton == null) return;
         if (overflowOverlay != null) dismissOverflowMenu();
-        String current = act.canvas != null ? act.canvas.getDocumentPath() : "";
+        String current = act.currentDocumentPath();
 
         FrameLayout overlay = new FrameLayout(act);
         overlay.setClickable(true);
@@ -597,7 +759,7 @@ final class OverflowMenu {
             boolean open = target.equals(current);
             View row = recentDocRow(target, open, () -> {
                 dismissOverflowMenu();
-                if (!open) act.documents.openPdfDocument(target);
+                if (!open) act.openRecent(target);
             });
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -627,15 +789,24 @@ final class OverflowMenu {
             }
         }
 
+        View anchor = act.phoneToolMenu != null
+                ? act.phoneToolMenu.anchorFor(act.quickSwitchButton) : act.quickSwitchButton;
         int[] loc = new int[2];
-        act.quickSwitchButton.getLocationInWindow(loc);
+        anchor.getLocationInWindow(loc);
         int[] rootLoc = new int[2];
         act.rootLayout.getLocationInWindow(rootLoc);
+        int menuW = act.cardWidth(320);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                act.cardWidth(320), ViewGroup.LayoutParams.WRAP_CONTENT);
+                menuW, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.topMargin = loc[1] - rootLoc[1] + act.quickSwitchButton.getHeight() + act.dp(MainActivity.SPACE_SM);
+        lp.topMargin = loc[1] - rootLoc[1] + anchor.getHeight() + act.dp(MainActivity.SPACE_SM);
         lp.leftMargin = Math.max(act.dp(MainActivity.SPACE_SM), loc[0] - rootLoc[0] - act.dp(100));
+        if (anchor != act.quickSwitchButton) {
+            // The phone's floating button, bottom right: right-aligned to it, above it.
+            lp.leftMargin = Math.max(act.dp(MainActivity.SPACE_SM),
+                    loc[0] - rootLoc[0] + anchor.getWidth() - menuW);
+        }
+        aboveIfNoRoom(anchor, loc[1] - rootLoc[1], menu, menuW, lp);
         overlay.addView(menu, lp);
         // Above the floating chat, which otherwise sat over the menu's rows.
         act.liftPanel(overlay);
@@ -675,7 +846,7 @@ final class OverflowMenu {
         }
 
         ImageView icon = new ImageView(act);
-        icon.setImageResource(R.drawable.ic_pdf);
+        icon.setImageResource(DocSwitcherView.iconFor(path));
         icon.setColorFilter(new PorterDuffColorFilter(
                 open ? act.M3_PRIMARY : act.M3_ON_SURFACE_VARIANT, PorterDuff.Mode.SRC_IN));
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(act.dp(22), act.dp(22));
@@ -709,13 +880,12 @@ final class OverflowMenu {
         row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         if (open) {
-            TextView badge = new TextView(act);
-            badge.setText("Open");
-            badge.setTextColor(act.M3_PRIMARY);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            // A check, as in every menu that marks the one in use ("Open" read as a button).
+            ImageView badge = new ImageView(act);
+            badge.setImageResource(R.drawable.ic_check);
+            badge.setContentDescription("Open now");
+            badge.setColorFilter(new PorterDuffColorFilter(act.M3_PRIMARY, PorterDuff.Mode.SRC_IN));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(act.dp(20), act.dp(20));
             blp.leftMargin = act.dp(12);
             row.addView(badge, blp);
         }
@@ -738,7 +908,8 @@ final class OverflowMenu {
         String name = path;
         int slash = name.lastIndexOf('/');
         if (slash >= 0 && slash + 1 < name.length()) name = name.substring(slash + 1);
-        if (name.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")) {
+        String low = name.toLowerCase(java.util.Locale.ROOT);
+        if (low.endsWith(".pdf") || low.endsWith(".viz")) {
             name = name.substring(0, name.length() - 4);
         }
         return name;
@@ -761,7 +932,7 @@ final class OverflowMenu {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(act.dp(46));
-        row.setPadding(act.dp(16), act.dp(MainActivity.SPACE_MD), act.dp(16), act.dp(MainActivity.SPACE_MD));
+        row.setPadding(act.dp(12), act.dp(MainActivity.SPACE_MD), act.dp(14), act.dp(MainActivity.SPACE_MD));
         row.setBackground(menuRowRipple());
         row.setClickable(true);
         row.setOnClickListener(v -> onTap.run());
@@ -769,7 +940,7 @@ final class OverflowMenu {
         ImageView icon = new ImageView(act);
         icon.setImageResource(iconRes);
         icon.setColorFilter(new PorterDuffColorFilter(act.M3_ON_SURFACE_VARIANT, PorterDuff.Mode.SRC_IN));
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(act.dp(22), act.dp(22));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(act.dp(20), act.dp(20));
         ilp.rightMargin = act.dp(14);
         row.addView(icon, ilp);
 
@@ -825,10 +996,8 @@ final class OverflowMenu {
         GradientDrawable mask = new GradientDrawable();
         mask.setColor(0xFFFFFFFF);
         mask.setCornerRadius(act.dp(12));
-        android.graphics.drawable.InsetDrawable insetMask =
-                new android.graphics.drawable.InsetDrawable(mask, act.dp(MainActivity.SPACE_XS), 0, act.dp(MainActivity.SPACE_XS), 0);
         return new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf((act.M3_PRIMARY & 0x00FFFFFF) | 0x33000000),
-                null, insetMask);
+                null, mask);
     }
 }

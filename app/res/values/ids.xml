@@ -14,4 +14,10 @@
   <!-- Motion: set on a view whose press scale is managed elsewhere (opt out of the sweep). -->
   <item name="motion_no_press" type="id" />
     <item name="history_fade_target" type="id" />
+  <!-- ThemeGuard: the theme generation a view was last styled in, its styling function,
+       "paints its own colours", and "tinted by the guard". -->
+  <item name="theme_guard_gen" type="id" />
+  <item name="theme_guard_binding" type="id" />
+  <item name="theme_guard_own" type="id" />
+  <item name="theme_guard_tinted" type="id" />
 </resources>

@@ -34,7 +34,9 @@ function cleanAttributes(el) {
     if (keep && name === 'href') keep = tag === 'a' && safeUrl(value, false);
     if (keep && name === 'src') keep = tag === 'img' && safeUrl(value, true);
     if (keep && name === 'type') keep = tag === 'input' && value.toLowerCase() === 'checkbox';
-    if (keep && name === 'style') keep = !/url\s*\(|expression|@import|javascript:|behavior/i.test(value);
+    if (keep && name === 'style') {
+      keep = !/url\s*\(|expression|@import|javascript:|behavior|position\s*:\s*(fixed|sticky|absolute)|z-index/i.test(value);
+    }
     if (!keep) el.removeAttribute(attr.name);
   }
   if (tag === 'input' && el.getAttribute('type') !== 'checkbox') el.remove();

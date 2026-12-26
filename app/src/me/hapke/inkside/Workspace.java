@@ -21,7 +21,15 @@ interface Workspace {
     /** Folders, projects and PDFs, for the All Projects grid. */
     void listLibrary(String path, BridgeClient.Callback<BridgeClient.LibraryListing> cb);
 
-    /** PDFs that are not inside any project. */
+    /**
+     * Folders, projects and PDFs anywhere under {@code under} (the PDFs inside projects too)
+     * whose name contains {@code text}, whatever its case; "" for all of them.
+     */
+    default void findInLibrary(String under, String text, BridgeClient.Callback<List<BridgeClient.LibraryEntry>> cb) {
+        cb.onSuccess(new java.util.ArrayList<>());
+    }
+
+    /** PDFs that are not inside any project, and every file in the Shared project. */
     void listSharedPdfs(BridgeClient.Callback<List<BridgeClient.LibraryEntry>> cb);
 
     /** {project path, display name} of the project holding {@code path}, or {null, null}. */
@@ -79,7 +87,8 @@ interface Workspace {
 
     /**
      * {@code {files:[{path, pageCount, matches:[{page, snippet, start, length, rects}]}],
-     * total, truncated}}; rects are fractions of the page as shown.
+     * total, truncated}}; rects are fractions of the page as shown. Searches one PDF
+     * ({@code relPathOrNull}), the PDFs under a folder ({@code folderOrNull}), or every PDF.
      */
-    void searchPdfs(String query, String relPathOrNull, BridgeClient.Callback<JSONObject> cb);
+    void searchPdfs(String query, String relPathOrNull, String folderOrNull, BridgeClient.Callback<JSONObject> cb);
 }

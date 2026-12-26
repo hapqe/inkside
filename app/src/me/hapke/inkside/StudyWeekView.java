@@ -31,8 +31,8 @@ import java.util.Locale;
  */
 final class StudyWeekView extends View {
     interface Host {
-        /** A block was tapped (or, with null, the empty space: clear the selection). */
-        void onSessionTapped(StudyLog.Session session);
+        /** A day was tapped (its header, a block or the empty space below): 0 is Monday. */
+        void onDayTapped(int day);
 
         /** A horizontal swipe: -1 towards earlier weeks, +1 towards later ones. */
         void onSwipeWeek(int direction);
@@ -42,6 +42,7 @@ final class StudyWeekView extends View {
     private static final int DEFAULT_FROM_HOUR = 7;
     private static final int DEFAULT_TO_HOUR = 22;
     private static final int MIN_SPAN_HOURS = 10;
+    private static final float GUTTER_DP = 54f, PAD_RIGHT_DP = 6f, HEADER_DP = 92f;
 
     /** A session (or the part of it that falls on one day) as a rectangle. */
     private static final class Block {
@@ -99,14 +100,8 @@ final class StudyWeekView extends View {
 
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
-                StudyLog.Session hit = null;
-                for (int i = blocks.size() - 1; i >= 0; i--) {
-                    if (blocks.get(i).rect.contains(e.getX(), e.getY())) {
-                        hit = blocks.get(i).session;
-                        break;
-                    }
-                }
-                StudyWeekView.this.host.onSessionTapped(hit);
+                int day = dayAt(e.getX());
+                if (day >= 0) StudyWeekView.this.host.onDayTapped(day);
                 return true;
             }
 
@@ -123,6 +118,23 @@ final class StudyWeekView extends View {
 
     private float dp(float v) {
         return v * den;
+    }
+
+    /** The day column under {@code x}, or -1 left of the hours or past the edge. */
+    private int dayAt(float x) {
+        float gutter = dp(GUTTER_DP), colW = (getWidth() - gutter - dp(PAD_RIGHT_DP)) / 7f;
+        if (x < gutter || colW <= 0) return -1;
+        int d = (int) ((x - gutter) / colW);
+        return d >= 0 && d < 7 ? d : -1;
+    }
+
+    /**
+     * Each day's studied time as recorded (the gaps {@link StudyLog#range} bridges for
+     * drawing do not count), shown under the date.
+     */
+    void setDayTotals(long[] totals) {
+        for (int i = 0; i < 7; i++) dayMs[i] = totals != null && i < totals.length ? totals[i] : 0L;
+        invalidate();
     }
 
     void setColors(int surface, int onSurface, int onSurfaceVariant, int primary,
@@ -154,14 +166,12 @@ final class StudyWeekView extends View {
             c.add(Calendar.DAY_OF_MONTH, 1);
         }
         blocks.clear();
-        for (int i = 0; i < 7; i++) dayMs[i] = 0;
         int lo = 24 * 60, hi = 0;
         for (StudyLog.Session s : list) {
             for (int d = 0; d < 7; d++) {
                 long from = Math.max(s.start, dayStart[d]);
                 long to = Math.min(s.end, dayStart[d + 1]);
                 if (to <= from) continue;
-                dayMs[d] += to - from;
                 float fm = (from - dayStart[d]) / 60000f;
                 float tm = (to - dayStart[d]) / 60000f;
                 blocks.add(new Block(s, d, fm, tm));
@@ -222,10 +232,62 @@ final class StudyWeekView extends View {
         return (color & 0x00FFFFFF) | (Math.round(255 * Math.max(0f, Math.min(1f, a))) << 24);
     }
 
-    /** Blocks are coloured by the folder (project) of their document. */
+    /** Finds the project a document lies in: {its workspace path, its name}, or nulls. */
+    interface ProjectResolver {
+        String[] projectOf(String doc);
+    }
+
+    private static ProjectResolver projectResolver;
+    /** doc → {project key, name}: the disk is asked once per document, not per frame. */
+    private static final java.util.HashMap<String, String[]> projectCache = new java.util.HashMap<>();
+
+    static synchronized void setProjectResolver(ProjectResolver r) {
+        projectResolver = r;
+        projectCache.clear();
+    }
+
+    /** Projects may have been made, renamed or moved since: look again. */
+    static synchronized void forgetProjects() {
+        projectCache.clear();
+    }
+
+    private static synchronized String[] projectEntry(String doc) {
+        String key = doc == null ? "" : doc;
+        String[] hit = projectCache.get(key);
+        if (hit != null) return hit;
+        String[] p = null;
+        if (projectResolver != null && !key.isEmpty()) {
+            try {
+                p = projectResolver.projectOf(key);
+            } catch (Exception ignored) {
+                p = null;
+            }
+        }
+        if (p == null || p[0] == null || p[0].isEmpty() || ".".equals(p[0])) {
+            // Outside every project: its folder.
+            int slash = key.lastIndexOf('/');
+            String folder = slash > 0 ? key.substring(0, slash) : "";
+            p = new String[]{folder, folder.substring(folder.lastIndexOf('/') + 1)};
+        } else if (p[1] == null || p[1].isEmpty()) {
+            p = new String[]{p[0], p[0].substring(p[0].lastIndexOf('/') + 1)};
+        }
+        projectCache.put(key, p);
+        return p;
+    }
+
+    /**
+     * Blocks are coloured, and time is summed, by the project of their document: a file
+     * deep in a project's subfolders counts for the project, like one at its top. Outside
+     * any project, by the document's folder.
+     */
     static String folderOf(String doc) {
-        int slash = doc == null ? -1 : doc.lastIndexOf('/');
-        return slash > 0 ? doc.substring(0, slash) : "";
+        return projectEntry(doc)[0];
+    }
+
+    /** The name to show for the {@link #folderOf} of {@code doc}. */
+    static String projectNameOf(String doc) {
+        String n = projectEntry(doc)[1];
+        return n == null || n.isEmpty() ? "Unfiled" : n;
     }
 
     static String titleOf(String doc) {
@@ -257,7 +319,7 @@ final class StudyWeekView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         final float w = getWidth(), h = getHeight();
-        final float gutter = dp(54), padRight = dp(6), headerH = dp(66), padBottom = dp(10);
+        final float gutter = dp(GUTTER_DP), padRight = dp(PAD_RIGHT_DP), headerH = dp(HEADER_DP), padBottom = dp(10);
         final float bodyTop = headerH, bodyBottom = h - padBottom;
         final float colW = (w - gutter - padRight) / 7f;
         final int span = Math.max(1, toHour - fromHour);
@@ -323,6 +385,8 @@ final class StudyWeekView extends View {
 
     private void drawHeader(Canvas canvas, float gutter, float colW, float headerH, int todayCol) {
         Calendar c = Calendar.getInstance();
+        long busiest = 0;
+        for (long ms : dayMs) busiest = Math.max(busiest, ms);
         for (int d = 0; d < 7; d++) {
             float cx = gutter + d * colW + colW / 2f;
             boolean today = d == todayCol;
@@ -348,21 +412,42 @@ final class StudyWeekView extends View {
             text.setColor(today ? onPrimaryContainer : onSurface);
             canvas.drawText(String.valueOf(c.get(Calendar.DAY_OF_MONTH)), cx, cy + dp(5), text);
 
+            // The day's total, and a bar against the week's busiest day.
+            text.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            text.setTextSize(dp(11));
+            text.setColor(dayMs[d] > 0 ? (today ? primary : onSurface) : alpha(onSurfaceVariant, 0.6f));
+            canvas.drawText(dayMs[d] > 0 ? formatDuration(dayMs[d]) : "–", cx, dp(78), text);
+            if (busiest > 0 && dayMs[d] > 0) {
+                float half = Math.min(colW * 0.32f, dp(26));
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(alpha(outline, 0.5f));
+                tmp.set(cx - half, dp(83), cx + half, dp(86));
+                canvas.drawRoundRect(tmp, dp(1.5f), dp(1.5f), paint);
+                paint.setColor(today ? primary : alpha(onSurface, 0.55f));
+                tmp.right = tmp.left + 2f * half * Math.min(1f, dayMs[d] / (float) busiest);
+                canvas.drawRoundRect(tmp, dp(1.5f), dp(1.5f), paint);
+            }
         }
     }
 
     private void drawBlocks(Canvas canvas, float gutter, float colW, float bodyTop, float hourH) {
         int order = 0;
+        // Each block starts a little after the one before, spread over the first half of
+        // the reveal, so all of them are whole at its end. A fixed step per block left
+        // every block after the 50th undrawn: with auto tracking's many short stretches,
+        // today's (the newest) never showed.
+        final float step = blocks.size() > 1 ? 0.5f / (blocks.size() - 1) : 0f;
         for (Block b : blocks) {
             float x0 = gutter + b.day * colW + dp(5);
             float x1 = gutter + (b.day + 1) * colW - dp(5);
             float yTop = bodyTop + (b.fromMin / 60f - fromHour) * hourH;
             float yBot = bodyTop + (b.toMin / 60f - fromHour) * hourH;
-            if (yBot - yTop < dp(7)) yBot = yTop + dp(7);
+            // Drawn as long as they were, however short: padding short stretches out to a
+            // minimum height covered the little breaks between them.
             b.rect.set(x0, yTop, x1, yBot);
 
             // Blocks grow down from their top edge, each a little after the one before.
-            float t = Math.max(0f, Math.min(1f, reveal * 1.5f - order * 0.03f));
+            float t = Math.max(0f, Math.min(1f, (reveal - order * step) * 2f));
             order++;
             if (t <= 0f) continue;
             tmp.set(x0, yTop, x1, yTop + (yBot - yTop) * t);

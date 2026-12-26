@@ -1,6 +1,7 @@
 package me.hapke.inkside;
 
 import android.view.Gravity;
+import android.view.View;
 import android.widget.FrameLayout;
 import org.json.JSONObject;
 
@@ -59,16 +60,21 @@ final class InstantChat {
             syncMiniChatZ();
             created = true;
         }
-        int w = act.dp(MINI_CHAT_W);
-        int h = act.dp(MINI_CHAT_H);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
-        lp.gravity = Gravity.TOP | Gravity.START;
         int rootW = act.rootLayout.getWidth();
         int rootH = act.rootLayout.getHeight();
         int edge = act.dp(12);
+        // A phone is narrower than the window: there it fills the width and docks at the bottom.
+        boolean compact = act.compactScreen();
+        int w = Math.min(act.dp(MINI_CHAT_W), Math.max(act.dp(200), rootW - 2 * edge));
+        int h = Math.min(act.dp(MINI_CHAT_H), Math.max(act.dp(240), Math.round(rootH * 0.55f)));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
+        lp.gravity = Gravity.TOP | Gravity.START;
         int left;
         int top;
-        if (anchor != null) {
+        if (compact) {
+            left = (rootW - w) / 2;
+            top = rootH - h - edge;
+        } else if (anchor != null) {
             // Bottom-right corner just up-left of the pen, so the pen does not cover it.
             left = Math.round(anchor[0]) - w - act.dp(12);
             top = Math.round(anchor[1]) - h - act.dp(12);
@@ -92,20 +98,24 @@ final class InstantChat {
         shown.post(() -> shown.setKeyboardOverlap(act.keyboardOverlapPx));
         ChatSession c = act.conversations.activeChat();
         act.miniChat.setTitle(c != null ? c.title : "Chat");
-        act.miniChat.setListening(act.voiceRecorder != null);
-        act.miniChat.setTranscribing(act.voiceTranscribing);
+        // A text box's dictation does not show here: its words are not for the chat.
+        act.miniChat.setListening(act.voiceRecorder != null && act.dictation.chatDictating());
+        act.miniChat.setTranscribing(act.voiceTranscribing && act.dictation.chatDictating());
+        act.dictation.refreshRetry();
     }
 
     private void closeMiniChat() {
         if (act.miniChat == null) return;
         // "Send" was pressed and the transcript is still on its way: closing must not
         // lose it. Finish transcribing and send through the main chat instead.
-        boolean sendPending = act.miniSendAfterDictation && (act.voiceRecorder != null || act.voiceTranscribing);
+        // A dictation for a text box is not the instant chat's to stop.
+        boolean chatDictation = act.dictation.chatDictating();
+        boolean sendPending = act.miniSendAfterDictation && chatDictation;
         if (sendPending) {
             act.miniClosedDraft = act.miniChat.text();
             if (act.voiceRecorder != null) act.dictation.stopVoiceRecording(true);
         } else {
-            if (act.voiceRecorder != null) act.dictation.stopVoiceRecording(false);
+            if (act.voiceRecorder != null && chatDictation) act.dictation.stopVoiceRecording(false);
             act.miniSendAfterDictation = false;
         }
         MiniChatWindow w = act.miniChat;
@@ -133,6 +143,10 @@ final class InstantChat {
     /** Sends through the normal chat, so both views and the transcript stay one. */
     void sendFromMiniChat(String text) {
         if (act.miniChat == null || text == null || text.trim().isEmpty()) return;
+        // "Add this to ideas.md" goes into that file, not the chat, even while it answers.
+        if (act.conversations.appendInstead(text.trim(), act.miniChat::clearInput, msg -> {
+            if (act.miniChat != null && act.miniChat.text().isEmpty()) act.miniChat.input().setText(msg);
+        })) return;
         if (act.conversations.isActiveChatStreaming()) {
             act.snackbar("Still answering — send when it is done", false);
             return;
@@ -146,13 +160,9 @@ final class InstantChat {
         @Override
         public void onMiniSend(String text) {
             // Send while still dictating: finish the clip, send once it is text.
-            if (act.voiceRecorder != null) {
+            if (act.dictation.chatDictating()) {
                 act.miniSendAfterDictation = true;
-                act.dictation.stopVoiceRecording(true);
-                return;
-            }
-            if (act.voiceTranscribing) {
-                act.miniSendAfterDictation = true;
+                if (act.voiceRecorder != null) act.dictation.stopVoiceRecording(true);
                 return;
             }
             sendFromMiniChat(text);
@@ -175,6 +185,11 @@ final class InstantChat {
         }
 
         @Override
+        public void onMiniStop() {
+            act.conversations.stopChat();
+        }
+
+        @Override
         public void onMiniClose() {
             closeMiniChat();
         }
@@ -184,6 +199,16 @@ final class InstantChat {
             act.sendAfterDictation = false;
             act.miniSendAfterDictation = false;
             act.dictation.stopVoiceRecording(false);
+        }
+
+        @Override
+        public void onMiniRetry() {
+            act.dictation.retryKept();
+        }
+
+        @Override
+        public void onMiniRetryMenu(View anchor) {
+            act.dictation.showKeptMenu(anchor);
         }
 
         @Override
@@ -197,6 +222,11 @@ final class InstantChat {
         @Override
         public Object miniJsBridge() {
             return new ChatJsBridge(act, "mini");
+        }
+
+        @Override
+        public BridgeClient miniBridge() {
+            return act.bridge;
         }
     };
 }

@@ -1,0 +1,17 @@
+Professor mode writes with single-stroke glyphs taken from the npm package "hersheytext" 2.0.0
+(MIT License, Copyright (c) 2014 James T), turned into handfont.txt by app/tools/make_handfont.py.
+
+Latin letters, digits and punctuation: EMS Readability
+  Created by Sheldon B. Michaels; SVG font conversion by Windell H. Oskay (Evil Mad Scientist).
+  A derivative of Source Sans Pro Light by Paul D. Hunt, Adobe.
+  Licensed under the SIL Open Font License, Version 1.1: https://openfontlicense.org
+  (The glyph outlines are redistributed here unchanged except for scaling and flattening of
+  curves; the font is not sold by itself.)
+
+Greek letters and most maths symbols: the Hershey fonts, designed by Dr. A. V. Hershey at the
+U.S. National Bureau of Standards (NBS), distributed as public data with the request to keep
+this notice:
+  "The Hershey Fonts were originally created by Dr. A. V. Hershey while working at the U. S.
+  National Bureau of Standards."
+
+A few symbols (⟨ ⟩ ⊗ ⊕ ≈ ⇒ ⇔ ↔ ∀ ∅ † ℏ …) were drawn as simple strokes for Inkside.

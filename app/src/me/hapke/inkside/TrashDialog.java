@@ -14,7 +14,7 @@ final class TrashDialog {
                 if (items.isEmpty()) {
                     new M3Dialog.Builder(act)
                             .setTitle("Recently deleted")
-                            .setMessage("Nothing here.")
+                            .setMessage("Nothing here. What you delete is kept here, so you can put it back.")
                             .setPositiveButton("OK", null)
                             .show();
                     return;
@@ -26,8 +26,9 @@ final class TrashDialog {
                     labels[i] = it.original + (it.dir ? "/" : "") + "  ·  " + ago(now - it.deletedAt);
                 }
                 new M3Dialog.Builder(act)
-                        .setTitle("Tap to restore")
-                        .setItems(labels, (d, which) -> restore(act, items.get(which)))
+                        .setTitle("Recently deleted")
+                        .setMessage("Tap something to put it back where it was.")
+                        .setItems(labels, (d, which) -> restore(act, items.get(which).name, items.get(which).original))
                         .setNegativeButton("Close", null)
                         .show();
             }
@@ -39,14 +40,28 @@ final class TrashDialog {
         });
     }
 
-    private static void restore(MainActivity act, BridgeClient.TrashItem item) {
+    /** "Deleted …" with Undo; {@code trashed} is where the delete put it (.trash/name). */
+    static void offerUndo(MainActivity act, String path, String trashed) {
+        String label = path.substring(path.lastIndexOf('/') + 1);
+        if (trashed == null || trashed.isEmpty()) {
+            act.snackbar("Deleted " + label, false);
+            return;
+        }
+        String name = trashed.substring(trashed.lastIndexOf('/') + 1);
+        act.snackbar("Deleted " + label, true, "Undo",
+                () -> restore(act, name, FavoritesStore.normalizePath(path)));
+    }
+
+    private static void restore(MainActivity act, String name, String original) {
         try {
             org.json.JSONObject body = new org.json.JSONObject();
-            body.put("name", item.name);
+            body.put("name", name);
             act.workspace.fsOp("/fs/restore", body, new BridgeClient.Callback<String>() {
                 @Override
                 public void onSuccess(String to) {
                     if (act.isDead()) return;
+                    act.docStore.restoreDiscarded(original, to);
+                    act.persistence.scheduleSave();
                     act.snackbar("Restored " + to, false);
                     act.refreshFileViews();
                 }

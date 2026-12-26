@@ -17,6 +17,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -35,6 +37,20 @@ final class AllProjectsView extends FrameLayout {
 
         /** The ⋮ in the title row: the app's menu (settings, learning, …). */
         default void onShowMenu(View anchor) {}
+
+        /** {@code path} went to the trash; drop what the app kept about it. */
+        default void onDeleted(String path) {}
+
+        /** It is gone: say so and offer to undo it. {@code trashed}: where the trash has it. */
+        default void onDeletedNotice(String path, String trashed) {}
+
+        /** Why the library may still be empty ("Fetching…"), or null when it just is. */
+        default String emptyBecause() {
+            return null;
+        }
+
+        /** {@code from} was renamed or moved to {@code to}; what the app kept about it follows. */
+        default void onMoved(String from, String to) {}
     }
 
     /**
@@ -56,28 +72,143 @@ final class AllProjectsView extends FrameLayout {
     private final TextView statusView;
     private final GridLayout grid;
     private final ScrollView scroll;
+    private final ImageView searchClear;
+    private final View fabScrim;
     private final LinearLayout fabCol;
 
     private String browsePath = ".";
     private String parentPath;
     private final List<BridgeClient.LibraryEntry> entries = new ArrayList<>();
     private final List<BridgeClient.LibraryEntry> folderTargets = new ArrayList<>();
+    /** Projects a shared document can be moved into (top level and this folder). */
+    private final List<BridgeClient.LibraryEntry> projectTargets = new ArrayList<>();
     private String searchQuery = "";
     private boolean favoritesOnly;
 
-    private int colorSurface = 0xFF12141A;
-    private int colorOnSurface = 0xFFECEDF2;
-    private int colorOnVariant = 0xFF9BA0AE;
-    private int colorPrimary = 0xFFBAC3FF;
-    private int colorPrimaryContainer = 0xFF2B3153;
-    private int colorOnPrimaryContainer = 0xFFE8EAF6;
-    private int colorSurfaceHigh = 0xFF1C1B22;
-    private int colorOutline = 0xFF3A3B47;
+    // The current theme until applyTheme says otherwise (same roles as Projects passes).
+    private int colorSurface = ThemeConfig.current().surface | 0xFF000000;
+    private int colorOnSurface = ThemeConfig.current().onSurface | 0xFF000000;
+    private int colorOnVariant = ThemeConfig.current().onSurfaceVariant | 0xFF000000;
+    private int colorPrimary = ThemeConfig.current().primary | 0xFF000000;
+    private int colorPrimaryContainer = ThemeConfig.current().primaryContainer | 0xFF000000;
+    private int colorOnPrimaryContainer = ThemeConfig.current().onPrimaryContainer | 0xFF000000;
+    private int colorSurfaceHigh = ThemeConfig.current().surfaceContainerHigh | 0xFF000000;
+    private int colorOutline = ThemeConfig.current().outlineVariant | 0xFF000000;
     /** True when the theme is a light one — decides shadow strength and tile text. */
-    private boolean lightTheme;
+    private boolean lightTheme = ThemeConfig.current().light;
+
+    /** Three fingers sliding up or down: the document switcher, as on the canvas. */
+    interface DocSwitchGesture {
+        /** Whether the gesture is on (Settings → Gestures). */
+        boolean enabled();
+
+        /** (x, y) in window coordinates; {@code up}: the fingers went up. */
+        void start(float x, float y, boolean up);
+
+        void drag(float dy);
+
+        void end();
+
+        /** A quick swipe: straight to the other of the last two documents. */
+        void swipe();
+    }
+
+    DocSwitchGesture docSwitchGesture;
+    /** Reads the fingers as the canvas does; here only documents mean anything. */
+    private final FingerSwipes fingerSwipes;
+    private android.view.MotionEvent swipeEvent;
+
+    private static float meanX(android.view.MotionEvent e) {
+        float sum = 0f;
+        for (int i = 0; i < e.getPointerCount(); i++) sum += e.getX(i);
+        return sum / Math.max(1, e.getPointerCount());
+    }
+
+    private static float meanY(android.view.MotionEvent e) {
+        float sum = 0f;
+        for (int i = 0; i < e.getPointerCount(); i++) sum += e.getY(i);
+        return sum / Math.max(1, e.getPointerCount());
+    }
+
+    private FingerSwipes.Host fingerSwipesHost() {
+        return new FingerSwipes.Host() {
+            @Override
+            public boolean ready() {
+                return true;
+            }
+
+            @Override
+            public void landed() {
+                // Three fingers take the touch from the grid: its scroll is cancelled.
+                android.view.MotionEvent cancel = android.view.MotionEvent.obtain(swipeEvent);
+                cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);
+                try {
+                    AllProjectsView.super.dispatchTouchEvent(cancel);
+                } finally {
+                    cancel.recycle();
+                }
+            }
+
+            @Override
+            public void docSwipe() {
+                docSwitchGesture.swipe();
+            }
+
+            @Override
+            public void docsStart(float x, float y, boolean up) {
+                performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+                int[] at = new int[2];
+                getLocationInWindow(at);
+                docSwitchGesture.start(x + at[0], y + at[1], up);
+            }
+
+            @Override
+            public void docsDrag(float dy) {
+                docSwitchGesture.drag(dy);
+            }
+
+            @Override
+            public void docsEnd() {
+                docSwitchGesture.end();
+            }
+        };
+    }
+
+    private boolean swallowTouch;
+
+    private boolean onFab(android.view.MotionEvent ev) {
+        return ev.getX() >= fabCol.getLeft() && ev.getX() < fabCol.getRight()
+                && ev.getY() >= fabCol.getTop() && ev.getY() < fabCol.getBottom();
+    }
+
+    /** Everything from three fingers landing until the last one lifts belongs to the gesture. */
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (fabOpen && ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && !onFab(ev)) {
+            // A touch beside the open New options closes them and does nothing else.
+            setFabOpen(false);
+            swallowTouch = true;
+        }
+        if (swallowTouch) {
+            int a = ev.getActionMasked();
+            if (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) swallowTouch = false;
+            return true;
+        }
+        fingerSwipes.docsOn = docSwitchGesture != null && docSwitchGesture.enabled();
+        swipeEvent = ev;
+        if (fingerSwipes.onEvent(ev.getActionMasked(), ev.getPointerCount(), meanX(ev), meanY(ev),
+                ev.getEventTime())) {
+            return true;
+        }
+        return super.dispatchTouchEvent(ev);
+    }
 
     AllProjectsView(Context ctx, Workspace workspace, Listener listener) {
         super(ctx);
+        fingerSwipes = new FingerSwipes(android.view.ViewConfiguration.get(ctx).getScaledTouchSlop(),
+                ctx.getResources().getDisplayMetrics().density, fingerSwipesHost());
+        fingerSwipes.undoOn = false;
+        fingerSwipes.fourOn = false;
         this.workspace = workspace;
         this.listener = listener;
         setClickable(true);
@@ -85,7 +216,7 @@ final class AllProjectsView extends FrameLayout {
 
         rootCol = new LinearLayout(ctx);
         rootCol.setOrientation(LinearLayout.VERTICAL);
-        rootCol.setPadding(dp(32), dp(24), dp(32), dp(24));
+        rootCol.setPadding(sidePad(), dp(24), sidePad(), dp(24));
 
         // —— Top: back (when nested) + title ——
         LinearLayout top = new LinearLayout(ctx);
@@ -97,7 +228,8 @@ final class AllProjectsView extends FrameLayout {
         upButton.setPadding(dp(6), dp(6), dp(6), dp(6));
         upButton.setContentDescription("Back");
         upButton.setOnClickListener(v -> navigateUp());
-        upButton.setVisibility(INVISIBLE);
+        // Gone, not just hidden, at the top: the title starts at the margin, like everything under it.
+        upButton.setVisibility(GONE);
         top.addView(upButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
         titleView = new TextView(ctx);
@@ -106,6 +238,8 @@ final class AllProjectsView extends FrameLayout {
         HeadlineFont.apply(titleView);
         titleView.setTextColor(colorOnSurface);
         titleView.setPadding(dp(4), 0, 0, 0);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         top.addView(titleView, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         menuButton = new ImageView(ctx);
@@ -120,23 +254,46 @@ final class AllProjectsView extends FrameLayout {
 
         // —— Search ——
         searchInput = new EditText(ctx);
-        searchInput.setHint("Search your projects");
+        searchInput.setHint("Search projects and documents");
         searchInput.setSingleLine(true);
         searchInput.setTextSize(15);
         searchInput.setBackground(pill(colorSurfaceHigh, colorOutline));
-        searchInput.setPadding(dp(18), dp(14), dp(18), dp(14));
+        searchInput.setPadding(dp(16), dp(13), dp(48), dp(13));
+        searchInput.setCompoundDrawablePadding(dp(10));
+        styleSearchIcon();
+        searchInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         searchInput.setTextColor(colorOnSurface);
         searchInput.setHintTextColor(colorOnVariant);
         LinearLayout.LayoutParams searchLp = matchWrap();
         searchLp.topMargin = dp(16);
-        rootCol.addView(searchInput, searchLp);
+        FrameLayout searchBox = new FrameLayout(ctx);
+        searchBox.addView(searchInput, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        searchClear = new ImageView(ctx);
+        searchClear.setImageResource(R.drawable.ic_close);
+        searchClear.setPadding(dp(12), dp(12), dp(12), dp(12));
+        searchClear.setContentDescription("Clear search");
+        searchClear.setVisibility(GONE);
+        searchClear.setOnClickListener(v -> searchInput.setText(""));
+        FrameLayout.LayoutParams clearLp = new FrameLayout.LayoutParams(dp(44), dp(44));
+        clearLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        clearLp.rightMargin = dp(4);
+        searchBox.addView(searchClear, clearLp);
+        rootCol.addView(searchBox, searchLp);
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
             @Override
             public void afterTextChanged(Editable s) {
                 searchQuery = s != null ? s.toString().trim().toLowerCase(Locale.US) : "";
+                searchClear.setVisibility(searchQuery.isEmpty() ? GONE : VISIBLE);
+                // What was found stays (narrowed to the new text) until the new results are in.
+                foundGen++;
+                finding = wide();
+                if (!finding) found = null;
                 rebuildGrid();
+                removeCallbacks(findSoon);
+                if (finding) postDelayed(findSoon, 120L);
             }
         });
 
@@ -150,17 +307,13 @@ final class AllProjectsView extends FrameLayout {
 
         filterAll = filterChip(ctx, "All", true);
         filterAll.setOnClickListener(v -> {
-            favoritesOnly = false;
-            styleFilters();
-            rebuildGrid();
+            pickFavorites(false);
         });
         filters.addView(filterAll, chipLp());
 
         filterFav = filterChip(ctx, "Favorites", false);
         filterFav.setOnClickListener(v -> {
-            favoritesOnly = true;
-            styleFilters();
-            rebuildGrid();
+            pickFavorites(true);
         });
         filters.addView(filterFav, chipLp());
         rootCol.addView(filters, filtersLp);
@@ -184,6 +337,14 @@ final class AllProjectsView extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         addView(rootCol, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Behind the open New options the page steps back, so what can be tapped stands out.
+        fabScrim = new View(ctx);
+        fabScrim.setBackgroundColor(0x66000000); // theme-ok: a scrim
+        fabScrim.setAlpha(0f);
+        fabScrim.setVisibility(GONE);
+        addView(fabScrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // —— "New" button (bottom-right) with its speed dial ——
@@ -223,8 +384,10 @@ final class AllProjectsView extends FrameLayout {
         searchInput.setBackground(pill(colorSurfaceHigh, colorOutline));
         searchInput.setTextColor(colorOnSurface);
         searchInput.setHintTextColor(colorOnVariant);
+        styleSearchIcon();
         tint(upButton, colorOnSurface);
         tint(menuButton, colorOnSurface);
+        tint(searchClear, colorOnVariant);
         styleFilters();
         if (!entries.isEmpty()) rebuildGrid();
         // Rebuild the New button in the new colours.
@@ -234,6 +397,7 @@ final class AllProjectsView extends FrameLayout {
 
     // ---- New button: extended FAB with a speed dial ------------------------------------
 
+    private static final String FAB_LABEL = "New project, folder or PDF in Shared";
     private boolean fabOpen;
     private LinearLayout fabMain;
     private ImageView fabIcon;
@@ -243,9 +407,11 @@ final class AllProjectsView extends FrameLayout {
         fabCol.removeAllViews();
         fabOptions.clear();
         fabOpen = false;
+        fabScrim.setAlpha(0f);
+        fabScrim.setVisibility(GONE);
         addFabOption(R.drawable.ic_folder_open, "Project", this::promptNewProject);
         addFabOption(R.drawable.ic_folder, "Folder", this::promptNewFolder);
-        addFabOption(R.drawable.ic_pdf_add, "Shared PDF", this::promptNewSharedPdf);
+        addFabOption(R.drawable.ic_pdf_add, "PDF in Shared", this::promptNewSharedPdf);
 
         fabMain = new LinearLayout(getContext());
         fabMain.setOrientation(LinearLayout.HORIZONTAL);
@@ -270,7 +436,7 @@ final class AllProjectsView extends FrameLayout {
         llp.leftMargin = dp(10);
         fabMain.addView(label, llp);
         fabMain.setClickable(true);
-        fabMain.setContentDescription("New project, folder or shared PDF");
+        fabMain.setContentDescription(FAB_LABEL);
         fabMain.setOnClickListener(v -> setFabOpen(!fabOpen));
         LinearLayout.LayoutParams mlp = fabLp();
         mlp.topMargin = dp(12);
@@ -316,6 +482,11 @@ final class AllProjectsView extends FrameLayout {
     /** Fan the options out above the button (and turn its + into ×), or fold them away. */
     private void setFabOpen(boolean open) {
         fabOpen = open;
+        fabMain.setContentDescription(open ? "Close" : FAB_LABEL);
+        fabScrim.animate().cancel();
+        if (open) fabScrim.setVisibility(VISIBLE);
+        fabScrim.animate().alpha(open ? 1f : 0f).setDuration(open ? Motion.ENTER_MS : Motion.EXIT_MS)
+                .withEndAction(() -> fabScrim.setVisibility(fabOpen ? VISIBLE : GONE)).start();
         if (fabIcon != null) {
             fabIcon.animate().rotation(open ? 45f : 0f).setDuration(Motion.CHANGE_MS)
                     .setInterpolator(Motion.LAND).start();
@@ -404,11 +575,18 @@ final class AllProjectsView extends FrameLayout {
 
     /** A card (or the back arrow) that accepts dropped cards: they move into it. */
     private void makeDropTarget(View target, PathSupplier dest) {
+        makeDropTarget(target, dest, false);
+    }
+
+    /** {@code docsOnly}: a project tile, which takes shared documents but not folders. */
+    private void makeDropTarget(View target, PathSupplier dest, boolean docsOnly) {
         target.setOnDragListener((v, ev) -> {
             if (!(ev.getLocalState() instanceof LibDrag)) return false;
             LibDrag d = (LibDrag) ev.getLocalState();
             String to = dest.get();
-            boolean ok = to != null && !to.equals(d.entry.path)
+            // Documents only go into projects (never loose into a folder or the top);
+            // folders and projects never into a project.
+            boolean ok = to != null && (docsOnly == "pdf".equals(d.entry.kind)) && !to.equals(d.entry.path)
                     && !to.startsWith(d.entry.path + "/")
                     && !to.equals(parentOfPath(d.entry.path));
             switch (ev.getAction()) {
@@ -438,11 +616,7 @@ final class AllProjectsView extends FrameLayout {
         workspace.libraryMove(e.path, dest, new BridgeClient.Callback<String>() {
             @Override
             public void onSuccess(String value) {
-                // A custom colour follows the item to its new place.
-                String c = colorPrefs().getString(e.path, null);
-                if (c != null && value != null) {
-                    colorPrefs().edit().remove(e.path).putString(value, c).apply();
-                }
+                followMove(e.path, value);
                 if (listener != null) listener.onLibraryMessage("Moved “" + stripPdf(e.name) + "”");
                 reload();
             }
@@ -519,7 +693,7 @@ final class AllProjectsView extends FrameLayout {
     }
 
     void setTopInset(int px) {
-        rootCol.setPadding(dp(28), Math.max(dp(12), px) + dp(8), dp(28), dp(20));
+        rootCol.setPadding(sidePad(), Math.max(dp(12), px) + dp(8), sidePad(), 0);
     }
 
     void showAndReload() {
@@ -528,45 +702,88 @@ final class AllProjectsView extends FrameLayout {
         reload();
     }
 
+    /** Bumped per reload: an older listing that arrives late must not replace a newer one. */
+    private int reloadGen;
+
+    /** The folder the grid shows (browsePath is already the next one while it loads). */
+    private String shownPath;
+
     void reload() {
-        status("Loading…");
+        // No "Loading…" line: it pushed the grid down and back up on every refresh. The
+        // grid keeps what it shows until the new listing replaces it in one go.
+        final int gen = ++reloadGen;
         workspace.listLibrary(browsePath, new BridgeClient.Callback<BridgeClient.LibraryListing>() {
             @Override
             public void onSuccess(BridgeClient.LibraryListing value) {
-                browsePath = value.path != null ? value.path : ".";
+                if (gen != reloadGen) return;
+                String newPath = value.path != null ? value.path : ".";
+                // A background refresh that finds nothing new leaves the grid alone.
+                boolean same = newPath.equals(browsePath) && !entries.isEmpty()
+                        && sameEntries(entries, value.entries) && grid.getChildCount() > 0;
+                // Coming from or going into another folder, not a refresh of this one.
+                boolean moved = shownPath != null && !shownPath.equals(newPath);
+                boolean deeper = moved && newPath.length() > shownPath.length();
+                shownPath = newPath;
+                browsePath = newPath;
                 parentPath = value.parent;
+                if (same) {
+                    clearStatus();
+                    return;
+                }
                 entries.clear();
                 entries.addAll(value.entries);
                 boolean nested = parentPath != null && !parentPath.isEmpty();
-                upButton.setVisibility(nested ? VISIBLE : INVISIBLE);
+                upButton.setVisibility(nested ? VISIBLE : GONE);
                 titleView.setText(nested ? displayPath(browsePath) : "All Projects");
+                searchInput.setHint(nested ? "Search in " + displayPath(browsePath) : "Search projects and documents");
                 clearStatus();
+                if (moved) found = null;
                 rebuildGrid();
+                if (wide()) find();
+                if (moved) {
+                    scroll.scrollTo(0, 0);
+                    arriveGrid(deeper);
+                }
                 prefetchFolderTargets();
             }
 
             @Override
             public void onError(String message) {
+                if (gen != reloadGen) return;
                 status(message != null ? message : "Failed to load library");
             }
         });
     }
 
+    private static boolean sameEntries(List<BridgeClient.LibraryEntry> a, List<BridgeClient.LibraryEntry> b) {
+        if (b == null || a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            BridgeClient.LibraryEntry x = a.get(i), y = b.get(i);
+            if (!java.util.Objects.equals(x.path, y.path) || !java.util.Objects.equals(x.name, y.name)
+                    || !java.util.Objects.equals(x.kind, y.kind)) return false;
+        }
+        return true;
+    }
+
     private void prefetchFolderTargets() {
         folderTargets.clear();
+        projectTargets.clear();
         workspace.listLibrary(".", new BridgeClient.Callback<BridgeClient.LibraryListing>() {
             @Override
             public void onSuccess(BridgeClient.LibraryListing value) {
                 for (BridgeClient.LibraryEntry e : value.entries) {
                     if ("folder".equals(e.kind)) folderTargets.add(e);
+                    else if ("project".equals(e.kind)) projectTargets.add(e);
                 }
                 for (BridgeClient.LibraryEntry e : entries) {
-                    if (!"folder".equals(e.kind)) continue;
+                    List<BridgeClient.LibraryEntry> into = "folder".equals(e.kind) ? folderTargets
+                            : "project".equals(e.kind) ? projectTargets : null;
+                    if (into == null) continue;
                     boolean seen = false;
-                    for (BridgeClient.LibraryEntry t : folderTargets) {
+                    for (BridgeClient.LibraryEntry t : into) {
                         if (t.path.equals(e.path)) { seen = true; break; }
                     }
-                    if (!seen) folderTargets.add(e);
+                    if (!seen) into.add(e);
                 }
             }
 
@@ -577,6 +794,17 @@ final class AllProjectsView extends FrameLayout {
 
     /** Android back: up one folder; false at the top, where back leaves the app. */
     boolean handleBack() {
+        // The New button's options: they close before anything else (back used to leave the app).
+        if (fabOpen) {
+            setFabOpen(false);
+            return true;
+        }
+        // A search first: back clears it before it leaves the folder.
+        if (searchInput.getText().length() > 0) {
+            searchInput.setText("");
+            searchInput.clearFocus();
+            return true;
+        }
         if (parentPath == null) return false;
         navigateUp();
         return true;
@@ -588,15 +816,94 @@ final class AllProjectsView extends FrameLayout {
         reload();
     }
 
+    /** The margin left and right: a phone has no room to give away. */
+    private int sidePad() {
+        return dp(getResources().getConfiguration().smallestScreenWidthDp < 600 ? 20 : 32);
+    }
+
+    /** The magnifier every search field of the app has. */
+    private void styleSearchIcon() {
+        android.graphics.drawable.Drawable icon = getContext().getDrawable(R.drawable.ic_search);
+        if (icon == null) return;
+        icon = icon.mutate();
+        icon.setTint(colorOnVariant);
+        icon.setBounds(0, 0, dp(20), dp(20));
+        searchInput.setCompoundDrawables(icon, null, null, null);
+    }
+
+    /** The grid of another folder comes in softly instead of replacing the last one in a blink. */
+    private void arriveGrid(boolean deeper) {
+        grid.animate().cancel();
+        grid.setAlpha(0f);
+        grid.setTranslationX(dp(deeper ? 24 : -24));
+        grid.animate().alpha(1f).translationX(0f).setDuration(Motion.ENTER_MS)
+                .setInterpolator(Motion.EMPHASIZED_DECELERATE).start();
+    }
+
+    /** What a search or the Favorites filter found, here and in every folder below; null until it is in. */
+    private List<BridgeClient.LibraryEntry> found;
+    private int foundGen;
+    private boolean finding;
+    private final Runnable findSoon = this::find;
+    /** More would only slow the page down: the search is narrowed instead. */
+    private static final int FOUND_MAX = 120;
+
+    /** Looking through the whole library rather than at one folder of it. */
+    private boolean wide() {
+        return favoritesOnly || !searchQuery.isEmpty();
+    }
+
+    private void pickFavorites(boolean on) {
+        if (favoritesOnly == on) return;
+        favoritesOnly = on;
+        found = null;
+        foundGen++;
+        finding = wide();
+        styleFilters();
+        rebuildGrid();
+        if (wide()) find();
+    }
+
+    private void find() {
+        removeCallbacks(findSoon);
+        if (!wide()) return;
+        final int gen = ++foundGen;
+        finding = true;
+        workspace.findInLibrary(browsePath, searchQuery, new BridgeClient.Callback<List<BridgeClient.LibraryEntry>>() {
+            @Override
+            public void onSuccess(List<BridgeClient.LibraryEntry> value) {
+                if (gen != foundGen || !wide()) return;
+                finding = false;
+                found = value;
+                rebuildGrid();
+            }
+
+            @Override
+            public void onError(String message) {
+                if (gen != foundGen) return;
+                finding = false;
+                status(message != null ? message : "Search failed");
+            }
+        });
+    }
+
+    /** The library is empty, and why may have changed (a first sync ended): say it anew. */
+    void refreshEmpty() {
+        if (entries.isEmpty()) rebuildGrid();
+    }
+
     private void rebuildGrid() {
         grid.removeAllViews();
+        // The last row scrolls clear of the New button.
+        grid.setPadding(0, 0, 0, dp(96));
         int w = getWidth() > 0 ? getWidth() : dp(900);
-        int cols = Math.max(2, Math.min(6, (w - dp(64)) / dp(168)));
+        int cols = Math.max(2, Math.min(6, (w - 2 * sidePad()) / dp(168)));
         grid.setColumnCount(cols);
 
         FavoritesStore fav = FavoritesStore.get(getContext());
         List<BridgeClient.LibraryEntry> shown = new ArrayList<>();
-        for (BridgeClient.LibraryEntry e : entries) {
+        for (BridgeClient.LibraryEntry e : found != null && wide() ? found : entries) {
+            if (shown.size() >= FOUND_MAX) break;
             if (searchQuery.length() > 0
                     && !e.name.toLowerCase(Locale.US).contains(searchQuery)) {
                 continue;
@@ -619,16 +926,87 @@ final class AllProjectsView extends FrameLayout {
             grid.addView(card, lp);
             i++;
         }
-        if (shown.isEmpty()) {
-            TextView empty = new TextView(getContext());
-            empty.setText(favoritesOnly
-                    ? "No favorites yet — long-press an item to favorite it."
-                    : "Create a project to get started.");
-            empty.setTextColor(colorOnVariant);
-            empty.setTextSize(15);
-            empty.setPadding(dp(8), dp(32), dp(8), dp(8));
-            grid.addView(empty);
+        // A short first row keeps its cards at the left, at the width they have in a full one.
+        for (; i > 0 && i < cols; i++) {
+            GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+            lp.width = 0;
+            lp.height = 0;
+            lp.columnSpec = GridLayout.spec(i, 1f);
+            lp.rowSpec = GridLayout.spec(0);
+            lp.setMargins(dp(12), 0, dp(12), 0);
+            grid.addView(new View(getContext()), lp);
         }
+        if (shown.isEmpty()) {
+            // The search is still looking: nothing found yet is not nothing there.
+            if (wide() && finding) return;
+            grid.setColumnCount(1);
+            grid.addView(emptyState(), new GridLayout.LayoutParams(GridLayout.spec(0), GridLayout.spec(0, 1f)));
+        }
+    }
+
+    /** Nothing to show: what this place is for, and what to do about it. */
+    private View emptyState() {
+        String title, hint;
+        int icon;
+        String why = listener != null ? listener.emptyBecause() : null;
+        if (!searchQuery.isEmpty()) {
+            icon = R.drawable.ic_search;
+            title = "No results for “" + searchInput.getText().toString().trim() + "”";
+            hint = favoritesOnly ? "Only favorites are searched. Pick All to search everything."
+                    : "Names of projects, folders and PDFs are searched"
+                    + (parentPath != null ? " in this folder." : ".");
+        } else if (favoritesOnly) {
+            icon = R.drawable.ic_star;
+            title = "No favorites yet";
+            hint = "Hold a project or document and pick Add to favorites to find it here.";
+        } else if (why != null) {
+            icon = R.drawable.ic_sync;
+            title = why;
+            hint = "Your projects appear here as they arrive.";
+        } else if (parentPath != null) {
+            icon = R.drawable.ic_folder_open;
+            title = "This folder is empty";
+            hint = "Tap New to add a project or folder, or drag one onto this folder.";
+        } else {
+            icon = R.drawable.ic_folder_open;
+            title = "Create your first project";
+            hint = "A project keeps the documents, files and chats of one subject together. Tap New to start.";
+        }
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setPadding(dp(24), dp(72), dp(24), dp(24));
+        FrameLayout disc = new FrameLayout(getContext());
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(colorPrimaryContainer);
+        disc.setBackground(bg);
+        ImageView glyph = new ImageView(getContext());
+        glyph.setImageResource(icon);
+        tint(glyph, colorOnPrimaryContainer);
+        disc.addView(glyph, new FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER));
+        box.addView(disc, new LinearLayout.LayoutParams(dp(72), dp(72)));
+        TextView t = new TextView(getContext());
+        t.setText(title);
+        t.setTextColor(colorOnSurface);
+        t.setTextSize(20);
+        t.setGravity(Gravity.CENTER);
+        HeadlineFont.apply(t);
+        t.setPadding(0, dp(16), 0, dp(8));
+        box.addView(t);
+        TextView h = new TextView(getContext());
+        h.setText(hint);
+        h.setTextColor(colorOnVariant);
+        h.setTextSize(14);
+        h.setGravity(Gravity.CENTER);
+        h.setMaxWidth(dp(360));
+        box.addView(h);
+        return box;
+    }
+
+    /** Dark or light, whichever reads on a tile of {@code color}. */
+    private static int onTile(int color, int alpha) {
+        return (alpha << 24) | (luma(color) > 135 ? 0x16181D : 0xFFFFFF);
     }
 
     @Override
@@ -694,14 +1072,14 @@ final class AllProjectsView extends FrameLayout {
                 // Folders look like folders; projects keep their initial and badge.
                 ImageView folder = new ImageView(ctx);
                 folder.setImageResource(R.drawable.ic_folder);
-                tint(folder, lightTheme ? 0xE616181D : 0xF2FFFFFF);
+                tint(folder, onTile(colorForPath(e.path), 0xE6));
                 FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(dp(60), dp(60));
                 flp.gravity = Gravity.CENTER;
                 tile.addView(folder, flp);
             } else {
                 TextView letter = new TextView(ctx);
                 letter.setText(initialOf(e.name));
-                letter.setTextColor(lightTheme ? 0xFF16181D : 0xFFFFFFFF);
+                letter.setTextColor(onTile(colorForPath(e.path), 0xFF));
                 letter.setTextSize(42);
                 letter.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
                 letter.setGravity(Gravity.CENTER);
@@ -712,8 +1090,8 @@ final class AllProjectsView extends FrameLayout {
             if ("project".equals(e.kind)) {
                 TextView badge = new TextView(ctx);
                 badge.setText("Project");
-                badge.setTextSize(10);
-                badge.setTextColor(lightTheme ? 0xCC16181D : 0xE6FFFFFF);
+                badge.setTextSize(11);
+                badge.setTextColor(onTile(colorForPath(e.path), 0xE6));
                 badge.setPadding(dp(9), dp(4), dp(9), dp(4));
                 GradientDrawable bbg = new GradientDrawable();
                 bbg.setCornerRadius(dp(9));
@@ -750,40 +1128,47 @@ final class AllProjectsView extends FrameLayout {
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         name.setPadding(dp(2), dp(12), dp(2), 0);
         wrap.addView(name, matchWrap());
+        // Found further down: where it is tells two of the same name apart.
+        if (wide() && !parentOfPath(e.path).equals(browsePath)) {
+            TextView where = new TextView(ctx);
+            where.setText(parentOfPath(e.path).replace("/", " / "));
+            where.setTextColor(colorOnVariant);
+            where.setTextSize(12);
+            where.setGravity(Gravity.CENTER_HORIZONTAL);
+            where.setSingleLine(true);
+            where.setEllipsize(android.text.TextUtils.TruncateAt.START);
+            wrap.addView(where, matchWrap());
+        }
+        wrap.setContentDescription(stripPdf(e.name) + ", "
+                + ("project".equals(e.kind) ? "project" : "folder".equals(e.kind) ? "folder" : "document"));
 
         wrap.setClickable(true);
         wrap.setFocusable(true);
         wrap.setOnClickListener(v -> onEntryClick(e));
-        // Long-press lifts the card: drop it on a folder to move it there; let go
-        // without moving and the item menu opens instead.
+        // Long-press lifts the card: drop it on a folder (a document also on a project)
+        // to move it there; let go without moving and the item menu opens instead.
         wrap.setOnLongClickListener(v -> {
             startCardDrag(tile, e);
             return true;
         });
         if ("folder".equals(e.kind)) makeDropTarget(tile, () -> e.path);
+        // Shared documents can be dropped into a project.
+        if ("project".equals(e.kind)) makeDropTarget(tile, () -> e.path, true);
         return wrap;
     }
 
     private void onEntryClick(BridgeClient.LibraryEntry e) {
         if ("folder".equals(e.kind)) {
+            // Out of the search and into the folder it found.
             browsePath = e.path;
+            if (favoritesOnly) pickFavorites(false);
+            if (!searchQuery.isEmpty()) searchInput.setText("");
             reload();
         } else if ("project".equals(e.kind)) {
             if (listener != null) listener.onOpenProject(e.path, e.name);
         } else if ("pdf".equals(e.kind)) {
             if (listener != null) listener.onOpenSharedPdf(e.path);
         }
-    }
-
-    private void showCreateMenu() {
-        CharSequence[] items = {"New project", "New folder", "New shared PDF"};
-        new M3Dialog.Builder(getContext())
-                .setItems(items, (d, which) -> {
-                    if (which == 0) promptNewProject();
-                    else if (which == 1) promptNewFolder();
-                    else promptNewSharedPdf();
-                })
-                .show();
     }
 
     private void showItemMenu(BridgeClient.LibraryEntry e, View card) {
@@ -795,8 +1180,10 @@ final class AllProjectsView extends FrameLayout {
             fav.toggle(id);
             rebuildGrid();
         });
+        if (!"pdf".equals(e.kind)) menu.add(R.drawable.ic_edit, "Rename\u2026", () -> promptRename(e));
         menu.add(R.drawable.ic_folder_open, "Move to\u2026", () -> promptMove(e));
         if (!"pdf".equals(e.kind)) menu.add(R.drawable.ic_palette, "Change colour\u2026", () -> promptTileColor(e));
+        menu.addDestructive(R.drawable.ic_delete, "Delete\u2026", () -> confirmDelete(e));
         if (card != null && card.isAttachedToWindow()) {
             int[] loc = new int[2];
             card.getLocationOnScreen(loc);
@@ -804,6 +1191,93 @@ final class AllProjectsView extends FrameLayout {
         } else {
             menu.showAt(this, getWidth() * 0.5f, getHeight() * 0.4f);
         }
+    }
+
+    private void confirmDelete(BridgeClient.LibraryEntry e) {
+        String what = "project".equals(e.kind) ? "project" : "folder".equals(e.kind) ? "folder" : "PDF";
+        String msg = "pdf".equals(e.kind)
+                ? "It goes to Recently deleted with its handwriting, and you can put it back."
+                : "Everything in it goes to Recently deleted, documents and handwriting included. You can put it back.";
+        new M3Dialog.Builder(getContext())
+                .setTitle("Delete " + what + " \u201c" + stripPdf(e.name) + "\u201d?")
+                .setMessage(msg)
+                .setPositiveButton("Delete", (d, w) -> {
+                    JSONObject body = new JSONObject();
+                    try {
+                        body.put("path", e.path);
+                    } catch (Exception ignored) {
+                        return;
+                    }
+                    workspace.fsOp("/fs/delete", body, new BridgeClient.Callback<String>() {
+                        @Override
+                        public void onSuccess(String value) {
+                            FavoritesStore.get(getContext()).setFavorite(FavoritesStore.fileId(e.path), false);
+                            if (listener != null) {
+                                listener.onDeleted(e.path);
+                                listener.onDeletedNotice(e.path, value);
+                            }
+                            reload();
+                        }
+
+                        @Override
+                        public void onError(String message) {
+                            status(message != null ? message : "Delete failed");
+                        }
+                    });
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void promptRename(BridgeClient.LibraryEntry e) {
+        String what = "project".equals(e.kind) ? "project" : "folder";
+        promptName("Rename " + what, "Name", "Rename", e.name, name -> {
+            if (name.equals(e.name)) return;
+            JSONObject body = new JSONObject();
+            try {
+                body.put("path", e.path);
+                body.put("name", name);
+            } catch (Exception ignored) {
+                return;
+            }
+            workspace.fsOp("/fs/rename", body, new BridgeClient.Callback<String>() {
+                @Override
+                public void onSuccess(String value) {
+                    followMove(e.path, value);
+                    if (listener != null) listener.onLibraryMessage("Renamed to “" + name + "”");
+                    reload();
+                }
+
+                @Override
+                public void onError(String message) {
+                    status(message != null ? message : "Rename failed");
+                }
+            });
+        });
+    }
+
+    /**
+     * An item and everything in it now live at {@code to}: tile colours and favorites follow,
+     * and the app moves the rest (handwriting, chats, the open project).
+     */
+    private void followMove(String from, String to) {
+        if (to == null || to.isEmpty()) return;
+        String f = FavoritesStore.normalizePath(from);
+        String t = FavoritesStore.normalizePath(to);
+        if (f.equals(t)) return;
+        android.content.SharedPreferences prefs = colorPrefs();
+        android.content.SharedPreferences.Editor ed = prefs.edit();
+        for (java.util.Map.Entry<String, ?> c : prefs.getAll().entrySet()) {
+            String k = FavoritesStore.normalizePath(c.getKey());
+            if (!(c.getValue() instanceof String) || !(k.equals(f) || k.startsWith(f + "/"))) continue;
+            ed.remove(c.getKey()).putString(t + k.substring(f.length()), (String) c.getValue());
+        }
+        ed.apply();
+        FavoritesStore fav = FavoritesStore.get(getContext());
+        for (String id : fav.fileIdsUnder(f)) {
+            fav.replaceId(id, FavoritesStore.fileId(t + FavoritesStore.pathFromFileId(id).substring(f.length())));
+        }
+        if (listener != null) listener.onMoved(from, to);
     }
 
     private void promptNewFolder() {
@@ -831,15 +1305,13 @@ final class AllProjectsView extends FrameLayout {
     }
 
     private void promptNewSharedPdf() {
-        promptName("New shared PDF", "untitled.pdf", name -> {
+        promptName("New PDF in Shared", "Document name", name -> {
             String n = name.trim();
             if (!n.toLowerCase(Locale.US).endsWith(".pdf")) n = n + ".pdf";
             if (n.contains("/")) n = n.substring(n.lastIndexOf('/') + 1);
-            String rel = ".".equals(browsePath) ? n : browsePath + "/" + n;
-            // Create via tiny blank write using host — ask listener through message,
-            // or write empty marker; MainActivity handles real PDF creation better.
-            // Use bridge write of minimal placeholder then host regenerates — simpler:
-            // notify listener with a special path convention.
+            // A document without a project lives in the Shared project, never loose in the
+            // library (whatever folder is open).
+            String rel = Projects.SHARED + "/" + n;
             if (listener instanceof CreatePdfListener) {
                 ((CreatePdfListener) listener).onCreateSharedPdf(rel);
             } else if (listener != null) {
@@ -853,70 +1325,227 @@ final class AllProjectsView extends FrameLayout {
         void onCreateSharedPdf(String relativePath);
     }
 
+    /** One place the picker offers: where it goes, how it is shown. */
+    private static final class MoveTarget {
+        final String path;
+        final String title;
+        final String subtitle;
+        /** "root", "folder" or "project": decides the leading tile. */
+        final String kind;
+
+        MoveTarget(String path, String title, String subtitle, String kind) {
+            this.path = path;
+            this.title = title;
+            this.subtitle = subtitle;
+            this.kind = kind;
+        }
+    }
+
+    /**
+     * Move to…: the library's places as rows, each led by a small copy of its grid tile
+     * (same colour, folder glyph or initial), its name above the folder it sits in.
+     * Folders and projects come in their own groups; where the item already is shows,
+     * marked and not tappable, so the list reads as a map of the library.
+     */
     private void promptMove(BridgeClient.LibraryEntry e) {
-        List<String> labels = new ArrayList<>();
-        List<String> paths = new ArrayList<>();
-        labels.add("Library root");
-        paths.add(".");
-        for (BridgeClient.LibraryEntry f : folderTargets) {
+        String here = parentOfPath(e.path);
+        boolean doc = "pdf".equals(e.kind);
+        List<MoveTarget> folders = new ArrayList<>();
+        List<String> seen = new ArrayList<>();
+        // A document only goes into a project: none lie loose in the library.
+        if (!doc) {
+            folders.add(new MoveTarget(".", "All Projects", "Top of the library", "root"));
+            seen.add(".");
+        }
+        for (BridgeClient.LibraryEntry f : doc ? new ArrayList<BridgeClient.LibraryEntry>() : folderTargets) {
             if (f.path.equals(e.path)) continue;
             if (e.path.startsWith(f.path + "/")) continue;
-            labels.add(f.path);
-            paths.add(f.path);
+            if (seen.contains(f.path)) continue;
+            seen.add(f.path);
+            folders.add(new MoveTarget(f.path, displayPath(f.path), locationOf(f.path), "folder"));
         }
-        if (!".".equals(browsePath)) {
-            boolean has = false;
-            for (String p : paths) {
-                if (p.equals(browsePath)) { has = true; break; }
-            }
-            if (!has) {
-                labels.add(browsePath);
-                paths.add(browsePath);
+        if (!doc && !seen.contains(browsePath)) {
+            folders.add(new MoveTarget(browsePath, displayPath(browsePath),
+                    locationOf(browsePath), "folder"));
+        }
+        // A document goes into a project; Shared keeps it shared with every project.
+        List<MoveTarget> projects = new ArrayList<>();
+        if (doc) {
+            for (BridgeClient.LibraryEntry p : projectTargets) {
+                if (p.path.equals(here)) continue;
+                projects.add(new MoveTarget(p.path, displayPath(p.path),
+                        Projects.SHARED.equals(p.path) ? "Shared, seen in every project"
+                                : "In the project, no longer shared", "project"));
             }
         }
-        CharSequence[] items = labels.toArray(new CharSequence[0]);
-        new M3Dialog.Builder(getContext())
-                .setTitle("Move “" + stripPdf(e.name) + "” to…")
-                .setItems(items, (d, which) -> {
-                    if (which < 0 || which >= paths.size()) return;
-                    String dest = paths.get(which);
-                    if (dest.equals(parentOfPath(e.path))) return;
-                    workspace.libraryMove(e.path, dest, new BridgeClient.Callback<String>() {
-                        @Override
-                        public void onSuccess(String value) { reload(); }
 
-                        @Override
-                        public void onError(String message) {
-                            status(message != null ? message : "Move failed");
-                        }
-                    });
-                })
+        Context ctx = getContext();
+        LinearLayout list = new LinearLayout(ctx);
+        list.setOrientation(LinearLayout.VERTICAL);
+        M3Dialog[] shown = new M3Dialog[1];
+        MoveCb pick = dest -> {
+            if (shown[0] != null) shown[0].dismiss();
+            if (dest.equals(here)) return;
+            workspace.libraryMove(e.path, dest, new BridgeClient.Callback<String>() {
+                @Override
+                public void onSuccess(String value) {
+                    followMove(e.path, value);
+                    reload();
+                }
+
+                @Override
+                public void onError(String message) {
+                    status(message != null ? message : "Move failed");
+                }
+            });
+        };
+        if (!projects.isEmpty() && !folders.isEmpty()) list.addView(moveSection(ctx, "Folders", true));
+        for (MoveTarget t : folders) list.addView(moveRow(ctx, t, t.path.equals(here), pick));
+        if (!projects.isEmpty()) {
+            list.addView(moveSection(ctx, "Projects", folders.isEmpty()));
+            for (MoveTarget t : projects) list.addView(moveRow(ctx, t, false, pick));
+        }
+
+        shown[0] = new M3Dialog.Builder(ctx)
+                .setTitle("Move “" + stripPdf(e.name) + "”")
+                .setView(list)
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    private interface MoveCb { void accept(String dest); }
+
+    /** Group label in the picker: Material's title-small in the accent. */
+    private TextView moveSection(Context ctx, String label, boolean first) {
+        TextView t = new TextView(ctx);
+        t.setText(label);
+        t.setTextSize(14);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTextColor(M3Dialog.primary);
+        t.setPadding(dp(MainActivity.SPACE_LG), dp(first ? 0 : MainActivity.SPACE_XL + MainActivity.SPACE_SM),
+                dp(MainActivity.SPACE_LG), dp(MainActivity.SPACE_MD));
+        return t;
+    }
+
+    private View moveRow(Context ctx, MoveTarget t, boolean current, MoveCb pick) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(60));
+        row.setPadding(dp(MainActivity.SPACE_LG), dp(MainActivity.SPACE_MD),
+                dp(MainActivity.SPACE_XL), dp(MainActivity.SPACE_MD));
+
+        // The leading tile: the grid tile in small.
+        FrameLayout tile = new FrameLayout(ctx);
+        GradientDrawable tbg = new GradientDrawable();
+        tbg.setCornerRadius(dp(12));
+        boolean root = "root".equals(t.kind);
+        tbg.setColor(root ? M3Dialog.primaryContainer : colorForPath(t.path));
+        SketchStyle.border(tbg, getResources().getDisplayMetrics().density);
+        tile.setBackground(tbg);
+        int glyphColor = root ? M3Dialog.onPrimaryContainer
+                : onTile(colorForPath(t.path), 0xE6);
+        if ("project".equals(t.kind)) {
+            TextView letter = new TextView(ctx);
+            letter.setText(initialOf(t.title));
+            letter.setTextColor(glyphColor);
+            letter.setTextSize(18);
+            letter.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            letter.setGravity(Gravity.CENTER);
+            tile.addView(letter, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            ImageView glyph = new ImageView(ctx);
+            glyph.setImageResource(root ? R.drawable.ic_folder_open : R.drawable.ic_folder);
+            tint(glyph, glyphColor);
+            FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(dp(22), dp(22));
+            glp.gravity = Gravity.CENTER;
+            tile.addView(glyph, glp);
+        }
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        tlp.rightMargin = dp(MainActivity.SPACE_XL + MainActivity.SPACE_SM);
+        row.addView(tile, tlp);
+
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(ctx);
+        title.setText(t.title);
+        title.setTextSize(16);
+        title.setTextColor(M3Dialog.onSurface);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        text.addView(title);
+        TextView sub = new TextView(ctx);
+        sub.setText(current ? "Here now" : t.subtitle);
+        sub.setTextSize(13);
+        sub.setTextColor(M3Dialog.onSurfaceVariant);
+        sub.setSingleLine(true);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.START);
+        LinearLayout.LayoutParams slp = matchWrap();
+        slp.topMargin = dp(MainActivity.SPACE_XS);
+        text.addView(sub, slp);
+        row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (current) {
+            ImageView check = new ImageView(ctx);
+            check.setImageResource(R.drawable.ic_check);
+            tint(check, M3Dialog.primary);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(20), dp(20));
+            clp.leftMargin = dp(MainActivity.SPACE_LG);
+            row.addView(check, clp);
+            // Where it already is: shown for orientation, not a choice.
+            tile.setAlpha(0.6f);
+            title.setAlpha(0.6f);
+        } else {
+            GradientDrawable content = new GradientDrawable();
+            content.setCornerRadius(dp(16));
+            content.setColor(0x00000000);
+            GradientDrawable mask = new GradientDrawable();
+            mask.setCornerRadius(dp(16));
+            mask.setColor(0xFFFFFFFF);
+            row.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(
+                            (M3Dialog.onSurface & 0x00FFFFFF) | 0x29000000), content, mask));
+            row.setOnClickListener(v -> pick.accept(t.path));
+        }
+        row.setLayoutParams(matchWrap());
+        return row;
+    }
+
+    /** "In Uni / Maths" for a nested place, "In All Projects" at the top. */
+    private static String locationOf(String path) {
+        String parent = parentOfPath(path);
+        if (".".equals(parent)) return "In All Projects";
+        return "In " + parent.replace("/", " / ");
     }
 
     private interface NameCb { void accept(String name); }
 
     private void promptName(String title, String hint, NameCb cb) {
+        promptName(title, hint, "Create", null, cb);
+    }
+
+    private void promptName(String title, String hint, String okLabel, String initial, NameCb cb) {
         EditText input = new EditText(getContext());
         input.setHint(hint);
-        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        if (initial != null) {
+            input.setText(initial);
+            input.setSelection(0, initial.length());
+        }
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         input.setSingleLine(true);
         int pad = dp(20);
         input.setPadding(pad, dp(12), pad, dp(12));
         new M3Dialog.Builder(getContext())
                 .setTitle(title)
                 .setView(input)
-                .setPositiveButton("Create", (d, w) -> {
+                .setPositiveButton(okLabel, (d, w) -> {
                     String name = input.getText() != null
                             ? input.getText().toString().trim() : "";
-                    if (name.isEmpty()) {
-                        status("Name required");
-                        return;
-                    }
-                    cb.accept(name);
+                    if (!name.isEmpty()) cb.accept(name);
                 })
                 .setNegativeButton("Cancel", null)
+                .requireText(input)
                 .show();
     }
 
@@ -984,26 +1613,6 @@ final class AllProjectsView extends FrameLayout {
         t.setCompoundDrawablesRelative(check, null, null, null);
         t.setCompoundDrawablePadding(dp(8));
         t.setPadding(dp(selected ? 8 : 16), dp(6), dp(16), dp(6));
-    }
-
-    private TextView fabButton(Context ctx, String label, boolean square) {
-        TextView t = new TextView(ctx);
-        t.setText(label);
-        t.setTextSize(square ? 22 : 15);
-        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        t.setTextColor(colorOnPrimaryContainer);
-        t.setGravity(Gravity.CENTER);
-        t.setPadding(square ? dp(4) : dp(20), dp(13), square ? dp(4) : dp(20), dp(13));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(colorPrimaryContainer);
-        bg.setCornerRadius(square ? dp(16) : dp(24));
-        t.setBackground(bg);
-        elevate(t, 6);
-        if (square) {
-            t.setMinWidth(dp(48));
-            t.setMinHeight(dp(48));
-        }
-        return t;
     }
 
     private LinearLayout.LayoutParams fabLp() {

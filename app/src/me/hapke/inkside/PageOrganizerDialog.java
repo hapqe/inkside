@@ -45,6 +45,9 @@ final class PageOrganizerDialog {
             if (gridRef[0] != null) gridRef[0].recycleThumbs();
         };
         final Runnable[] refresh = new Runnable[1];
+        final String docPath = act.canvas.getDocumentPath();
+        final long[] prints = act.canvas.pageFingerprints();
+        final int thumbBox = act.dp(200);
         final PageOrganizerView grid = new PageOrganizerView(act, new PageOrganizerView.Host() {
             @Override
             public void loadThumb(int source, java.util.function.Consumer<Bitmap> done) {
@@ -52,7 +55,20 @@ final class PageOrganizerDialog {
                     done.accept(null);
                     return;
                 }
-                act.canvas.renderPage(source, act.dp(200), act.dp(200), true, done);
+                act.canvas.renderPage(source, thumbBox, thumbBox, true, bmp -> {
+                    if (bmp != null) putThumb(docPath, prints, source, bmp);
+                    done.accept(bmp);
+                });
+            }
+
+            @Override
+            public Bitmap cachedThumb(int source) {
+                return getThumb(docPath, prints, source);
+            }
+
+            @Override
+            public Bitmap newPageThumb() {
+                return act.canvas != null ? act.canvas.renderNewPageThumb(thumbBox, thumbBox) : null;
             }
 
             @Override
@@ -71,7 +87,8 @@ final class PageOrganizerDialog {
             }
         });
         gridRef[0] = grid;
-        grid.setColors(act.M3_PRIMARY, act.M3_ON_SURFACE, act.M3_OUTLINE_VARIANT, 0xFFFFFFFF);
+        grid.setColors(act.M3_PRIMARY, act.M3_ON_SURFACE, act.M3_OUTLINE_VARIANT,
+                act.canvas.newPagePaperColor() | 0xFF000000);
         grid.reset(count, size[1] / Math.max(1f, size[0]));
 
         View[] built = act.buildPanelShell(0.86f, 0.86f, () -> {
@@ -106,7 +123,7 @@ final class PageOrganizerDialog {
         final TextView delete = act.panelAction("Delete", false, () -> {
             if (!grid.deleteSelected()) act.statusToastShort("A document needs at least one page");
         });
-        delete.setTextColor(0xFFE57373);
+        delete.setTextColor(M3Dialog.ERROR);
         tools.addView(selectAll);
         tools.addView(duplicate);
         tools.addView(delete);
@@ -175,13 +192,101 @@ final class PageOrganizerDialog {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+    // ---- Thumbnails kept between openings ---------------------------------------------
+
+    /** ~100 thumbnails: a large document opens with its pages already there. */
+    private static final long THUMB_BUDGET_BYTES = 48L * 1024 * 1024;
+    /** document + page fingerprint → thumbnail; most recently used last. */
+    private static final java.util.LinkedHashMap<String, Bitmap> THUMBS =
+            new java.util.LinkedHashMap<>(64, 0.75f, true);
+    private static long thumbBytes;
+
+    private static String thumbKey(String doc, long[] prints, int source) {
+        if (doc == null || source < 0 || source >= prints.length) return null;
+        return doc + "#" + Long.toHexString(prints[source]);
+    }
+
+    private static Bitmap getThumb(String doc, long[] prints, int source) {
+        String key = thumbKey(doc, prints, source);
+        if (key == null) return null;
+        Bitmap b = THUMBS.get(key);
+        if (b != null && b.isRecycled()) {
+            THUMBS.remove(key);
+            return null;
+        }
+        return b;
+    }
+
+    /** Memory trim: the thumbnails are rebuilt the next time the organizer opens. */
+    static void dropThumbs() {
+        // Not recycled: an open organizer may still be drawing them.
+        THUMBS.clear();
+        thumbBytes = 0;
+    }
+
+    private static void putThumb(String doc, long[] prints, int source, Bitmap bmp) {
+        String key = thumbKey(doc, prints, source);
+        if (key == null) return;
+        Bitmap old = THUMBS.put(key, bmp);
+        if (old != null && !old.isRecycled()) thumbBytes -= old.getAllocationByteCount();
+        thumbBytes += bmp.getAllocationByteCount();
+        java.util.Iterator<java.util.Map.Entry<String, Bitmap>> it = THUMBS.entrySet().iterator();
+        while (thumbBytes > THUMB_BUDGET_BYTES && it.hasNext()) {
+            Bitmap gone = it.next().getValue();
+            if (gone == bmp) continue;
+            // Not recycled: an open organizer may still be drawing it.
+            if (!gone.isRecycled()) thumbBytes -= gone.getAllocationByteCount();
+            it.remove();
+        }
+    }
+
+    /** Whether the long-press menu can offer a new page next to page {@code index}. */
+    boolean canInsertBlankPage(int index) {
+        return !pageOrganizerBusy && act.canvas != null && act.canvas.hasDocument() && act.bridge != null
+                && !act.canvas.hasSyncConflicts()
+                && index >= 0 && index < act.canvas.getDocumentPageCount();
+    }
+
+    /**
+     * The long-press menu's "Add page above/below": a blank page right next to page
+     * {@code index}, through the same rewrite as the organizer, so the ink below moves
+     * down with its pages.
+     */
+    void insertBlankPage(int index, boolean below) {
+        if (!canInsertBlankPage(index)) return;
+        final int n = act.canvas.getDocumentPageCount();
+        final int at = below ? index + 1 : index;
+        int[] order = new int[n + 1];
+        for (int j = 0, src = 0; j <= n; j++) order[j] = j == at ? -1 : src++;
+        applyPageOrder(order, err -> {
+            if (err != null) act.statusToastShort("Could not add the page: " + err);
+        });
+    }
+
     /**
      * Applies a page order from the organizer ({@code order[j]}: the current page that
      * becomes page j, or −1 for a new blank page). The PDF is rewritten first; only
      * when that worked does the ink move with it, so a failure leaves everything as
      * it was. {@code done} gets null on success, else a short reason.
      */
-    private void applyPageOrder(int[] order, java.util.function.Consumer<String> done) {
+    void applyPageOrder(int[] order, java.util.function.Consumer<String> done) {
+        rewritePages(order, () -> act.canvas.applyPageOrder(order), done);
+    }
+
+    /** Whether a page rewrite is under way (the organizer's, or keeping both versions of a conflict). */
+    boolean isBusy() {
+        return pageOrganizerBusy;
+    }
+
+    /**
+     * Rewrites the PDF to {@code order} (as {@link #applyPageOrder}), then runs {@code moveInk}
+     * so the canvas moves what it draws to match, and reopens the document with the new pages.
+     */
+    void rewritePages(int[] order, Runnable moveInk, java.util.function.Consumer<String> done) {
+        if (pageOrganizerBusy) {
+            done.accept("pages are being rearranged");
+            return;
+        }
         if (act.canvas == null || !act.canvas.hasDocument() || act.bridge == null) {
             done.accept("no document");
             return;
@@ -205,7 +310,7 @@ final class PageOrganizerDialog {
                     return;
                 }
                 try {
-                    act.canvas.applyPageOrder(order);
+                    moveInk.run();
                     // Every page is now in the file, in order: no app-only blanks in front.
                     act.canvas.openDocument(act, path, bytes, n, blankOwned, 0);
                 } catch (Exception e) {

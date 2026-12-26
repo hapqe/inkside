@@ -159,6 +159,21 @@ final class PenTools {
         selectPencil(act.selectedColorIndex);
     }
 
+    /** A brush picked from the quick favorites: its own tool for the highlighter, tape and shapes. */
+    void selectBrush(int b) {
+        if (b < 0 || b >= CodeCanvasView.BRUSH_COUNT) return;
+        if (b == CodeCanvasView.BRUSH_HIGHLIGHTER) {
+            selectHighlighter();
+        } else if (b == CodeCanvasView.BRUSH_TAPE) {
+            selectTape();
+        } else if (b == CodeCanvasView.BRUSH_SHAPE) {
+            selectShape();
+        } else {
+            if (act.brush != b) setBrush(b);
+            selectPencil(act.selectedColorIndex);
+        }
+    }
+
     boolean highlighterOn() {
         return act.brush == CodeCanvasView.BRUSH_HIGHLIGHTER;
     }
@@ -192,7 +207,7 @@ final class PenTools {
     }
 
     /** The swatch colour a brush would draw with right now. */
-    private int previewColorFor(int b) {
+    int previewColorFor(int b) {
         PenState p = act.pens[b];
         int idx = b == act.brush ? act.selectedColorIndex : p.selected;
         return p.slots[Math.max(0, Math.min(p.slots.length - 1, idx))];
@@ -326,6 +341,11 @@ final class PenTools {
                     ViewGroup.LayoutParams.MATCH_PARENT, act.dp(34)));
             // The stroke preview says it all; the name stays for accessibility only.
             chip.setContentDescription(CodeCanvasView.BRUSH_LABELS[b]);
+            // Long-press: into the quick favorites, like tools and colours.
+            chip.setOnLongClickListener(v -> {
+                act.favorites.showFavoritePopup(v, FavoritesStore.brushId(brushId));
+                return true;
+            });
             chip.setOnClickListener(v -> {
                 setBrush(brushId);
                 for (int i = 0; i < chips.size(); i++) styleBrushChip(chips.get(i), chipBrushes.get(i) == act.brush);
@@ -358,21 +378,114 @@ final class PenTools {
         }
     }
 
-    private TextView shapeLineLabel;
+    /** The chosen border style, drawn on the shape row's chip. */
+    private View shapeLinePreview;
+    private View shapeLinePopup;
 
-    /** The shape border's line style, as a menu under the chip. */
-    private void showShapeLineMenu(View anchor) {
-        M3Menu m = new M3Menu(act);
+    /** A line in {@code style}, drawn the way the canvas draws it: what the pickers show. */
+    private View lineStylePreview(java.util.function.IntSupplier style, java.util.function.IntSupplier color) {
+        final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        paint.setStyle(android.graphics.Paint.Style.STROKE);
+        paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+        final android.graphics.Path path = new android.graphics.Path();
+        return new View(act) {
+            @Override
+            protected void onDraw(android.graphics.Canvas c) {
+                float w = act.dp(5) / 2f;
+                paint.setStrokeWidth(w);
+                paint.setColor(color.getAsInt());
+                paint.setPathEffect(CodeCanvasView.dashEffect(style.getAsInt(), w));
+                float pad = w * 1.5f, y = getHeight() / 2f;
+                path.reset();
+                path.moveTo(pad, y);
+                path.lineTo(getWidth() - pad, y);
+                c.drawPath(path, paint);
+            }
+        };
+    }
+
+    /**
+     * The line styles side by side, each drawn as it will look with its name under it. A tap
+     * marks the style at once (the old row only showed the new choice when the menu was
+     * opened again).
+     */
+    private View lineStylePicker(int selected, MainActivity.IntConsumer onPick) {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] current = {selected};
+        final List<LinearLayout> chips = new ArrayList<>();
+        final Runnable restyle = () -> {
+            for (int i = 0; i < chips.size(); i++) {
+                LinearLayout chip = chips.get(i);
+                boolean on = i == current[0];
+                styleBrushChip(chip, on);
+                chip.setSelected(on);
+                chip.getChildAt(0).invalidate();
+                TextView name = (TextView) chip.getChildAt(1);
+                name.setTextColor(on ? act.M3_PRIMARY : act.M3_ON_SURFACE_VARIANT);
+                name.setTypeface(Typeface.create(on ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+            }
+        };
         for (int i = 0; i < CodeCanvasView.LINE_STYLE_COUNT; i++) {
             final int style = i;
-            m.add(i == act.shapeDash ? R.drawable.ic_check : 0, CodeCanvasView.LINE_STYLE_LABELS[i], () -> {
-                act.shapeDash = style;
-                applyShapeStyle();
-                refreshShapeOptions();
-                act.persistence.scheduleSave();
+            LinearLayout chip = new LinearLayout(act);
+            chip.setOrientation(LinearLayout.VERTICAL);
+            chip.setGravity(Gravity.CENTER_HORIZONTAL);
+            chip.setPadding(act.dp(6), act.dp(MainActivity.SPACE_SM), act.dp(6), act.dp(6));
+            chip.setClickable(true);
+            chip.setContentDescription(CodeCanvasView.LINE_STYLE_LABELS[i]);
+            chip.addView(lineStylePreview(() -> style,
+                            () -> current[0] == style ? act.M3_PRIMARY : act.M3_ON_SURFACE),
+                    new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, act.dp(22)));
+            TextView name = new TextView(act);
+            name.setText(LINE_SHORT[i]);
+            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            name.setSingleLine(true);
+            name.setGravity(Gravity.CENTER);
+            chip.addView(name, MainActivity.matchWrap());
+            chip.setOnClickListener(v -> {
+                if (current[0] == style) return;
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.SEGMENT_TICK);
+                current[0] = style;
+                restyle.run();
+                Motion.pop(v);
+                onPick.accept(style);
             });
+            chips.add(chip);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = act.dp(6);
+            row.addView(chip, lp);
         }
-        m.showUnder(anchor);
+        restyle.run();
+        return row;
+    }
+
+    /** The shape border's line style, as a small menu of drawn lines under the chip. */
+    private void showShapeLineMenu(View anchor) {
+        if (shapeLinePopup != null) {
+            dismissShapeLineMenu();
+            return;
+        }
+        if (act.rootLayout == null) return;
+        FrameLayout overlay = toolMenu(anchor, "Border line", null, this::dismissShapeLineMenu);
+        toolMenuCard(overlay).addView(lineStylePicker(act.shapeDash, style -> {
+            act.shapeDash = style;
+            applyShapeStyle();
+            refreshShapeOptions();
+            act.persistence.scheduleSave();
+            // The pick is seen to land, then the menu gets out of the way.
+            overlay.postDelayed(() -> {
+                if (shapeLinePopup == overlay) dismissShapeLineMenu();
+            }, 260L);
+        }), MainActivity.matchWrap());
+        shapeLinePopup = overlay;
+    }
+
+    private void dismissShapeLineMenu() {
+        if (shapeLinePopup == null) return;
+        closeToolMenu(shapeLinePopup);
+        shapeLinePopup = null;
     }
 
     /**
@@ -402,8 +515,14 @@ final class PenTools {
         row.addView(fill, chipLp(true));
 
         LinearLayout line = optionChip(null, null);
-        shapeLineLabel = chipText(LINE_SHORT[act.shapeDash]);
-        line.addView(shapeLineLabel);
+        shapeLinePreview = lineStylePreview(() -> act.shapeDash, () -> act.M3_ON_SURFACE);
+        line.addView(shapeLinePreview, new LinearLayout.LayoutParams(act.dp(44), act.dp(22)));
+        ImageView lineMore = new ImageView(act);
+        lineMore.setImageResource(R.drawable.ic_expand_more);
+        lineMore.setColorFilter(act.M3_ON_SURFACE_VARIANT);
+        LinearLayout.LayoutParams lml = new LinearLayout.LayoutParams(act.dp(18), act.dp(18));
+        lml.leftMargin = act.dp(2);
+        line.addView(lineMore, lml);
         line.setClickable(true);
         line.setOnClickListener(v -> showShapeLineMenu(v));
         line.setContentDescription("Border line style");
@@ -546,16 +665,30 @@ final class PenTools {
         }
         if (act.shapeFillSwatch != null) act.shapeFillSwatch.setBackground(colorDisc(act.shapeFill));
         if (act.shapeBorderSwatch != null) act.shapeBorderSwatch.setBackground(colorDisc(act.shapeBorder));
-        if (shapeLineLabel != null) shapeLineLabel.setText("Line: " + LINE_SHORT[act.shapeDash]);
+        if (shapeLinePreview != null) {
+            shapeLinePreview.invalidate();
+            ((View) shapeLinePreview.getParent()).setContentDescription(
+                    "Border line style: " + CodeCanvasView.LINE_STYLE_LABELS[act.shapeDash]);
+        }
     }
 
     /** Every shape in a grid, drawn in the current fill and border; a tap picks one. */
     private void showShapePicker() {
+        showShapePicker(act.shapeKind, (act.shapeBorder >>> 24) != 0 ? act.shapeBorder : act.M3_ON_SURFACE,
+                act.shapeFill, kind -> {
+                    act.shapeKind = kind;
+                    applyShapeStyle();
+                    refreshShapeOptions();
+                    act.persistence.scheduleSave();
+                });
+    }
+
+    /** The shape grid for any use: the shape tool, or reshaping a selected shape. */
+    void showShapePicker(int currentKind, int stroke, int fillColor, java.util.function.IntConsumer onPick) {
         int cols = 6;
         LinearLayout grid = new LinearLayout(act);
         grid.setOrientation(LinearLayout.VERTICAL);
         final M3Dialog[] dialog = new M3Dialog[1];
-        int stroke = (act.shapeBorder >>> 24) != 0 ? act.shapeBorder : act.M3_ON_SURFACE;
         LinearLayout row = null;
         for (int k = 0; k < ShapeLibrary.count(); k++) {
             if (k % cols == 0) {
@@ -566,23 +699,20 @@ final class PenTools {
             }
             final int kind = k;
             ImageView cell = new ImageView(act);
-            cell.setImageDrawable(new ShapeIconDrawable(k, stroke, act.shapeFill, act.getResources().getDisplayMetrics().density * 1.6f));
+            cell.setImageDrawable(new ShapeIconDrawable(k, stroke, fillColor, act.getResources().getDisplayMetrics().density * 1.6f));
             int pad = act.dp(10);
             cell.setPadding(pad, pad, pad, pad);
             cell.setContentDescription(ShapeLibrary.NAMES[k]);
             android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
             bg.setCornerRadius(act.dp(14));
-            if (k == act.shapeKind) {
+            if (k == currentKind) {
                 bg.setColor(act.M3_PRIMARY_CONTAINER | 0xFF000000);
             } else {
                 bg.setColor(0);
             }
             cell.setBackground(bg);
             cell.setOnClickListener(v -> {
-                act.shapeKind = kind;
-                applyShapeStyle();
-                refreshShapeOptions();
-                act.persistence.scheduleSave();
+                onPick.accept(kind);
                 if (dialog[0] != null) dialog[0].dismiss();
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, act.dp(56), 1f);
@@ -602,6 +732,17 @@ final class PenTools {
 
     /** Colours for fill or border: none, greys, the pen's colours and the favourites. */
     private void showShapeColorPicker(boolean fill) {
+        showShapeColorPicker(fill ? "Fill" : "Border", fill ? act.shapeFill : act.shapeBorder, color -> {
+            if (fill) act.shapeFill = color;
+            else act.shapeBorder = color;
+            applyShapeStyle();
+            refreshShapeOptions();
+            act.persistence.scheduleSave();
+        });
+    }
+
+    /** The colour grid for any use (0 = none): the shape tool, or a selected shape's fill. */
+    void showShapeColorPicker(String title, int current, java.util.function.IntConsumer onPick) {
         java.util.LinkedHashSet<Integer> set = new java.util.LinkedHashSet<>();
         set.add(0);
         for (int c : new int[]{0xFFFFFFFF, 0xFFBDBDBD, 0xFF616161, 0xFF000000}) set.add(c);
@@ -611,7 +752,6 @@ final class PenTools {
             if (set.size() >= 24) break;
             set.add(c | 0xFF000000);
         }
-        final int current = fill ? act.shapeFill : act.shapeBorder;
         int cols = 6;
         LinearLayout grid = new LinearLayout(act);
         grid.setOrientation(LinearLayout.VERTICAL);
@@ -640,11 +780,7 @@ final class PenTools {
             }
             cell.setContentDescription(c == 0 ? "None" : PenTools.colorNameFor(c));
             cell.setOnClickListener(v -> {
-                if (fill) act.shapeFill = color;
-                else act.shapeBorder = color;
-                applyShapeStyle();
-                refreshShapeOptions();
-                act.persistence.scheduleSave();
+                onPick.accept(color);
                 if (dialog[0] != null) dialog[0].dismiss();
             });
             row.addView(cell, new LinearLayout.LayoutParams(0, act.dp(52), 1f));
@@ -654,7 +790,7 @@ final class PenTools {
             for (int k = rest; k < cols; k++) row.addView(new View(act), new LinearLayout.LayoutParams(0, 1, 1f));
         }
         dialog[0] = new M3Dialog.Builder(act)
-                .setTitle(fill ? "Fill" : "Border")
+                .setTitle(title)
                 .setView(grid)
                 .setNegativeButton("Close", null)
                 .show();
@@ -663,7 +799,8 @@ final class PenTools {
     /** The pen icon for the extra stroke settings wears the theme's primary colour. */
     void stylePenSettingsButton() {
         for (ImageView b : new ImageView[] {
-                act.penSettingsButton, act.lassoSettingsButton, act.eraserSettingsButton}) {
+                act.penSettingsButton, act.lassoSettingsButton, act.eraserSettingsButton,
+                act.textSettingsButton}) {
             if (b == null) continue;
             act.applyIconSelected(b, false);
             b.setColorFilter(new PorterDuffColorFilter(act.M3_PRIMARY, PorterDuff.Mode.SRC_IN));
@@ -721,10 +858,10 @@ final class PenTools {
         btn.setPadding(act.dp(MainActivity.SPACE_LG), 0, act.dp(MainActivity.SPACE_LG), 0);
 
         String role = primaryRole ? "Primary pen button" : "Secondary pen button";
-        String what = primaryRole ? "eraser while held" : "switches to the lasso";
+        String what = primaryRole ? "Erases while held" : "Switches to the lasso";
         String sub = listening
                 ? "Press the pen button now…"
-                : PenButtonStore.statusLabel(hw) + " · " + what;
+                : hw == PenButtonStore.HW_PEN_A || hw == PenButtonStore.HW_PEN_B ? what : what + ". No button set yet";
         LinearLayout row = act.settingsPanel.settingsItem(R.drawable.ic_stylus, role, sub, btn, startListen);
         if (listening) {
             TextView subView = (TextView) ((LinearLayout) row.getChildAt(1)).getChildAt(1);
@@ -785,15 +922,12 @@ final class PenTools {
         if (act.canvas != null && act.canvas.isQuickFavoritesEnabled()
                 && act.canvas.hasPendingFavoritesGesture()) {
             // Single press while hovering, no tip contact: back to the pen, and the menu
-            // opens at it, waiting for a tap on an item. Otherwise the press was for
-            // erasing — the eraser stays until the tip lifts (PAGE_DOWN UP races tip-down).
-            act.canvas.finishFavoritesPress(
-                    () -> {
-                        act.canvas.clearPenEraseArm();
-                        selectWritingTool(false);
-                    },
-                    () -> act.canvas.keepEraserUntilTipUp(
-                            () -> selectWritingTool(false)));
+            // opens at it, waiting for a tap on an item. The tip is off the glass here
+            // (checked above), so the pen comes back right now — not after the short wait
+            // that decides about the menu: a stroke started in that wait used to erase.
+            act.canvas.clearPenEraseArm();
+            selectWritingTool(false);
+            act.canvas.finishFavoritesPress(null, null);
             return;
         }
         if (act.canvas != null) {
@@ -980,23 +1114,35 @@ final class PenTools {
         int[] rootLoc = new int[2];
         act.rootLayout.getLocationInWindow(rootLoc);
         int cardW = act.cardWidth(340);
-        int top = loc[1] - rootLoc[1] + anchor.getHeight() + act.dp(MainActivity.SPACE_SM);
+        int anchorTop = loc[1] - rootLoc[1];
+        int top = anchorTop + anchor.getHeight() + act.dp(MainActivity.SPACE_SM);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.TOP | Gravity.START;
-        lp.topMargin = top;
-        lp.bottomMargin = act.dp(MainActivity.SPACE_LG);
+        // Opened from the phone's tool card (which stands at the bottom of the screen): above
+        // the button, where there is room, and over the card instead of under it.
+        boolean phoneCard = act.phoneToolMenu != null && act.phoneToolMenu.isOpen();
+        boolean above = phoneCard && anchorTop + anchor.getHeight() / 2 > act.rootLayout.getHeight() / 2;
+        if (above) {
+            lp.gravity = Gravity.BOTTOM | Gravity.START;
+            lp.bottomMargin = Math.max(0, act.rootLayout.getHeight() - anchorTop + act.dp(MainActivity.SPACE_SM));
+            lp.topMargin = act.statusBarHeight() + act.dp(MainActivity.SPACE_LG);
+        } else {
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.topMargin = top;
+            lp.bottomMargin = act.dp(MainActivity.SPACE_LG);
+        }
         int anchorCenter = loc[0] - rootLoc[0] + anchor.getWidth() / 2;
         lp.leftMargin = Math.max(act.dp(MainActivity.SPACE_SM), Math.min(act.rootLayout.getWidth() - cardW - act.dp(MainActivity.SPACE_SM),
                 anchorCenter - cardW / 2));
         overlay.addView(scroller, lp);
         act.rootLayout.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        overlay.setTranslationZ(act.dp(act.zenMode ? MainActivity.ZEN_LIFT_DP + 50 : 50));
+        float z = act.dp(act.zenMode ? MainActivity.ZEN_LIFT_DP + 50 : 50);
+        overlay.setTranslationZ(act.phoneToolMenu != null ? act.phoneToolMenu.liftOver(z) : z);
         // Land out of the button that opened it.
         final int pivotX = anchorCenter - lp.leftMargin;
         scroller.setAlpha(0f);
-        scroller.post(() -> Motion.popIn(scroller, pivotX, 0f, -8f));
+        scroller.post(() -> Motion.popIn(scroller, pivotX, above ? scroller.getHeight() : 0f, above ? 8f : -8f));
         scroller.setTag(card);
         return overlay;
     }
@@ -1111,7 +1257,7 @@ final class PenTools {
             subtitle.setText(CodeCanvasView.BRUSH_LABELS[act.brush]);
         };
         card.addView(toolMenuLabel("Line style (ink)"));
-        card.addView(act.settingsPanel.optionsSegmentRow(LINE_SHORT, act.lineStyle, i -> {
+        card.addView(lineStylePicker(act.lineStyle, i -> {
             act.lineStyle = i;
             if (act.canvas != null) act.canvas.setLineStyle(i);
             act.persistence.scheduleSave();
@@ -1220,6 +1366,48 @@ final class PenTools {
         if (lassoSettingsPopup == null) return;
         closeToolMenu(lassoSettingsPopup);
         lassoSettingsPopup = null;
+    }
+
+    private View textSettingsPopup;
+
+    /** The text tool's menu: what a freshly drawn text box does by itself. */
+    void toggleTextSettingsPopup() {
+        if (textSettingsPopup != null) {
+            dismissTextSettingsPopup();
+            return;
+        }
+        if (act.rootLayout == null || act.textSettingsButton == null) return;
+        FrameLayout overlay = toolMenu(act.textSettingsButton, "Text", null, this::dismissTextSettingsPopup);
+        LinearLayout card = toolMenuCard(overlay);
+        card.addView(toolMenuLabel("After drawing a text box"));
+        final FrameLayout holder = new FrameLayout(act);
+        final TextView hint = act.panelHint("");
+        final Runnable[] build = new Runnable[1];
+        build[0] = () -> {
+            holder.removeAllViews();
+            holder.addView(act.settingsPanel.optionsSegmentRow(TextTools.OPENS_LABELS, act.textBoxOpens, i -> {
+                act.textBoxOpens = i;
+                act.persistence.scheduleSave();
+                build[0].run();
+            }));
+            hint.setText(act.textBoxOpens == TextTools.OPENS_KEYBOARD
+                    ? "The keyboard comes up and you type straight into the new box."
+                    : act.textBoxOpens == TextTools.OPENS_DICTATION
+                    ? "Dictation starts at once: speak, then tap the mic to finish."
+                    : "The box is only selected; double-tap it to write.");
+        };
+        build[0].run();
+        card.addView(holder, MainActivity.matchWrap());
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        hint.setPadding(0, act.dp(MainActivity.SPACE_MD), 0, 0);
+        card.addView(hint);
+        textSettingsPopup = overlay;
+    }
+
+    private void dismissTextSettingsPopup() {
+        if (textSettingsPopup == null) return;
+        closeToolMenu(textSettingsPopup);
+        textSettingsPopup = null;
     }
 
     void toggleEraserSettingsPopup() {
@@ -1414,6 +1602,7 @@ final class PenTools {
         for (int i = 0; i < act.colorButtons.size(); i++) {
             boolean selected = pencil && i == act.selectedColorIndex;
             act.applyRoundStyle(act.colorButtons.get(i), palette()[i], selected);
+            act.colorButtons.get(i).setContentDescription(colorNameFor(palette()[i]) + (selected ? ", in use" : ""));
         }
 
         // The stopwatch panel takes the option row over from the drawing tool's options.
@@ -1439,6 +1628,7 @@ final class PenTools {
         if (act.stickerStrip != null) act.stickerStrip.setVisibility(act.stickersSelected ? View.VISIBLE : View.GONE);
         if (act.stickersButton != null) act.applyIconSelected(act.stickersButton, act.stickersSelected);
         act.refreshStopwatchButton();
+        act.syncProfessorButton();
         refreshToolOptionRow();
         refreshLassoChips();
         act.refreshSelectionActions(act.canvas != null && act.canvas.hasActiveSelection());
@@ -1493,24 +1683,61 @@ final class PenTools {
         act.persistence.scheduleSave();
     }
 
-    /** The option row only earns its height when expanded and the tool has options. */
-    private void refreshToolOptionRow() {
+    /** The tool in use has options to show (colours, sizes, targets, a strip, the stopwatch). */
+    boolean toolHasOptions() {
+        return (act.pencilOptions != null && act.pencilOptions.getVisibility() == View.VISIBLE)
+                || (act.shapeOptions != null && act.shapeOptions.getVisibility() == View.VISIBLE)
+                || (act.stickerStrip != null && act.stickerStrip.getVisibility() == View.VISIBLE)
+                || (act.targetOptions != null && act.targetOptions.getVisibility() == View.VISIBLE)
+                || (act.eraserOptions != null && act.eraserOptions.getVisibility() == View.VISIBLE)
+                || (act.textDefaultsOptions != null && act.textDefaultsOptions.getVisibility() == View.VISIBLE)
+                || (act.stopwatch != null && act.stopwatch.getVisibility() == View.VISIBLE);
+    }
+
+    /**
+     * The option row only earns its height when expanded and the tool has options. In the phone's
+     * tool card ({@link PhoneToolMenu}) it is always open: that is where the options are there.
+     */
+    void refreshToolOptionRow() {
         if (act.toolRowOptions == null) return;
-        boolean anyVisible =
-                (act.pencilOptions != null && act.pencilOptions.getVisibility() == View.VISIBLE)
-                        || (act.shapeOptions != null && act.shapeOptions.getVisibility() == View.VISIBLE)
-                        || (act.stickerStrip != null && act.stickerStrip.getVisibility() == View.VISIBLE)
-                        || (act.targetOptions != null && act.targetOptions.getVisibility() == View.VISIBLE)
-                        || (act.eraserOptions != null && act.eraserOptions.getVisibility() == View.VISIBLE)
-                        || (act.textDefaultsOptions != null && act.textDefaultsOptions.getVisibility() == View.VISIBLE)
-                        || (act.stopwatch != null && act.stopwatch.getVisibility() == View.VISIBLE);
-        boolean wantOpen = act.toolOptionsExpanded && anyVisible;
-        animateToolOptionsRow(wantOpen);
+        boolean anyVisible = toolHasOptions();
+        boolean phoneCard = act.phoneToolMenu != null && act.phoneToolMenu.isOpen();
+        boolean wantOpen = (act.toolOptionsExpanded || phoneCard) && anyVisible;
+        if (act.fileToolbarOn()) {
+            // An open file's tool bar has no pen options: the row comes back as it should be when
+            // the file closes. Shown here it made the bar taller, wider than the screen
+            // (scrolling) and off-centre whenever a tool changed while a file was open.
+            settleToolOptionsRow();
+            act.setToolVisibility(act.toolRowOptions, wantOpen ? View.VISIBLE : View.GONE);
+        } else {
+            animateToolOptionsRow(wantOpen);
+        }
         if (toolExpandButton != null) {
             toolExpandButton.setAlpha(anyVisible ? 1f : 0.35f);
             toolExpandButton.setEnabled(anyVisible);
         }
         act.updateToolPillPosition();
+    }
+
+    /**
+     * Ends a running open/close of the option row at once and leaves it at its natural height,
+     * so a row hidden mid-animation (a file opened) does not come back clipped to a frame of it.
+     */
+    void settleToolOptionsRow() {
+        if (toolOptionsAnim != null) {
+            ValueAnimator a = toolOptionsAnim;
+            toolOptionsAnim = null;
+            a.removeAllListeners();
+            a.removeAllUpdateListeners();
+            a.cancel();
+        }
+        if (act.toolRowOptions == null) return;
+        act.toolRowOptions.setAlpha(1f);
+        ViewGroup.LayoutParams lp = act.toolRowOptions.getLayoutParams();
+        if (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            act.toolRowOptions.setLayoutParams(lp);
+        }
     }
 
     /**

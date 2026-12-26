@@ -64,7 +64,8 @@ html, body {
   -webkit-text-size-adjust: 100%;
 }
 
-body { padding: var(--art-space); }
+/* On a wide screen the figure keeps a readable measure, centred. */
+body { padding: 4px 2px; max-width: 760px; margin: 0 auto; }
 
 h1, h2, h3 { margin: 0 0 8px; line-height: 1.25; font-weight: 650; }
 h1 { font-size: 1.25rem; }
@@ -75,39 +76,108 @@ small, .art-muted { color: var(--art-muted); font-size: 0.85rem; }
 code, pre { font-family: var(--art-mono); font-size: 0.85em; }
 pre {
   background: var(--art-surface-alt);
-  border: 1px solid var(--art-outline);
   border-radius: var(--art-radius);
   padding: 10px; overflow-x: auto;
 }
 
-/* A figure: the default shape for an artifact. */
+/*
+ * A figure is the figure itself: no card, no border, no box around it. It sits on the page (or
+ * in the chat) like a drawing in a notebook.
+ */
 .art-figure {
-  background: var(--art-surface);
-  border: 1px solid var(--art-outline);
-  border-radius: var(--art-radius);
-  padding: var(--art-space);
+  background: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
   margin: 0 0 var(--art-space);
 }
 .art-caption { color: var(--art-muted); font-size: 0.85rem; margin-top: 6px; }
 
-/* Controls. Touch targets, because this ends up under a stylus on a tablet. */
+/* A figure never takes the page's scroll: a vertical swipe scrolls on past it. */
+canvas, svg { touch-action: pan-y; }
+.ink-plot, .ink-plot3d { position: relative; user-select: none; -webkit-user-select: none; }
+.ink-scrub {
+  position: absolute; inset: 0; pointer-events: none;
+  opacity: 0; transition: opacity 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+.ink-tip {
+  position: absolute; left: 0; top: 0; pointer-events: none;
+  opacity: 0; transition: opacity 160ms cubic-bezier(0.2, 0, 0, 1);
+  background: var(--art-surface-alt); color: var(--art-fg);
+  border-radius: 10px; padding: 6px 10px;
+  font-size: 12px; line-height: 1.35; font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  white-space: nowrap;
+}
+.ink-tip-x { color: var(--art-muted); font-size: 11px; margin-bottom: 2px; }
+.ink-tip-row { display: flex; align-items: center; gap: 6px; }
+.ink-tip-row b { font-weight: 600; }
+.ink-tip-row span:last-child:not(.ink-tip-key) { color: var(--art-muted); }
+.ink-tip-key { width: 10px; height: 2.5px; border-radius: 2px; flex: none; }
+
+/*
+ * Controls. In the app they are drawn natively and never appear here; in a browser they take the
+ * app's shapes: a thick rounded slider track, a switch, a pill dropdown.
+ */
 .art-controls {
-  display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
-  margin: var(--art-space) 0 0;
+  display: flex; flex-direction: column; gap: 2px;
+  margin: 4px 0 0;
 }
-.art-control { display: flex; flex-direction: column; gap: 4px; min-width: 140px; flex: 1 1 140px; }
-.art-control > label { font-size: 0.8rem; color: var(--art-muted); }
-.art-controls input[type="range"] { width: 100%; height: 28px; accent-color: var(--art-accent); }
-.art-controls button, .art-btn {
-  font: inherit; font-size: 0.9rem; padding: 8px 14px; min-height: 40px;
-  border-radius: 999px; border: 1px solid var(--art-outline);
-  background: var(--art-surface); color: var(--art-fg);
+.art-control { display: flex; align-items: center; gap: 12px; min-height: 48px; }
+.art-control > label { font-size: 15px; color: var(--art-fg); min-width: 28px; }
+.art-control--toggle > label, .art-control--select > label { flex: 1; }
+.art-value { min-width: 44px; text-align: right; color: var(--art-muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.art-controls input[type="range"] {
+  -webkit-appearance: none; appearance: none; flex: 1; height: 44px; margin: 0; background: transparent;
+  --fill: 50%;
 }
-.art-btn--primary { background: var(--art-accent-soft); border-color: transparent; }
-.art-controls select, .art-controls input[type="number"] {
+.art-controls input[type="range"]::-webkit-slider-runnable-track {
+  height: 16px; border-radius: 999px;
+  background: linear-gradient(to right, var(--art-accent) var(--fill), var(--art-surface-alt) var(--fill));
+}
+.art-controls input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 4px; height: 44px; margin-top: -14px;
+  border-radius: 2px; background: var(--art-accent);
+  box-shadow: 0 0 0 4px var(--art-bg);
+}
+.art-switch {
+  width: 52px; height: 32px; border-radius: 999px; padding: 0; position: relative; cursor: pointer;
+  border: 2px solid var(--art-muted); background: var(--art-surface-alt);
+  transition: background 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms;
+}
+.art-switch::after {
+  content: ""; position: absolute; top: 50%; left: 6px; width: 16px; height: 16px; border-radius: 50%;
+  background: var(--art-muted); transform: translateY(-50%);
+  transition: left 200ms cubic-bezier(0.2, 0, 0, 1), width 200ms, height 200ms, background 160ms;
+}
+.art-switch[aria-pressed="true"] { background: var(--art-accent); border-color: var(--art-accent); }
+.art-switch[aria-pressed="true"]::after { left: 22px; width: 24px; height: 24px; background: var(--art-bg); }
+.art-btn {
+  font: inherit; font-size: 14px; font-weight: 500; padding: 0 16px; min-height: 40px;
+  border-radius: 999px; border: 0;
+  background: var(--art-surface-alt); color: var(--art-fg);
+}
+.art-btn--primary { background: var(--art-accent-soft); }
+.art-controls select {
+  -webkit-appearance: none; appearance: none;
+  font: inherit; font-size: 14px; font-weight: 500; padding: 0 16px; min-height: 40px;
+  border-radius: 999px; border: 0;
+  background: var(--art-surface-alt); color: var(--art-fg);
+}
+/* The chat's dropdown: the same tonal pill, a chevron after the choice; the app's menu opens. */
+.art-select {
+  display: inline-flex; align-items: center; gap: 4px;
+  font: inherit; font-size: 14px; font-weight: 500; padding: 0 10px 0 16px; min-height: 40px;
+  border-radius: 999px; border: 0; cursor: pointer;
+  background: var(--art-surface-alt); color: var(--art-fg);
+  transition: transform 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+.art-select:active { transform: scale(0.96); }
+.art-select svg { width: 20px; height: 20px; fill: var(--art-muted); flex: none; }
+.art-controls input[type="number"] {
   font: inherit; padding: 8px; min-height: 40px;
-  border-radius: 8px; border: 1px solid var(--art-outline);
-  background: var(--art-surface); color: var(--art-fg);
+  border-radius: 12px; border: 0;
+  background: var(--art-surface-alt); color: var(--art-fg);
 }
 
 /* Plots stay inside the box whatever the library does. */
@@ -119,10 +189,16 @@ th { color: var(--art-muted); font-weight: 600; }
 .art-row { display: flex; gap: var(--art-space); flex-wrap: wrap; }
 .art-col { flex: 1 1 200px; min-width: 0; }
 .art-note {
-  border-left: 3px solid var(--art-accent);
-  background: var(--art-accent-soft);
-  padding: 8px 10px; border-radius: 0 8px 8px 0; margin: 0 0 var(--art-space);
+  color: var(--art-muted); font-size: 0.9rem;
+  padding: 0; margin: 0 0 var(--art-space);
 }
 
 /* KaTeX is linked in too; keep display maths from overflowing a narrow box. */
 .katex-display { overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
+
+/* A control the agent points at in a debate: its row glows twice. */
+@keyframes ink-pulse {
+  0%, 50%, 100% { background: transparent; }
+  25%, 75% { background: var(--art-accent-soft); }
+}
+.art-control.ink-pulse { animation: ink-pulse 1200ms cubic-bezier(0.2, 0, 0, 1); border-radius: 12px; }

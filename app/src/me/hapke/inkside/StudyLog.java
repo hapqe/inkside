@@ -47,6 +47,11 @@ final class StudyLog {
 
     /** Shorter than this is a slip of the finger, not studying. */
     private static final long MIN_SESSION_MS = 20_000L;
+    /**
+     * With auto tracking, work comes in short bursts that each count: the tracker only
+     * runs the clock while something is being done.
+     */
+    private static final long MIN_AUTO_SESSION_MS = 1_000L;
     private static final long HEARTBEAT_MS = 30_000L;
     private static final String FILE_NAME = "study_sessions.json";
     private static final String PREFS = "inkside_study";
@@ -58,14 +63,11 @@ final class StudyLog {
     private final SharedPreferences prefs;
     private final List<Session> sessions = new ArrayList<>();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService writer = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "study-log");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService writer = Pools.create("study-log", 1);
 
     private long openStart = -1L;
     private String openDoc = "";
+    private long minSessionMs = MIN_SESSION_MS;
 
     private final Runnable heartbeat = new Runnable() {
         @Override
@@ -117,6 +119,11 @@ final class StudyLog {
         return openStart >= 0;
     }
 
+    /** Auto tracking keeps every burst of work; a hand-run stopwatch drops slips. */
+    synchronized void setAutoTracking(boolean on) {
+        minSessionMs = on ? MIN_AUTO_SESSION_MS : MIN_SESSION_MS;
+    }
+
     /** The stopwatch started: a session begins (nothing happens if one is already open). */
     synchronized void begin(String doc) {
         if (openStart >= 0) {
@@ -133,8 +140,16 @@ final class StudyLog {
 
     /** The stopwatch paused or the app was left: the session ends. */
     synchronized void end() {
+        endAt(System.currentTimeMillis());
+    }
+
+    /**
+     * The session ends at {@code when} (epoch ms), which may lie in the past: auto
+     * tracking stops the clock at the last activity, not when it noticed the idling.
+     */
+    synchronized void endAt(long when) {
         if (openStart < 0) return;
-        closeAt(System.currentTimeMillis());
+        closeAt(Math.max(openStart, Math.min(when, System.currentTimeMillis())));
         main.removeCallbacks(heartbeat);
         prefs.edit().remove(KEY_OPEN_START).remove(KEY_OPEN_DOC).remove(KEY_BEAT).apply();
     }
@@ -157,7 +172,7 @@ final class StudyLog {
         String doc = openDoc;
         openStart = -1L;
         openDoc = "";
-        if (now - start >= MIN_SESSION_MS) {
+        if (now - start >= minSessionMs) {
             sessions.add(new Session(start, now, doc));
             persist();
         }
@@ -165,24 +180,57 @@ final class StudyLog {
 
     /**
      * Sessions overlapping [from, to), oldest first, including the one in progress (cut
-     * off at now). Stretches of the same document less than two minutes apart — a pause
-     * to think — are shown as one block.
+     * off at now). Stretches of the same document that only a seam separates (shorter than
+     * any session that is kept, e.g. a glance at another document) are shown as one block;
+     * every real pause, even a minute's, stays visible as a gap.
      */
     synchronized List<Session> range(long from, long to) {
-        List<Session> all = new ArrayList<>(sessions);
-        if (openStart >= 0) all.add(new Session(openStart, System.currentTimeMillis(), openDoc));
-        java.util.Collections.sort(all, (a, b) -> Long.compare(a.start, b.start));
         List<Session> out = new ArrayList<>();
-        for (Session s : all) {
-            if (s.end <= from || s.start >= to) continue;
+        for (Session s : raw(from, to)) {
             Session last = out.isEmpty() ? null : out.get(out.size() - 1);
-            if (last != null && last.doc.equals(s.doc) && s.start - last.end <= 120_000L) {
+            if (last != null && last.doc.equals(s.doc) && s.start - last.end < MIN_SESSION_MS) {
                 out.set(out.size() - 1, new Session(last.start, Math.max(last.end, s.end), s.doc));
             } else {
                 out.add(s);
             }
         }
         return out;
+    }
+
+    /**
+     * Sessions overlapping [from, to) as recorded, oldest first, the open one cut at now.
+     * For totals: {@link #range} bridges short gaps for drawing, and those must not count.
+     */
+    synchronized List<Session> recorded(long from, long to) {
+        return raw(from, to);
+    }
+
+    private List<Session> raw(long from, long to) {
+        List<Session> all = new ArrayList<>();
+        for (Session s : sessions) if (s.end > from && s.start < to) all.add(s);
+        if (openStart >= 0 && openStart < to) {
+            long now = System.currentTimeMillis();
+            if (now > from) all.add(new Session(openStart, now, openDoc));
+        }
+        java.util.Collections.sort(all, (a, b) -> Long.compare(a.start, b.start));
+        return all;
+    }
+
+    /** Time actually recorded in [from, to): the gaps {@link #range} bridges do not count. */
+    synchronized long msIn(long from, long to) {
+        long ms = 0L;
+        for (Session s : raw(from, to)) ms += Math.max(0L, Math.min(s.end, to) - Math.max(s.start, from));
+        return ms;
+    }
+
+    /** Time recorded today, the session in progress included. */
+    long todayMs() {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        c.set(java.util.Calendar.MINUTE, 0);
+        c.set(java.util.Calendar.SECOND, 0);
+        c.set(java.util.Calendar.MILLISECOND, 0);
+        return msIn(c.getTimeInMillis(), Long.MAX_VALUE);
     }
 
     /**
@@ -193,7 +241,7 @@ final class StudyLog {
         String prefix = project == null || project.isEmpty() || ".".equals(project) ? null
                 : (project.endsWith("/") ? project : project + "/");
         long ms = 0L;
-        for (Session s : range(from, to)) {
+        for (Session s : raw(from, to)) {
             if (prefix != null && !s.doc.startsWith(prefix)) continue;
             ms += Math.max(0L, Math.min(s.end, to) - Math.max(s.start, from));
         }
@@ -203,7 +251,7 @@ final class StudyLog {
     /** Minutes studied per document between {@code from} and {@code to}. */
     synchronized java.util.Map<String, Long> minutesByDocument(long from, long to) {
         java.util.Map<String, Long> out = new java.util.HashMap<>();
-        for (Session s : range(from, to)) {
+        for (Session s : raw(from, to)) {
             if (s.doc.isEmpty()) continue;
             long ms = Math.max(0L, Math.min(s.end, to) - Math.max(s.start, from));
             Long prev = out.get(s.doc);
@@ -264,4 +312,5 @@ final class StudyLog {
             }
         });
     }
+
 }

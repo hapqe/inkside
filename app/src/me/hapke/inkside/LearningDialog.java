@@ -42,6 +42,7 @@ final class LearningDialog {
     private LinearLayout body;
     private TextView subtitle;
     private int stagger;
+    private Runnable dismiss;
 
     LearningDialog(MainActivity act) {
         this.act = act;
@@ -49,7 +50,7 @@ final class LearningDialog {
 
     void show() {
         if (act.rootLayout == null) return;
-        final Runnable dismiss = () -> {
+        dismiss = () -> {
             if (shell != null && shell.getParent() != null) act.rootLayout.removeView(shell);
         };
         View[] built = act.buildPanelShell(0.94f, 0.92f, dismiss);
@@ -127,19 +128,35 @@ final class LearningDialog {
         JSONObject goals = o.optJSONObject("goals");
         JSONArray docs = o.optJSONArray("documents");
         JSONArray pending = o.optJSONArray("pendingDocs");
+        JSONArray practice = o.optJSONArray("practice");
         int topicTotal = topics != null ? topics.optInt("total") : 0;
         int goalTotal = goals != null ? goals.optInt("total") : 0;
-        if (topicTotal == 0 && goalTotal == 0 && (pending == null || pending.length() == 0)) {
-            message(R.drawable.ic_lightbulb, "Nothing recorded yet",
+        int practiceTotal = practice != null ? practice.length() : 0;
+        if (topicTotal == 0 && goalTotal == 0 && practiceTotal == 0 && (pending == null || pending.length() == 0)) {
+            LinearLayout box = message(R.drawable.ic_lightbulb, "Nothing recorded yet",
                     act.learningMode
-                            ? "Work through a sheet with the tutor in this project. What you show you "
-                                    + "understand, and the goals it sets, will appear here."
-                            : "Turn on Learning Mode in Settings → AI, then work through a sheet with the "
-                                    + "tutor in this project. Your progress will appear here.");
+                            ? "Work through a sheet with the tutor in this project, or ask it to practise a "
+                                    + "topic with you. What you show you understand will appear here."
+                            : "Turn on Learning Mode, then work through a sheet or practise "
+                                    + "a topic with the tutor in this project. Your progress will appear here.");
+            if (!act.learningMode) {
+                TextView on = act.m3Button("Turn on Learning Mode", MainActivity.M3_BUTTON_FILLED, 0, () -> {
+                    act.setLearningMode(true);
+                    render(o);
+                });
+                LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, act.dp(40));
+                olp.topMargin = act.dp(MainActivity.SPACE_XL + MainActivity.SPACE_SM);
+                box.addView(on, olp);
+            }
             return;
         }
         add(hero(o, topics, goals));
         add(statTiles(topics, goals, docs));
+        if (practiceTotal > 0) {
+            add(sectionHeader("Practice", practiceTotal + (practiceTotal == 1 ? " topic" : " topics")));
+            for (int i = 0; i < practiceTotal; i++) add(practiceCard(practice.optJSONObject(i)));
+        }
         if (topicTotal > 0) {
             add(sectionHeader("Topics", topicTotal + (topicTotal == 1 ? " topic" : " topics")));
             add(levelCard(topics));
@@ -169,7 +186,10 @@ final class LearningDialog {
         }
         TextView note = text(12, act.M3_ON_SURFACE_VARIANT, false);
         note.setText("Course progress weighs how far each topic is up the ladder (60%) and the goals "
-                + "you have finished (40%). Only your own answers move a topic past \"Explained\".");
+                + "you have finished (40%). Only your own answers move a topic past \"Explained\"."
+                + (practiceTotal > 0 ? "\n\nPractice picks each problem's difficulty from how many real "
+                        + "attempts the earlier ones took you, so you stay challenged but not lost. Fixing a "
+                        + "slip or rewriting neatly does not count as an attempt." : ""));
         LinearLayout.LayoutParams nlp = MainActivity.matchWrap();
         nlp.topMargin = act.dp(MainActivity.SPACE_XL);
         body.addView(note, nlp);
@@ -493,6 +513,8 @@ final class LearningDialog {
         TextView pct = text(15, act.M3_PRIMARY, true);
         pct.setText(percent((float) d.optDouble("progress", 0)));
         head.addView(pct);
+        head.addView(deleteButton("Delete all goals of this document", () -> confirmDeleteGoals(
+                d.optString("document"), "", "Delete all goals of " + baseName(d.optString("document")) + "?", null)));
         c.addView(head);
 
         BarView bar = new BarView(act);
@@ -504,12 +526,12 @@ final class LearningDialog {
 
         JSONArray goals = d.optJSONArray("goals");
         if (goals != null) {
-            for (int i = 0; i < goals.length(); i++) c.addView(goalRow(goals.optJSONObject(i)));
+            for (int i = 0; i < goals.length(); i++) c.addView(goalRow(d.optString("document"), goals.optJSONObject(i)));
         }
         return c;
     }
 
-    private View goalRow(JSONObject g) {
+    private View goalRow(String document, JSONObject g) {
         String status = g.optString("status");
         boolean solved = "solved_by_student".equals(status);
         boolean shown = "solution_shown".equals(status);
@@ -560,7 +582,162 @@ final class LearningDialog {
             dlp.leftMargin = act.dp(MainActivity.SPACE_LG);
             row.addView(dots, dlp);
         }
+        row.addView(deleteButton("Delete goal", () -> confirmDeleteGoals(document, g.optString("id"),
+                "Delete this goal?", g.optString("task"))));
         return row;
+    }
+
+    /**
+     * One practice topic: how far along it is (the model's skill estimate), the difficulty of
+     * the next problem, the problems so far as a trail of bars (height = difficulty, filled =
+     * solved on your own), and a button that asks the tutor for the next problem.
+     */
+    private View practiceCard(JSONObject m) {
+        LinearLayout c = card(act.M3_SURFACE_CONTAINER_HIGHEST, 20);
+        int pad = act.dp(16);
+        c.setPadding(pad, pad, pad, act.dp(MainActivity.SPACE_LG));
+        LinearLayout head = new LinearLayout(act);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(icon(R.drawable.ic_bolt, act.M3_PRIMARY, 22),
+                new LinearLayout.LayoutParams(act.dp(22), act.dp(22)));
+        LinearLayout titles = new LinearLayout(act);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        TextView name = text(15, act.M3_ON_SURFACE, true);
+        name.setText(capitalize(m.optString("module")));
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titles.addView(name);
+        int solved = m.optInt("solved");
+        int shown = m.optInt("solutionShown");
+        StringBuilder sub = new StringBuilder("Next: ").append(capitalize(m.optString("nextDifficulty")));
+        sub.append("  ·  ").append(solved).append(" solved");
+        if (shown > 0) sub.append(", ").append(shown).append(" shown");
+        TextView subT = text(12, act.M3_ON_SURFACE_VARIANT, false);
+        subT.setText(sub);
+        titles.addView(subT);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = act.dp(12);
+        head.addView(titles, tlp);
+        TextView pct = text(15, act.M3_PRIMARY, true);
+        float skill = (float) m.optDouble("skill", 0);
+        pct.setText(percent(skill));
+        head.addView(pct);
+        c.addView(head);
+
+        BarView bar = new BarView(act);
+        bar.setColors((act.M3_ON_SURFACE & 0x00FFFFFF) | 0x1F000000, act.M3_PRIMARY);
+        bar.animateTo(skill);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, act.dp(6));
+        blp.topMargin = act.dp(12);
+        c.addView(bar, blp);
+
+        JSONArray diffs = m.optJSONArray("difficulties");
+        JSONArray outcomes = m.optJSONArray("outcomes");
+        if (diffs != null && diffs.length() > 0) {
+            TrailView trail = new TrailView(act);
+            int n = diffs.length();
+            int from = Math.max(0, n - 24);
+            int[] levels = new int[n - from];
+            boolean[] own = new boolean[n - from];
+            for (int i = from; i < n; i++) {
+                levels[i - from] = difficultyIndex(diffs.optString(i));
+                // Solved on your own is filled; a shown solution is drawn hollow.
+                own[i - from] = outcomes == null || "solved".equals(outcomes.optString(i));
+            }
+            trail.set(levels, own, act.M3_PRIMARY, (act.M3_ON_SURFACE & 0x00FFFFFF) | 0x1F000000);
+            LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, act.dp(28));
+            trlp.topMargin = act.dp(MainActivity.SPACE_LG);
+            c.addView(trail, trlp);
+        }
+
+        StringBuilder meta = new StringBuilder();
+        double fast = m.optDouble("fastLearner", -1);
+        if (solved + shown > 0 && fast >= 0) {
+            meta.append(fast >= 0.6 ? "Picking this up quickly" : fast <= 0.4 ? "Taking it step by step" : "Steady pace");
+        }
+        if (!m.isNull("chatQuality")) {
+            if (meta.length() > 0) meta.append("  ·  ");
+            meta.append("Questions to the tutor ").append(Math.round(m.optDouble("chatQuality"))).append("/10");
+        }
+        if (!m.isNull("reflection")) {
+            if (meta.length() > 0) meta.append("  ·  ");
+            meta.append("Reflecting in ").append(percent((float) m.optDouble("reflection"))).append(" of messages");
+        }
+        if (meta.length() > 0) {
+            TextView mt = text(12, act.M3_ON_SURFACE_VARIANT, false);
+            mt.setText(meta);
+            LinearLayout.LayoutParams mlp = MainActivity.matchWrap();
+            mlp.topMargin = act.dp(MainActivity.SPACE_MD);
+            c.addView(mt, mlp);
+        }
+
+        JSONArray open = m.optJSONArray("open");
+        boolean hasOpen = open != null && open.length() > 0;
+        if (hasOpen) {
+            JSONObject p = open.optJSONObject(0);
+            View line = iconLine(R.drawable.ic_timer, p.optString("task"),
+                    capitalize(p.optString("difficulty")) + " problem waiting on you", act.M3_PRIMARY);
+            line.setPadding(0, act.dp(MainActivity.SPACE_MD), 0, 0);
+            c.addView(line);
+        }
+        LinearLayout actions = new LinearLayout(act);
+        actions.setGravity(Gravity.END);
+        final String module = m.optString("module");
+        actions.addView(act.m3Button(hasOpen ? "Continue" : "Practise", MainActivity.M3_BUTTON_TONAL,
+                R.drawable.ic_play, () -> practise(module, hasOpen)));
+        LinearLayout.LayoutParams alp = MainActivity.matchWrap();
+        alp.topMargin = act.dp(MainActivity.SPACE_MD);
+        c.addView(actions, alp);
+        return c;
+    }
+
+    /** Close the view and ask the tutor, in the chat, for the next problem of the topic. */
+    private void practise(String module, boolean continueOpen) {
+        if (dismiss != null) dismiss.run();
+        if (act.zenMode) act.zen.exitZenMode();
+        if (act.chatCollapsed) act.chatView.animateChatToExpanded(act.chatView.chatPanelWidth());
+        act.conversations.sendTextViaChat(continueOpen
+                ? "Let's continue the open practice problem on " + module + "."
+                : "Practice: give me the next problem on " + module + ".");
+    }
+
+    private static int difficultyIndex(String d) {
+        if ("medium".equals(d)) return 1;
+        if ("hard".equals(d)) return 2;
+        if ("very hard".equals(d)) return 3;
+        return 0;
+    }
+
+    private View deleteButton(String description, Runnable onClick) {
+        ImageView b = icon(R.drawable.ic_delete, M3Dialog.ERROR, 20);
+        b.setContentDescription(description);
+        b.setPadding(act.dp(8), act.dp(8), act.dp(8), act.dp(8));
+        b.setOnClickListener(v -> onClick.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(act.dp(40), act.dp(40));
+        lp.leftMargin = act.dp(MainActivity.SPACE_SM);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void confirmDeleteGoals(String document, String goalId, String title, String detail) {
+        new M3Dialog.Builder(act)
+                .setTitle(title)
+                .setMessage(detail != null && !detail.isEmpty() ? detail : "The topics you have learned stay.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete", (dlg, w) -> act.bridge.deleteLearningGoals(act.activeProjectPath,
+                        document, goalId, new BridgeClient.Callback<JSONObject>() {
+                            @Override
+                            public void onSuccess(JSONObject o) {
+                                if (open()) load();
+                            }
+
+                            @Override
+                            public void onError(String err) {
+                                act.snackbar("Could not delete: " + err, false);
+                            }
+                        }))
+                .show();
     }
 
     private static String policyLabel(String p) {
@@ -592,7 +769,7 @@ final class LearningDialog {
     }
 
     /** Empty, loading and error states: a tonal disc with an icon, a title and a line. */
-    private void message(int icon, String title, String detail) {
+    private LinearLayout message(int icon, String title, String detail) {
         body.removeAllViews();
         LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -625,6 +802,7 @@ final class LearningDialog {
             box.addView(d, dlp);
         }
         body.addView(box, MainActivity.matchWrap());
+        return box;
     }
 
     // ---- Small helpers -----------------------------------------------------------------
@@ -919,6 +1097,59 @@ final class LearningDialog {
     }
 
     /** The hint ladder of a self-solve goal: five dots, filled up to the rung given. */
+    /** Practice problems in order: one rounded bar each, as tall as its difficulty. */
+    static final class TrailView extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF r = new RectF();
+        private int[] levels = new int[0];
+        private boolean[] own = new boolean[0];
+        private int on;
+        private int track;
+
+        TrailView(Context c) {
+            super(c);
+        }
+
+        void set(int[] levels, boolean[] own, int on, int track) {
+            this.levels = levels;
+            this.own = own;
+            this.on = on;
+            this.track = track;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            int n = levels.length;
+            if (n == 0) return;
+            float d = getResources().getDisplayMetrics().density;
+            float gap = 3 * d;
+            float w = Math.min(10 * d, (getWidth() - gap * (n - 1)) / n);
+            float h = getHeight();
+            float rad = Math.min(w / 2f, 3 * d);
+            float stroke = 1.5f * d;
+            for (int i = 0; i < n; i++) {
+                float x = i * (w + gap);
+                r.set(x, 0, x + w, h);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(track);
+                c.drawRoundRect(r, rad, rad, p);
+                float top = h - h * (levels[i] + 1) / 4f;
+                if (own[i]) {
+                    r.set(x, top, x + w, h);
+                    p.setColor(on);
+                    c.drawRoundRect(r, rad, rad, p);
+                } else {
+                    r.set(x + stroke / 2, top + stroke / 2, x + w - stroke / 2, h - stroke / 2);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(stroke);
+                    p.setColor(on);
+                    c.drawRoundRect(r, rad, rad, p);
+                }
+            }
+        }
+    }
+
     static final class HintDotsView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int hint;

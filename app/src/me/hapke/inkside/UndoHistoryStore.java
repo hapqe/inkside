@@ -24,7 +24,7 @@ final class UndoHistoryStore {
 
     private final File dir;
     /** One writer, so two saves of the same document can never interleave. */
-    private final ExecutorService writer = Executors.newSingleThreadExecutor();
+    private final ExecutorService writer = Pools.create("undohistorystore", 1);
     /**
      * Latest capture waiting per document. Saves come with every autosave; when they
      * pile up only the newest is encoded. A value of {@link #DELETE} removes the file.
@@ -113,4 +113,5 @@ final class UndoHistoryStore {
             return new File(dir, Integer.toHexString(path.hashCode()) + ".json");
         }
     }
+
 }

@@ -123,6 +123,11 @@ final class ArtifactOverlays {
         web.setTag("web");
         web.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                return WebRendererGone.handle(view, detail);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 if (enteredArtifact != img) view.scrollTo(0, 0);
                 // Twice, late. The page is "finished" before KaTeX has typeset it and
@@ -189,6 +194,33 @@ final class ArtifactOverlays {
             }
         }
         if (enteredArtifact == img) positionArtifactDoneChip(host);
+    }
+
+    /**
+     * Put a visualization on the open page as a live element: it moves, resizes, rotates and
+     * deletes like an image, and a double tap steps into it to use its sliders and buttons.
+     * {@code world} is the drop point, or null for the middle of the view.
+     */
+    void placeVizOnPage(String vizPath, float[] world) {
+        if (vizPath == null || vizPath.isEmpty()) return;
+        String doc = act.canvas != null ? act.canvas.getDocumentPath() : null;
+        if (doc == null || doc.isEmpty()) {
+            act.snackbar("Open a page first", false);
+            return;
+        }
+        act.codeEditor.resolveVizArtifact(vizPath, html -> placeArtifact(html, world));
+    }
+
+    /** {@code html} is the artifact's name under .artifacts/ (as {@link MainActivity#artifactUrl} takes it). */
+    void placeArtifact(String html, float[] world) {
+        if (act.canvas == null || html == null || html.isEmpty()) return;
+        if (act.compactScreen() && !act.editorCollapsed) act.codeEditor.closeEditorPanel();
+        if (world != null) act.canvas.addLiveArtifact(html, world[0], world[1]);
+        else act.canvas.addLiveArtifact(html);
+        syncArtifactOverlays();
+        act.persistence.scheduleSave();
+        act.canvasAgent.pushCanvasStateToBridge();
+        act.snackbar("Placed on the page \u2014 double-tap it to use its controls", false);
     }
 
     /** A figure taller than this stops reading as a figure and starts eating the page. */

@@ -9,29 +9,155 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 
 /**
- * Clipboard paste onto the canvas and the canvas long-press menu.
- * Split out of {@link MainActivity}; reaches shared state through {@code act}.
+ * One clipboard for the whole app: handwriting copied on the canvas, a screenshot, and text or
+ * images copied anywhere else. Whatever was copied last is what every paste brings — the canvas,
+ * the chat and other apps alike. A canvas copy goes onto the system clipboard as a picture of
+ * itself; pasted back onto a canvas it comes in as the handwriting, not as that picture.
+ * Also the canvas long-press menu. Split out of {@link MainActivity}; reaches shared state
+ * through {@code act}.
  */
 final class CanvasPaste {
     private final MainActivity act;
+    /** Counts canvas copies; the system clipboard holds the URI of the newest. */
+    private long handwritingGen;
+    /** URI of the canvas copy on the system clipboard (null before the first copy). */
+    private Uri handwritingUri;
+    /** A canvas copy whose picture is still being written: it is already the newest copy. */
+    private boolean publishing;
+    private ClipboardManager.OnPrimaryClipChangedListener clipListener;
 
     CanvasPaste(MainActivity act) {
         this.act = act;
     }
 
-    /** Paste clipboard image onto canvas when armed or clipboard holds an image URI. */
-    boolean tryPasteImageToCanvas() {
+    /** Copying anything else (another app, PDF text) withdraws the chat's offer of the last picture. */
+    void start() {
+        ClipboardManager cm = clipboard();
+        if (cm == null || clipListener != null) return;
+        clipListener = () -> {
+            if (act.isDead() || act.offeredClipImage == null || publishing) return;
+            ClipData clip = primaryClip();
+            if (clip == null || isOwnPicture(clip)) return;
+            act.offeredClipImage = null;
+            if (act.conversations != null) act.conversations.refreshAttachRow();
+        };
+        cm.addPrimaryClipChangedListener(clipListener);
+    }
+
+    void stop() {
+        ClipboardManager cm = clipboard();
+        if (cm != null && clipListener != null) cm.removePrimaryClipChangedListener(clipListener);
+        clipListener = null;
+    }
+
+    private ClipboardManager clipboard() {
+        return (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+    }
+
+    private ClipData primaryClip() {
+        try {
+            ClipboardManager cm = clipboard();
+            if (cm == null || !cm.hasPrimaryClip()) return null;
+            return cm.getPrimaryClip();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static Uri firstUri(ClipData clip) {
+        if (clip == null || clip.getItemCount() == 0) return null;
+        return clip.getItemAt(0).getUri();
+    }
+
+    /** The clip is the newest canvas copy. */
+    private boolean isHandwriting(ClipData clip) {
+        return handwritingUri != null && handwritingUri.equals(firstUri(clip));
+    }
+
+    /** The clip is a picture this app put there: a screenshot or a canvas copy. */
+    private boolean isOwnPicture(ClipData clip) {
+        Uri u = firstUri(clip);
+        return u != null && (ScreenshotProvider.URI.equals(u) || isHandwriting(clip));
+    }
+
+    /**
+     * What the canvas just copied becomes the clipboard: a picture of it goes onto the system
+     * clipboard (and is offered to the chat), so the next paste anywhere brings this copy.
+     */
+    void publishCanvasCopy() {
+        if (act.canvas == null) return;
+        final Bitmap bmp = act.canvas.renderCanvasClipboard(1600);
+        final long gen = ++handwritingGen;
+        handwritingUri = ScreenshotProvider.handwritingUri(gen);
+        publishing = true;
+        if (bmp == null) {
+            publishing = false;
+            return;
+        }
+        new Thread(() -> {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
+            bmp.recycle();
+            final byte[] png = bos.toByteArray();
+            boolean saved = false;
+            File out = ScreenshotProvider.handwritingFile(act);
+            File tmp = new File(out.getPath() + ".tmp");
+            try (FileOutputStream fo = new FileOutputStream(tmp)) {
+                fo.write(png);
+                fo.getFD().sync();
+                saved = tmp.renameTo(out);
+            } catch (Exception ignored) {
+                // The canvas still pastes it; only the system clipboard misses the picture.
+            }
+            final boolean onClipboard = saved;
+            act.runOnUiThread(() -> {
+                if (gen != handwritingGen) return; // a newer copy took over
+                if (!act.isDead()) {
+                    if (onClipboard) {
+                        try {
+                            ClipboardManager cm = clipboard();
+                            if (cm != null) {
+                                cm.setPrimaryClip(ClipData.newUri(act.getContentResolver(),
+                                        "Handwriting", handwritingUri));
+                            }
+                        } catch (RuntimeException ignored) {
+                            // Stays pasteable on the canvas.
+                        }
+                    }
+                    act.offeredClipImage = png;
+                    act.offeredClipName = ScreenshotProvider.HANDWRITING_NAME;
+                    if (act.conversations != null) act.conversations.refreshAttachRow();
+                }
+                publishing = false;
+            });
+        }, "canvas-copy").start();
+    }
+
+    /** The canvas copy is what was copied last (or the system clipboard holds nothing). */
+    private boolean canvasCopyIsNewest(ClipData clip) {
+        if (act.canvas == null || !act.canvas.hasCanvasClipboard()) return false;
+        if (publishing || clip == null) return true;
+        return isHandwriting(clip);
+    }
+
+    /**
+     * Paste whatever was copied last at a world point: the canvas copy as handwriting, else the
+     * system clipboard's image, else its text as a text box. Places nothing for an empty clipboard.
+     */
+    boolean pasteAt(float worldX, float worldY) {
         if (act.canvas == null) return false;
-        Bitmap bmp = loadClipboardBitmap(act.canvas.isImagePasteArmed());
-        if (bmp == null) return false;
-        act.canvas.addImageBitmap(bmp);
-        act.canvas.clearImagePasteArm();
-        act.canvas.requestFocus();
-        act.persistence.scheduleSave();
-        return true;
+        ClipData clip = primaryClip();
+        if (canvasCopyIsNewest(clip)) return act.canvas.pasteClipboardAt(worldX, worldY);
+        if (tryPasteImageAt(worldX, worldY)) return true;
+        if (act.canvas.hasDocument() && tryPasteTextAt(worldX, worldY)) return true;
+        // Neither image nor text came out of the system clipboard: the last canvas copy still can.
+        return act.canvas.hasCanvasClipboard() && act.canvas.pasteClipboardAt(worldX, worldY);
     }
 
     /** Long-press paste: place clipboard image at world coordinates. */
@@ -46,9 +172,8 @@ final class CanvasPaste {
     }
 
     private boolean clipboardHasPasteableContent() {
-        ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm == null || !cm.hasPrimaryClip()) return false;
-        ClipData clip = cm.getPrimaryClip();
+        if (act.canvas != null && act.canvas.hasCanvasClipboard()) return true;
+        ClipData clip = primaryClip();
         if (clip == null) return false;
         if (loadClipboardBitmap(true) != null) return true;
         for (int i = 0; i < clip.getItemCount(); i++) {
@@ -60,9 +185,7 @@ final class CanvasPaste {
 
     boolean tryPasteTextAt(float worldX, float worldY) {
         if (act.canvas == null) return false;
-        ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm == null || !cm.hasPrimaryClip()) return false;
-        ClipData clip = cm.getPrimaryClip();
+        ClipData clip = primaryClip();
         if (clip == null) return false;
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < clip.getItemCount(); i++) {
@@ -79,9 +202,6 @@ final class CanvasPaste {
         return true;
     }
 
-    private static final int MENU_CANVAS_PASTE = 0xC11;
-    private static final int MENU_CANVAS_PASTE_INK = 0xC13;
-    private static final int MENU_CANVAS_DELETE_PAGE = 0xC12;
     private float canvasCtxWorldX;
     private float canvasCtxWorldY;
     private int canvasCtxPageIndex = -1;
@@ -98,25 +218,28 @@ final class CanvasPaste {
         canvasCtxWorldY = worldY;
         canvasCtxPageIndex = act.canvas.documentPageIndexAt(worldY);
         final boolean canPaste = clipboardHasPasteableContent();
-        final boolean canPasteInk = act.canvas.hasCanvasClipboard();
         final boolean canDelete = act.canvas.canDeleteDocumentPage(canvasCtxPageIndex);
-        if (!canPaste && !canPasteInk && !canDelete) return;
-
+        final boolean canInsert = act.pageOrganizer.canInsertBlankPage(canvasCtxPageIndex);
         M3Menu menu = new M3Menu(act);
-        if (canPasteInk) {
-            menu.add(R.drawable.ic_paste, "Paste handwriting", () -> {
-                if (act.canvas != null && act.canvas.pasteClipboardAt(canvasCtxWorldX, canvasCtxWorldY)) {
-                    act.persistence.scheduleSave();
-                }
+        if (canPaste) {
+            menu.add(R.drawable.ic_paste, "Paste", () -> {
+                if (pasteAt(canvasCtxWorldX, canvasCtxWorldY)) act.persistence.scheduleSave();
             });
         }
-        if (canPaste) {
-            menu.add(R.drawable.ic_paste, canPasteInk ? "Paste from clipboard" : "Paste", () -> {
-                if (tryPasteImageAt(canvasCtxWorldX, canvasCtxWorldY)
-                        || tryPasteTextAt(canvasCtxWorldX, canvasCtxWorldY)) {
-                    act.persistence.scheduleSave();
-                }
-            });
+        // A photo placed where the page was pressed, as a pasted image is.
+        final float px = canvasCtxWorldX;
+        final float py = canvasCtxWorldY;
+        menu.add(R.drawable.ic_photo_camera, "Camera",
+                () -> act.photos.camera(PhotoPicker.toPage(px, py)));
+        menu.add(R.drawable.ic_image, "Gallery",
+                () -> act.photos.gallery(PhotoPicker.toPage(px, py), false));
+        if (canInsert) {
+            if (!menu.isEmpty()) menu.divider();
+            final int page = canvasCtxPageIndex;
+            menu.add(R.drawable.ic_page_add_above, "Add page above",
+                    () -> act.pageOrganizer.insertBlankPage(page, false));
+            menu.add(R.drawable.ic_page_add_below, "Add page below",
+                    () -> act.pageOrganizer.insertBlankPage(page, true));
         }
         if (canDelete) {
             if (!menu.isEmpty()) menu.divider();
@@ -129,9 +252,7 @@ final class CanvasPaste {
     }
 
     Bitmap loadClipboardBitmap(boolean allowAnyUri) {
-        ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm == null || !cm.hasPrimaryClip()) return null;
-        ClipData clip = cm.getPrimaryClip();
+        ClipData clip = primaryClip();
         if (clip == null) return null;
 
         Uri imageUri = findClipboardImageUri(clip, allowAnyUri);

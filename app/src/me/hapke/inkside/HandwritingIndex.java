@@ -86,7 +86,7 @@ final class HandwritingIndex {
 
     private final File dir;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService io = Pools.create("handwritingindex", 1);
     private boolean enabled;
     private String language = defaultLanguage();
     private DigitalInkRecognitionModel model;
@@ -107,9 +107,110 @@ final class HandwritingIndex {
     private boolean recognizing;
     /** Bumped whenever the document or language changes; stale results are dropped. */
     private int generation;
+    /** Results since the index file was last written (it is also written every few). */
+    private int unsaved;
+    /**
+     * Lines never to hand the recogniser again: one died in it. ML Kit can hang on a dense
+     * scribble and grow its native memory without bound until Android kills the app
+     * (2026-12-16 on the pad: a 302-stroke hatch, 3 GB in 3 min, at every start).
+     */
+    private final java.util.Set<String> poison = new java.util.HashSet<>();
+    private boolean poisonLoaded;
+
+    /** Not writing: too many strokes or points, or strokes piled into a small box. */
+    static final int MAX_STROKES = 80;
+    static final int MAX_POINTS = 2000;
+    static final float MAX_DENSITY = 12f;
+    /** Results between index writes, so a killed app does not start over. */
+    private static final int SAVE_EVERY = 25;
 
     HandwritingIndex(File base) {
         dir = new File(base, "ink_index");
+    }
+
+    /** Strokes per line height of width: writing is ~2, a hatch or scribble far more. */
+    static boolean tooDense(int strokes, int points, float width, float height) {
+        if (strokes > MAX_STROKES || points > MAX_POINTS) return true;
+        return strokes >= 20 && strokes * height / Math.max(1f, width) > MAX_DENSITY;
+    }
+
+    private File inflightFile() {
+        return new File(dir, "inflight.txt");
+    }
+
+    private File suspectFile() {
+        return new File(dir, "suspect.txt");
+    }
+
+    private File poisonFile() {
+        return new File(dir, "skip.txt");
+    }
+
+    /**
+     * Reads the lines to skip, once. A line still marked in flight is one the app died
+     * recognising: it joins them.
+     */
+    private void loadPoison() {
+        if (poisonLoaded) return;
+        poisonLoaded = true;
+        poison.addAll(readLines(poisonFile()));
+        List<String> died = readLines(inflightFile());
+        if (!died.isEmpty()) {
+            // The app also ends while a line is read when it is swiped away or cleared from
+            // the background: a line is only given up once the app died on it twice.
+            final String sig = died.get(0);
+            final boolean twice = readLines(suspectFile()).contains(sig);
+            Log.w(TAG, "the app died recognising line " + sig
+                    + (twice ? " again; skipping it from now on" : "; once more and it is skipped"));
+            if (twice) poison.add(sig);
+            io.execute(() -> {
+                appendLine(twice ? poisonFile() : suspectFile(), sig);
+                //noinspection ResultOfMethodCallIgnored
+                inflightFile().delete();
+            });
+        }
+    }
+
+    private static List<String> readLines(File f) {
+        List<String> out = new ArrayList<>();
+        if (!f.isFile()) return out;
+        try {
+            String all = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            for (String l : all.split("\n")) if (!l.trim().isEmpty()) out.add(l.trim());
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private void appendLine(File f, String line) {
+        try {
+            if (!dir.exists() && !dir.mkdirs()) return;
+            try (FileOutputStream out = new FileOutputStream(f, true)) {
+                out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "append " + f.getName() + ": " + e.getMessage());
+        }
+    }
+
+    /** Marks the line being recognised (null: none), written before the recogniser sees it. */
+    private void markInflight(String sig) {
+        io.execute(() -> {
+            try {
+                if (sig == null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    inflightFile().delete();
+                    return;
+                }
+                if (!dir.exists() && !dir.mkdirs()) return;
+                try (FileOutputStream out = new FileOutputStream(inflightFile())) {
+                    out.write(sig.getBytes(StandardCharsets.UTF_8));
+                    out.getFD().sync();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "inflight: " + e.getMessage());
+            }
+        });
     }
 
     static String defaultLanguage() {
@@ -229,6 +330,8 @@ final class HandwritingIndex {
             return;
         }
         modelReady = true;
+        // Before pump() can clear the in-flight mark: it tells which line the app died on.
+        loadPoison();
         setStatus("Ready");
         if (onReady != null) onReady.run();
         pump();
@@ -252,9 +355,19 @@ final class HandwritingIndex {
             known = loadKnown(path);
             knownFor = path;
         }
+        loadPoison();
         queue.clear();
         for (CodeCanvasView.InkLine l : lines) {
-            if (!known.containsKey(l.sig)) queue.add(l);
+            if (known.containsKey(l.sig)) continue;
+            int pts = 0;
+            for (float[] xs : l.xs) pts += xs.length;
+            if (poison.contains(l.sig) || tooDense(l.xs.length, pts, l.width, l.height)) {
+                // Not handwriting the recogniser can read (or one it died on): no text.
+                known.put(l.sig, new Entry("", new ArrayList<>()));
+                unsaved++;
+                continue;
+            }
+            queue.add(l);
         }
         if (queue.isEmpty()) {
             writeIndex();
@@ -266,6 +379,8 @@ final class HandwritingIndex {
     private void pump() {
         if (recognizing || !modelReady || recognizer == null) return;
         if (queue.isEmpty()) {
+            markInflight(null);
+            unsaved = 0;
             if (docPath != null) writeIndex();
             if (!downloading) setStatus("Ready");
             return;
@@ -274,6 +389,11 @@ final class HandwritingIndex {
         final int gen = generation;
         final String path = docPath;
         recognizing = true;
+        if (unsaved >= SAVE_EVERY && path != null) {
+            unsaved = 0;
+            writeIndex();
+        }
+        markInflight(line.sig);
         setStatus("Reading handwriting… " + (queue.size() + 1) + " left");
         Ink.Builder ink = Ink.builder();
         for (int s = 0; s < line.xs.length; s++) {
@@ -298,13 +418,17 @@ final class HandwritingIndex {
                             alts.add(cands.get(i).getText());
                         }
                         known.put(line.sig, new Entry(text, alts));
+                        unsaved++;
                     }
                     pump();
                 })
                 .addOnFailureListener(e -> {
                     recognizing = false;
                     Log.w(TAG, "recognize: " + e.getMessage());
-                    if (gen == generation) known.put(line.sig, new Entry("", new ArrayList<>()));
+                    if (gen == generation) {
+                        known.put(line.sig, new Entry("", new ArrayList<>()));
+                        unsaved++;
+                    }
                     pump();
                 });
     }
@@ -365,10 +489,11 @@ final class HandwritingIndex {
     }
 
     /**
-     * Handwritten lines matching {@code query} — in {@code onlyPath}, or every indexed
-     * document when null. Case and accents are ignored; every word must appear.
+     * Handwritten lines matching {@code query} — in {@code onlyPath}, in the documents under
+     * {@code folder}, or every indexed document when both are null. Case and accents are
+     * ignored; every word must appear.
      */
-    void search(String query, String onlyPath, SearchCallback cb) {
+    void search(String query, String onlyPath, String folder, SearchCallback cb) {
         final String[] words = normalize(query).trim().split("\\s+");
         io.execute(() -> {
             List<Hit> hits = new ArrayList<>();
@@ -379,6 +504,7 @@ final class HandwritingIndex {
                     if (o == null) continue;
                     String path = o.optString("path");
                     if (onlyPath != null && !onlyPath.equals(path)) continue;
+                    if (folder != null && !SearchHitList.inFolder(path, folder)) continue;
                     JSONArray arr = o.optJSONArray("lines");
                     if (arr == null) continue;
                     for (int i = 0; i < arr.length() && hits.size() < 300; i++) {
@@ -451,4 +577,5 @@ final class HandwritingIndex {
             return null;
         }
     }
+
 }

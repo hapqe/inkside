@@ -14,6 +14,9 @@ let nextClientId = 1;
 /** Proxies and phone radios drop idle connections; this keeps the socket warm. */
 const HEARTBEAT_MS = 20_000;
 
+/** What may wait to go out to one device before it is taken for gone. */
+const MAX_WAITING_BYTES = 8_000_000;
+
 export function clientCount() {
   return clients.size;
 }
@@ -40,15 +43,22 @@ export function attachEventStream(req, res) {
     clearInterval(timer);
     clients.delete(client);
   };
-  req.on("close", drop);
-  req.on("error", drop);
+  // The response's close is the disconnect; the request's can come as soon as it was read.
+  res.on("close", drop);
   res.on("error", drop);
 
   return client.id;
 }
 
 function send(client, event, data) {
-  if (client.res.writableEnded) return false;
+  if (client.res.writableEnded || client.res.destroyed) return false;
+  // A device that stopped reading (asleep, out of range) is let go rather than buffered for
+  // without end; it comes back by itself and looks again at what it has open.
+  if (client.res.writableLength > MAX_WAITING_BYTES) {
+    clients.delete(client);
+    client.res.destroy();
+    return false;
+  }
   try {
     client.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     return true;

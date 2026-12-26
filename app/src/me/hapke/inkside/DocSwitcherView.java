@@ -39,18 +39,22 @@ final class DocSwitcherView extends View {
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF card = new RectF();
     private final RectF tmp = new RectF();
-    private final Drawable docIcon;
+    private final Context ctx;
+    private final java.util.Map<Integer, Drawable> icons = new java.util.HashMap<>();
     private final float density;
 
-    private int colorSurface = 0xFF31303A;
-    private int colorOnSurface = 0xFFE6E1E9;
-    private int colorOnSurfaceVariant = 0xFFCAC4D0;
-    private int colorPrimary = 0xFFBAC3FF;
-    private int colorPrimaryContainer = 0xFF3F51B5;
-    private int colorOnPrimaryContainer = 0xFFE8EAF6;
+    // The current theme until setColors says otherwise.
+    private int colorSurface = ThemeConfig.current().surfaceContainerHighest | 0xFF000000;
+    private int colorOnSurface = ThemeConfig.current().onSurface;
+    private int colorOnSurfaceVariant = ThemeConfig.current().onSurfaceVariant;
+    private int colorPrimary = ThemeConfig.current().primary;
+    private int colorPrimaryContainer = ThemeConfig.current().primaryContainer | 0xFF000000;
+    private int colorOnPrimaryContainer = ThemeConfig.current().onPrimaryContainer;
 
     private final List<String> docs = new ArrayList<>();
     private int current;
+    /** Over the library nothing is on screen: the open document can be picked too (to go back to it). */
+    private boolean currentPickable;
     private int index;
     /** Highlight position drawn, easing toward {@link #index}. */
     private float shownIndex;
@@ -69,7 +73,7 @@ final class DocSwitcherView extends View {
         setClickable(false);
         setFocusable(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        docIcon = context.getDrawable(R.drawable.ic_description).mutate();
+        ctx = context;
         cardPaint.setStyle(Paint.Style.FILL);
         pillPaint.setStyle(Paint.Style.FILL);
         titlePaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -96,7 +100,13 @@ final class DocSwitcherView extends View {
 
     /** Shows {@code list} near (x, y), the open document ({@code current}) highlighted. */
     void begin(float x, float y, List<String> list, int current, boolean up) {
+        begin(x, y, list, current, up, false);
+    }
+
+    /** @param pickable letting go on {@code current} picks it (from the library, where it is not on screen) */
+    void begin(float x, float y, List<String> list, int current, boolean up, boolean pickable) {
         upward = up;
+        currentPickable = pickable;
         docs.clear();
         docs.addAll(list);
         this.current = Math.max(0, Math.min(current, docs.size() - 1));
@@ -127,7 +137,7 @@ final class DocSwitcherView extends View {
 
     /** The document picked, or null when it is still the open one. */
     String selected() {
-        if (docs.isEmpty() || index == current) return null;
+        if (docs.isEmpty() || (index == current && !currentPickable)) return null;
         return docs.get(index);
     }
 
@@ -197,6 +207,7 @@ final class DocSwitcherView extends View {
             float x = card.left + dp(PAD_DP) + dp(14);
             int ic = Math.round(dp(20));
             int iy = Math.round(y0 + (dp(ROW_H_DP) - ic) / 2f);
+            Drawable docIcon = iconDrawable(docs.get(i));
             docIcon.setBounds(Math.round(x), iy, Math.round(x) + ic, iy + ic);
             docIcon.setTint(sel ? colorOnPrimaryContainer : colorOnSurfaceVariant);
             docIcon.setAlpha(alpha);
@@ -230,9 +241,30 @@ final class DocSwitcherView extends View {
         return upward ? docs.size() - 1 - i : i;
     }
 
-    private static String title(String path) {
+    private Drawable iconDrawable(String path) {
+        int res = iconFor(path);
+        Drawable d = icons.get(res);
+        if (d == null) {
+            d = ctx.getDrawable(res).mutate();
+            icons.put(res, d);
+        }
+        return d;
+    }
+
+    /** A document's icon by kind: a PDF, a visualization, a text or Markdown file, code. */
+    static int iconFor(String path) {
+        String n = path == null ? "" : path.toLowerCase(java.util.Locale.ROOT);
+        if (n.endsWith(".pdf")) return R.drawable.ic_pdf;
+        if (n.endsWith(".viz")) return R.drawable.ic_viz;
+        if (n.endsWith(".md") || n.endsWith(".markdown") || n.endsWith(".txt")) return R.drawable.ic_description;
+        return R.drawable.ic_code;
+    }
+
+    /** The name a document is listed by: no ".pdf" or ".viz", a file's extension kept. */
+    static String title(String path) {
         String n = path.substring(path.lastIndexOf('/') + 1);
-        return n.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf") ? n.substring(0, n.length() - 4) : n;
+        String low = n.toLowerCase(java.util.Locale.ROOT);
+        return low.endsWith(".pdf") || low.endsWith(".viz") ? n.substring(0, n.length() - 4) : n;
     }
 
     private static String folder(String path) {

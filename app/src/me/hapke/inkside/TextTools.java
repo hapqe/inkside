@@ -113,6 +113,12 @@ final class TextTools {
         slp.gravity = Gravity.CENTER_VERTICAL;
         row.addView(size, slp);
         row.addView(textDefSizeLabel);
+        act.textSettingsButton = act.iconBtn(R.drawable.ic_tune, act.penTools::toggleTextSettingsPopup);
+        act.textSettingsButton.setContentDescription("Text settings");
+        LinearLayout.LayoutParams tsLp = act.iconLp();
+        tsLp.setMargins(act.dp(MainActivity.SPACE_MD), 0, 0, 0);
+        row.addView(act.textSettingsButton, tsLp);
+        act.penTools.stylePenSettingsButton();
         textDefSizeBar = size;
         refreshTextDefaultsRow();
         return row;
@@ -238,7 +244,7 @@ final class TextTools {
             act.latexRenderer.renderCard(text, done);
         } else {
             // A box the user sized keeps its width; otherwise wrap like a dropped text box.
-            float maxW = tf.userSized ? tf.width : CodeCanvasView.DROPPED_TEXT_MAX_W;
+            float maxW = tf.renderMaxWidth(CodeCanvasView.DROPPED_TEXT_MAX_W);
             act.latexRenderer.renderPlain(text, tf.color, tf.textSize, maxW, done);
         }
     }
@@ -248,6 +254,7 @@ final class TextTools {
         float[] c = act.canvas.getViewCenterWorld();
         act.canvas.addTextField(c[0], c[1]);
         act.persistence.scheduleSave();
+        onTextBoxDrawn();
     }
 
     TextView miniChip(String label, Runnable onClick) {
@@ -350,6 +357,25 @@ final class TextTools {
 
     /** Opens the text field for editing in place on the canvas. */
     void openTextFieldEditor(String id) {
+        openTextFieldEditor(id, true);
+    }
+
+    /** What a freshly drawn text box does (the text tool's settings menu). */
+    static final int OPENS_NOTHING = 0, OPENS_KEYBOARD = 1, OPENS_DICTATION = 2;
+    static final String[] OPENS_LABELS = {"Nothing", "Keyboard", "Dictate"};
+
+    /** A text box was just drawn: open it for typing or dictating, as the setting says. */
+    void onTextBoxDrawn() {
+        if (act.canvas == null || act.textBoxOpens == OPENS_NOTHING) return;
+        CanvasTextField tf = act.canvas.getSoleSelectedTextField();
+        if (tf == null || tf.contentBlock) return;
+        boolean dictate = act.textBoxOpens == OPENS_DICTATION && act.aiEnabled
+                && act.computers.hasHost() && act.voiceRecorder == null && !act.voiceTranscribing;
+        openTextFieldEditor(tf.id, !dictate);
+        if (dictate) act.dictation.toggleTextBoxDictation();
+    }
+
+    void openTextFieldEditor(String id, boolean keyboard) {
         if (act.canvas == null || id == null || act.centerPane == null) return;
         CanvasTextField existing = act.canvas.findTextField(id);
         if (existing == null || existing.contentBlock) return;
@@ -360,6 +386,8 @@ final class TextTools {
                 public void onInlineCommit(String fieldId, String text) {
                     if (act.isDead() || act.canvas == null) return;
                     // Live edits already applied the text; this settles layout and LaTeX.
+                    // An empty box stays: it can be tapped, typed into, selected, deleted
+                    // and added to the chat like any other (it shows a placeholder).
                     act.canvas.setTextFieldTextLive(fieldId, text);
                     CanvasTextField tf = act.canvas.findTextField(fieldId);
                     if (tf != null && tf.wantsRender()) {
@@ -376,7 +404,7 @@ final class TextTools {
                 }
             });
         }
-        act.inlineEditor.begin(id);
+        act.inlineEditor.begin(id, keyboard);
         act.refreshSelectionActions(act.canvas.hasActiveSelection());
     }
 

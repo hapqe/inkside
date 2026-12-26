@@ -26,6 +26,8 @@ final class StudyWeekDialog {
     private static final long LIVE_REFRESH_MS = 30_000L;
     /** Enough to tell whether an earlier week still reaches the first recorded session. */
     private static final long WEEK_MS = 7L * 24 * 3600 * 1000;
+    /** In a day's detail, studying less than this apart is one session. */
+    private static final long SESSION_GAP_MS = 5 * 60_000L;
 
     private final MainActivity act;
     private final StudyLog log;
@@ -59,6 +61,7 @@ final class StudyWeekDialog {
 
     void show() {
         if (act.rootLayout == null || log == null) return;
+        StudyWeekView.forgetProjects();
         final Runnable dismiss = () -> {
             if (shell != null && shell.getParent() != null) act.rootLayout.removeView(shell);
         };
@@ -116,7 +119,9 @@ final class StudyWeekDialog {
         // The schedule, in a rounded well.
         week = new StudyWeekView(act, new StudyWeekView.Host() {
             @Override
-            public void onSessionTapped(StudyLog.Session session) {}
+            public void onDayTapped(int day) {
+                showDay(day);
+            }
 
             @Override
             public void onSwipeWeek(int direction) {
@@ -190,6 +195,15 @@ final class StudyWeekDialog {
         long end = c.getTimeInMillis();
         List<StudyLog.Session> sessions = log.range(start, end);
         week.setWeek(start, sessions, offset == 0, animate);
+        long[] perDay = new long[7];
+        Calendar dc = Calendar.getInstance();
+        dc.setTimeInMillis(start);
+        for (int d = 0; d < 7; d++) {
+            long ds = dc.getTimeInMillis();
+            dc.add(Calendar.DAY_OF_MONTH, 1);
+            perDay[d] = log.msIn(ds, dc.getTimeInMillis());
+        }
+        week.setDayTotals(perDay);
 
         // Titles.
         SimpleDateFormat day = new SimpleDateFormat("d MMM", Locale.getDefault());
@@ -209,11 +223,11 @@ final class StudyWeekDialog {
         setEnabled(next, offset < 0);
         thisWeek.setVisibility(offset == 0 ? View.INVISIBLE : View.VISIBLE);
 
-        // Time per project (the folder of the document), most first.
+        // Time per project (the one the document lies in, at any depth), most first.
         java.util.LinkedHashMap<String, Long> perFolder = new java.util.LinkedHashMap<>();
         java.util.HashMap<String, String> sampleDoc = new java.util.HashMap<>();
         long total = 0;
-        for (StudyLog.Session se : sessions) {
+        for (StudyLog.Session se : log.recorded(start, end)) {
             long ms = Math.min(se.end, end) - Math.max(se.start, start);
             if (ms <= 0) continue;
             String folder = StudyWeekView.folderOf(se.doc);
@@ -227,8 +241,140 @@ final class StudyWeekDialog {
         java.util.Collections.sort(rows, (x, y) -> Long.compare(y.getValue(), x.getValue()));
         chips.removeAllViews();
         for (java.util.Map.Entry<String, Long> e : rows) {
-            addProject(e.getKey(), e.getValue(), week.blockColor(sampleDoc.get(e.getKey())));
+            String doc = sampleDoc.get(e.getKey());
+            addProject(e.getKey().isEmpty() ? "Unfiled" : StudyWeekView.projectNameOf(doc),
+                    e.getValue(), week.blockColor(doc));
         }
+    }
+
+    /** One day in detail: its total, the time per project and each stretch of studying. */
+    private void showDay(int day) {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(weekStart(offset));
+        c.add(Calendar.DAY_OF_MONTH, day);
+        final long from = c.getTimeInMillis();
+        c.add(Calendar.DAY_OF_MONTH, 1);
+        final long to = c.getTimeInMillis();
+
+        final View[] holder = new View[1];
+        final Runnable dismiss = () -> {
+            if (holder[0] != null && holder[0].getParent() != null) act.rootLayout.removeView(holder[0]);
+        };
+        View[] built = act.buildPanelShell(0.5f, 0.75f, dismiss);
+        holder[0] = built[0];
+        LinearLayout card = (LinearLayout) built[1];
+
+        card.addView(act.panelTitle(new SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(new Date(from))));
+        long total = log.msIn(from, to);
+        TextView sub = text(13, act.M3_ON_SURFACE_VARIANT, false);
+        sub.setText(total > 0 ? StudyWeekView.formatDuration(total) + " studied" : "Nothing studied");
+        card.addView(sub);
+
+        LinearLayout body = new LinearLayout(act);
+        body.setOrientation(LinearLayout.VERTICAL);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(act);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(body);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        scrollLp.topMargin = act.dp(MainActivity.SPACE_MD);
+        card.addView(scroll, scrollLp);
+
+        // Per project, most first: what the chips above show for the week, for this day.
+        java.util.LinkedHashMap<String, Long> perFolder = new java.util.LinkedHashMap<>();
+        java.util.HashMap<String, String> sampleDoc = new java.util.HashMap<>();
+        for (StudyLog.Session se : log.recorded(from, to)) {
+            long ms = Math.min(se.end, to) - Math.max(se.start, from);
+            if (ms <= 0) continue;
+            String folder = StudyWeekView.folderOf(se.doc);
+            Long cur = perFolder.get(folder);
+            perFolder.put(folder, (cur == null ? 0L : cur) + ms);
+            sampleDoc.put(folder, se.doc);
+        }
+        if (!perFolder.isEmpty()) {
+            body.addView(act.settingsPanel.optionsSectionLabel("Projects"));
+            java.util.List<java.util.Map.Entry<String, Long>> rows = new java.util.ArrayList<>(perFolder.entrySet());
+            java.util.Collections.sort(rows, (x, y) -> Long.compare(y.getValue(), x.getValue()));
+            for (java.util.Map.Entry<String, Long> e : rows) {
+                String folder = e.getKey();
+                body.addView(dayRow(week.blockColor(sampleDoc.get(folder)),
+                        folder.isEmpty() ? "Unfiled" : StudyWeekView.projectNameOf(sampleDoc.get(folder)),
+                        StudyWeekView.formatDuration(e.getValue())));
+            }
+        }
+
+        // Sessions: stretches of studying with less than five minutes between them, whatever
+        // was open (auto tracking records many short bursts, and switching documents splits
+        // them), each with the time actually studied and the documents it touched.
+        List<StudyLog.Session> parts = log.recorded(from, to);
+        if (!parts.isEmpty()) {
+            body.addView(act.settingsPanel.optionsSectionLabel("Sessions"));
+            int i = 0;
+            while (i < parts.size()) {
+                long s0 = Math.max(parts.get(i).start, from), s1 = Math.min(parts.get(i).end, to);
+                long studied = 0;
+                java.util.LinkedHashMap<String, Long> docs = new java.util.LinkedHashMap<>();
+                int j = i;
+                while (j < parts.size() && (j == i || parts.get(j).start - s1 <= SESSION_GAP_MS)) {
+                    StudyLog.Session p = parts.get(j);
+                    long a = Math.max(p.start, from), b = Math.min(p.end, to);
+                    studied += Math.max(0L, b - a);
+                    Long cur = docs.get(p.doc);
+                    docs.put(p.doc, (cur == null ? 0L : cur) + Math.max(0L, b - a));
+                    s1 = Math.max(s1, b);
+                    j++;
+                }
+                // Documents, most time first.
+                java.util.List<java.util.Map.Entry<String, Long>> byTime = new java.util.ArrayList<>(docs.entrySet());
+                java.util.Collections.sort(byTime, (x, y) -> Long.compare(y.getValue(), x.getValue()));
+                StringBuilder names = new StringBuilder();
+                for (java.util.Map.Entry<String, Long> e : byTime) {
+                    if (names.length() > 0) names.append(", ");
+                    names.append(StudyWeekView.titleOf(e.getKey()));
+                }
+                body.addView(dayRow(week.blockColor(byTime.get(0).getKey()),
+                        StudyWeekView.clock(s0) + " – " + StudyWeekView.clock(s1) + "   " + names,
+                        studied < 60_000L ? "<1 min" : StudyWeekView.formatDuration(studied)));
+                i = j;
+            }
+        }
+
+        LinearLayout footer = new LinearLayout(act);
+        footer.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        footer.addView(act.panelAction("Close", true, dismiss));
+        LinearLayout.LayoutParams footLp = MainActivity.matchWrap();
+        footLp.topMargin = act.dp(MainActivity.SPACE_MD);
+        card.addView(footer, footLp);
+
+        act.rootLayout.addView(holder[0], new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /** A coloured dot, a label and a time on the right. */
+    private View dayRow(int color, String label, String time) {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, act.dp(MainActivity.SPACE_SM + 2), 0, act.dp(MainActivity.SPACE_SM + 2));
+        View dot = new View(act);
+        GradientDrawable d = new GradientDrawable();
+        d.setCornerRadius(act.dp(4));
+        d.setColor(color);
+        dot.setBackground(d);
+        row.addView(dot, new LinearLayout.LayoutParams(act.dp(8), act.dp(8)));
+        TextView name = text(14, act.M3_ON_SURFACE, false);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setText(label);
+        LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nameLp.leftMargin = act.dp(10);
+        row.addView(name, nameLp);
+        TextView t = text(14, act.M3_ON_SURFACE_VARIANT, false);
+        t.setText(time);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.leftMargin = act.dp(12);
+        row.addView(t, tLp);
+        return row;
     }
 
     private void setEnabled(View v, boolean on) {
@@ -236,7 +382,7 @@ final class StudyWeekDialog {
         v.setAlpha(on ? 1f : 0.3f);
     }
 
-    private void addProject(String folder, long ms, int color) {
+    private void addProject(String label, long ms, int color) {
         LinearLayout item = new LinearLayout(act);
         item.setOrientation(LinearLayout.HORIZONTAL);
         item.setGravity(Gravity.CENTER_VERTICAL);
@@ -248,7 +394,7 @@ final class StudyWeekDialog {
         item.addView(dot, new LinearLayout.LayoutParams(act.dp(8), act.dp(8)));
         TextView name = text(14, act.M3_ON_SURFACE, false);
         name.setSingleLine(true);
-        name.setText(folder.isEmpty() ? "Unfiled" : folder.substring(folder.lastIndexOf('/') + 1));
+        name.setText(label);
         LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         nameLp.leftMargin = act.dp(8);

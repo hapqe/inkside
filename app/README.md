@@ -49,7 +49,9 @@ follows each change and runs every few seconds; off, only Sync now.
 - **Study week** (⋮ menu, or the calendar button beside the stopwatch) draws the time the
   stopwatch ran as a plain weekly schedule: a rounded block for every stretch, coloured by
   the folder of the document that was open, with the time spent per project above it and
-  past weeks one tap (or swipe) away. Sessions are logged in `StudyLog`
+  past weeks one tap (or swipe) away. With **Auto** on (`AutoTracker`), the stopwatch runs only while
+  an open document is being worked on (pen, hover, pan/zoom, typing, chat) and pauses
+  10 s after the last input, cut back to 2 s past it; the panel then shows today's time. Sessions are logged in `StudyLog`
   (`files/study_sessions.json`), per device rather than per workspace; one the app never
   got to close is recovered up to its last heartbeat.
 - **Tap a selected text field** (or double-tap one) to edit it in place.

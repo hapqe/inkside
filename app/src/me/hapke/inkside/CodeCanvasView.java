@@ -11,6 +11,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.os.Build;
+import android.os.Trace;
 import android.util.AttributeSet;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
@@ -61,6 +62,14 @@ public class CodeCanvasView extends View {
         /** A touch landed outside the field being edited — commit and close the editor. */
         default void onTextFieldEditDismissRequested() {}
 
+        /**
+         * The selection was shaken while being dragged (it is back where it was picked up).
+         * True when the shake set something off: the selection is then let go at the lift.
+         */
+        default boolean onSelectionShaken() {
+            return false;
+        }
+
         /** A text field was dragged open on the canvas (not a degenerate rect). */
         default void onTextFieldRectCreated() {}
 
@@ -109,6 +118,12 @@ public class CodeCanvasView extends View {
         /** Tip lifted — the scrub ends at whatever step it reached. */
         default void onUndoScrubEnd() {}
 
+        /**
+         * A quick three-finger swipe: exactly one undo ({@code dir} < 0) or redo, whatever
+         * the scrubber did on the way. Comes before {@link #onUndoScrubEnd} when it was open.
+         */
+        default void onUndoSwipe(int dir, boolean scrubbing) {}
+
         /** Whether undo / redo have anything to do changed. */
         default void onHistoryChanged(boolean canUndo, boolean canRedo) {}
 
@@ -126,6 +141,21 @@ public class CodeCanvasView extends View {
 
         /** The fingers lifted: open the document the switcher points at. */
         default void onDocSwitchEnd() {}
+
+        /** A quick three-finger swipe up or down: to the other of the last two documents. */
+        default void onDocSwipe() {}
+
+        /** A four-finger swipe copied the selection ({@code cut}: cut it). */
+        default void onClipboardGesture(boolean done, boolean cut) {}
+
+        /** A four-finger swipe set to paste: at world point (wx, wy). */
+        default void onPasteGesture(float wx, float wy) {}
+
+        /** Four fingers swiped a way set to {@code action}, a {@link GestureActions} id. */
+        default void onFourFingerAction(String action) {}
+
+        /** Something was copied or cut on the canvas: it is now the newest clipboard content. */
+        default void onCanvasCopied() {}
 
         /** A link chip was tapped: open {@code doc} ("" = this one) at page {@code page}. */
         default void onLinkTapped(String doc, int page) {}
@@ -145,6 +175,7 @@ public class CodeCanvasView extends View {
     private final float[] worldTmp = new float[2];
     private final float[] matrixValues = new float[9];
     private final RectF tmpRect = new RectF();
+    private final RectF tmpRect2 = new RectF();
     private final RectF visibleWorld = new RectF();
     private DashPathEffect selectionDash;
     private float cachedDashScale = -1f;
@@ -229,22 +260,32 @@ public class CodeCanvasView extends View {
      * primary button is released (or tip lifts while the button is up).
      */
     private boolean favoritesTipBlocked;
-    /** When the stylus was last seen, for palm rejection. */
+    /** When the stylus last touched, to tell a stroke whose lift went missing. */
     private long lastStylusAtMs;
-    /** Finger input is ignored for this long after the stylus lifts. */
-    private static final long PALM_WINDOW_MS = 900L;
     private boolean palmRejection = true;
     /**
-     * The current finger gesture's DOWN was swallowed as a palm, so the pan code never
-     * saw it start. Its later events must not reach that code as they are: the first
-     * move past the palm window was measured from the previous touch's down point,
-     * and the page jumped by the distance between the two.
+     * Every touch goes through this before the canvas sees it, and the hand resting on the glass
+     * is taken out of it ({@link PalmRejector} says how it is told apart).
      */
-    private boolean palmHeldGesture;
-    /** The held gesture was a hand by its size: swallowed until it lifts, never restarted. */
-    private boolean palmBySize;
-    /** Camera when the current finger gesture began, put back if it turns out to be a palm. */
+    private final PalmFilter palmFilter;
+    private final Runnable palmTimer = new Runnable() {
+        @Override
+        public void run() {
+            palmFilter.onTimer();
+        }
+    };
+    /** The view when each finger of the current touch came down, put back if it was the hand. */
+    private final android.util.SparseArray<float[]> cameraAtPointer = new android.util.SparseArray<>();
+    private android.content.SharedPreferences palmPrefs;
+    private final Runnable savePalmLearned = new Runnable() {
+        @Override
+        public void run() {
+            if (palmPrefs != null) palmPrefs.edit().putString("learned", palmFilter.rejector().saveLearned()).apply();
+        }
+    };
+    /** Camera when the current finger gesture began (the three-finger swipe and the chat swipe put it back). */
     private float palmStartScrollX, palmStartScrollY, palmStartScale = Float.NaN;
+    private long palmStartDownMs = -1L;
     /** Hover-flick favorites + radial on primary pen hold. Off → hold is eraser only. */
     private boolean quickFavoritesEnabled = true;
 
@@ -252,44 +293,44 @@ public class CodeCanvasView extends View {
         return palmRejection;
     }
 
-    // ---- Three-finger undo -------------------------------------------------------------
+    // ---- Three and four fingers --------------------------------------------------------
 
-    /** A three-finger drag left or right scrubs through undo/redo (Settings → Gestures). */
-    private boolean threeFingerUndo = true;
-    /** A quick three-finger tap opens the quick favorites where the fingers were. */
-    private boolean threeFingerFavorites = true;
-    private long threeDownMs;
-    private static final long THREE_TAP_MS = 350L;
-    private static final int THREE_NONE = 0, THREE_ARMED = 1, THREE_SCRUB = 2, THREE_DONE = 3,
-            THREE_DOCS = 4;
-    /** Three fingers sliding up or down switch documents (Settings → Gestures). */
-    private boolean threeFingerDocs = true;
-    private float threeOriginY;
+    private final FingerSwipes fingerSwipes;
+    /** The event {@link #fingerSwipes} is reading, for what three fingers landing has to end. */
+    private MotionEvent swipeEvent;
+    /** What four fingers swiping each way do, by {@link FingerSwipes}' directions (Settings → Gestures). */
+    private final String[] fourFingerActions = GestureActions.defaults();
+    /** Within this of a four-finger copy, another one cuts. */
+    private static final long FOUR_CUT_WINDOW_MS = 1500L;
+    private long fourCopiedAt;
 
+    public String getFourFingerAction(int direction) {
+        return fourFingerActions[direction];
+    }
+
+    public void setFourFingerAction(int direction, String action) {
+        fourFingerActions[direction] = action;
+        boolean any = false;
+        for (String a : fourFingerActions) any |= !GestureActions.NONE.equals(a);
+        fingerSwipes.fourOn = any;
+    }
+
+    /** Three fingers up or down: the last document, or the switcher if they stay (Settings → Gestures). */
     public boolean isThreeFingerDocs() {
-        return threeFingerDocs;
+        return fingerSwipes.docsOn;
     }
 
     public void setThreeFingerDocs(boolean on) {
-        threeFingerDocs = on;
+        fingerSwipes.docsOn = on;
     }
-    private int threeState = THREE_NONE;
-    private float threeStartX, threeStartY, threeOriginX;
 
+    /** Three fingers sideways: one undo or redo, or the scrubber if they stay (Settings → Gestures). */
     public boolean isThreeFingerUndo() {
-        return threeFingerUndo;
+        return fingerSwipes.undoOn;
     }
 
     public void setThreeFingerUndo(boolean on) {
-        threeFingerUndo = on;
-    }
-
-    public boolean isThreeFingerFavorites() {
-        return threeFingerFavorites;
-    }
-
-    public void setThreeFingerFavorites(boolean on) {
-        threeFingerFavorites = on;
+        fingerSwipes.undoOn = on;
     }
 
     private float pointerMeanX(MotionEvent e) {
@@ -304,98 +345,290 @@ public class CodeCanvasView extends View {
         return sum / Math.max(1, e.getPointerCount());
     }
 
-    /**
-     * Three fingers down: whatever the first two began (a pan, a pinch) is undone, and a
-     * clear sideways drag opens the undo scrubber, dragged on by the fingers. Everything
-     * until the last finger lifts belongs to this gesture.
-     */
-    private boolean handleThreeFingerScrub(MotionEvent event, int action) {
-        // A new touch always starts clean, even if the last one's end went missing.
-        if (action == MotionEvent.ACTION_DOWN) threeState = THREE_NONE;
-        if (threeState == THREE_NONE) {
-            if (!(threeFingerUndo || threeFingerFavorites || threeFingerDocs)
-                    || action != MotionEvent.ACTION_POINTER_DOWN
-                    || event.getPointerCount() != 3 || !document.isOpen()) {
-                return false;
+    /** Everything from three fingers landing until the last one lifts belongs to {@link FingerSwipes}. */
+    private boolean handleFingerSwipes(MotionEvent event, int action) {
+        swipeEvent = event;
+        return fingerSwipes.onEvent(action, event.getPointerCount(), pointerMeanX(event), pointerMeanY(event),
+                event.getEventTime());
+    }
+
+    private FingerSwipes.Host fingerSwipesHost() {
+        return new FingerSwipes.Host() {
+            @Override
+            public boolean ready() {
+                return document.isOpen();
             }
-            // End what two fingers started, and put the view back where it was.
-            if (!Float.isNaN(palmStartScale)) {
-                camScale = palmStartScale;
-                camScrollX = palmStartScrollX;
-                camScrollY = palmStartScrollY;
-                applyCamera();
+
+            @Override
+            public void landed() {
+                // End what two fingers started, and put the view back where it was.
+                if (!Float.isNaN(palmStartScale)) {
+                    camScale = palmStartScale;
+                    camScrollX = palmStartScrollX;
+                    camScrollY = palmStartScrollY;
+                    applyCamera();
+                }
+                MotionEvent cancel = MotionEvent.obtain(swipeEvent);
+                cancel.setAction(MotionEvent.ACTION_CANCEL);
+                try {
+                    onTouchEvent(cancel);
+                } finally {
+                    cancel.recycle();
+                }
+                invalidate();
             }
-            MotionEvent cancel = MotionEvent.obtain(event);
-            cancel.setAction(MotionEvent.ACTION_CANCEL);
-            try {
-                onTouchEvent(cancel);
-            } finally {
-                cancel.recycle();
+
+            @Override
+            public void undoSwipe(int dir, boolean scrubbing) {
+                android.util.Log.d("InksideGesture", "three fingers: " + (dir < 0 ? "undo" : "redo"));
+                if (listener != null) listener.onUndoSwipe(dir, scrubbing);
             }
-            threeState = THREE_ARMED;
-            threeStartX = pointerMeanX(event);
-            threeStartY = pointerMeanY(event);
-            threeDownMs = event.getEventTime();
-            invalidate();
-            return true;
+
+            @Override
+            public void scrubStart(float x, float y) {
+                performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+                if (listener != null) listener.onUndoScrubStart(x, y);
+            }
+
+            @Override
+            public void scrubDrag(float dx) {
+                if (listener != null) listener.onUndoScrubDrag(dx);
+            }
+
+            @Override
+            public void scrubEnd() {
+                if (listener != null) listener.onUndoScrubEnd();
+            }
+
+            @Override
+            public void docSwipe() {
+                android.util.Log.d("InksideGesture", "three fingers: last document");
+                if (listener != null) listener.onDocSwipe();
+            }
+
+            @Override
+            public void docsStart(float x, float y, boolean up) {
+                performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+                if (listener != null) listener.onDocSwitchStart(x, y, up);
+            }
+
+            @Override
+            public void docsDrag(float dy) {
+                if (listener != null) listener.onDocSwitchDrag(dy);
+            }
+
+            @Override
+            public void docsEnd() {
+                if (listener != null) listener.onDocSwitchEnd();
+            }
+
+            @Override
+            public void fourSwipe(int direction, float x, float y) {
+                finishFourFingerSwipe(direction, x, y);
+            }
+        };
+    }
+
+    /** Does what that swipe is set to; (x, y) is around where the fingers started. */
+    private void finishFourFingerSwipe(int direction, float x, float y) {
+        if (direction == FingerSwipes.NO_SWIPE) {
+            android.util.Log.d("InksideGesture", "four fingers: no clear swipe");
+            return;
         }
+        String action = fourFingerActions[direction];
+        android.util.Log.d("InksideGesture", "four fingers: " + direction + " = " + action);
+        if (GestureActions.NONE.equals(action)) return;
+        performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM);
         switch (action) {
-            case MotionEvent.ACTION_MOVE: {
-                float fx = pointerMeanX(event), fy = pointerMeanY(event);
-                if (threeState == THREE_ARMED) {
-                    float dx = fx - threeStartX, dy = fy - threeStartY;
-                    if (threeFingerUndo && Math.abs(dx) > touchSlop * 1.5f
-                            && Math.abs(dx) > Math.abs(dy) * 1.2f) {
-                        // Sideways: undo / redo.
-                        threeState = THREE_SCRUB;
-                        threeOriginX = threeStartX + Math.signum(dx) * touchSlop;
-                        performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
-                        if (listener != null) listener.onUndoScrubStart(threeStartX, threeStartY);
-                    } else if (threeFingerDocs && Math.abs(dy) > touchSlop * 1.5f
-                            && Math.abs(dy) > Math.abs(dx) * 1.2f) {
-                        // Up or down: switch documents.
-                        threeState = THREE_DOCS;
-                        threeOriginY = threeStartY + Math.signum(dy) * touchSlop;
-                        performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
-                        if (listener != null) listener.onDocSwitchStart(threeStartX, threeStartY, dy < 0);
-                    }
-                }
-                if (threeState == THREE_SCRUB && listener != null) {
-                    listener.onUndoScrubDrag(fx - threeOriginX);
-                }
-                if (threeState == THREE_DOCS && listener != null) {
-                    listener.onDocSwitchDrag(fy - threeOriginY);
-                }
-                return true;
+            case GestureActions.COPY: {
+                // Copying what was only just copied means cut.
+                long now = android.os.SystemClock.uptimeMillis();
+                boolean cut = now - fourCopiedAt < FOUR_CUT_WINDOW_MS && hasSelection();
+                boolean done = cut ? cutSelection() : copySelectionToClipboard();
+                fourCopiedAt = cut ? 0L : now;
+                android.util.Log.d("InksideGesture", (cut ? "cut " : "copy ") + done
+                        + " clip=" + clipStrokes.size() + "/" + clipImages.size() + "/" + clipTextFields.size());
+                if (listener != null) listener.onClipboardGesture(done, cut);
+                break;
             }
-            case MotionEvent.ACTION_POINTER_UP: {
-                // The first finger off ends it; the rest of the lift is swallowed.
-                if (threeState == THREE_SCRUB && listener != null) listener.onUndoScrubEnd();
-                if (threeState == THREE_DOCS && listener != null) listener.onDocSwitchEnd();
-                // Down and up again quickly, barely moved: a tap — the quick favorites.
-                if (threeState == THREE_ARMED && threeFingerFavorites && listener != null
-                        && event.getEventTime() - threeDownMs <= THREE_TAP_MS
-                        && Math.hypot(pointerMeanX(event) - threeStartX,
-                                pointerMeanY(event) - threeStartY) < touchSlop * 1.5f) {
-                    performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK);
-                    listener.onFavoritesRadialOpenRequested(threeStartX, threeStartY);
-                }
-                threeState = THREE_DONE;
-                return true;
+            case GestureActions.CUT: {
+                boolean done = cutSelection();
+                if (listener != null) listener.onClipboardGesture(done, true);
+                break;
             }
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
-                if (threeState == THREE_SCRUB && listener != null) listener.onUndoScrubEnd();
-                if (threeState == THREE_DOCS && listener != null) listener.onDocSwitchEnd();
-                threeState = THREE_NONE;
-                return true;
+            case GestureActions.PASTE: {
+                ensureInverse();
+                worldTmp[0] = x;
+                worldTmp[1] = y;
+                inverse.mapPoints(worldTmp);
+                android.util.Log.d("InksideGesture", "paste at " + worldTmp[0] + "," + worldTmp[1]
+                        + " clip=" + clipStrokes.size() + "/" + clipImages.size() + "/" + clipTextFields.size());
+                if (listener != null) listener.onPasteGesture(worldTmp[0], worldTmp[1]);
+                break;
+            }
             default:
-                return true;
+                if (listener != null) listener.onFourFingerAction(action);
+                break;
         }
     }
 
     public void setPalmRejection(boolean on) {
+        if (palmRejection == on) return;
         palmRejection = on;
+        removeCallbacks(palmTimer);
+        palmFilter.reset();
+    }
+
+    // ---- Finger mode: one finger is the pen ----------------------------------------------
+
+    /** A stroke a second finger joins this soon was the first finger of a pinch landing, not writing. */
+    private static final long FINGER_INK_GRACE_MS = 250L;
+    private static final int FINGER_IDLE = 0, FINGER_PEN = 1, FINGER_HANDS = 2;
+    private boolean fingerMode;
+    private int fingerState = FINGER_IDLE;
+    private long fingerPenDownMs;
+
+    /**
+     * Finger mode, for writing without a pen: one finger does what the pen does with the
+     * tool that is out (write, erase, lasso), two fingers still scroll and zoom. A real pen
+     * keeps working. The resting hand cannot be told from a writing finger here, so palm
+     * rejection is out of the way while this is on.
+     */
+    public void setFingerMode(boolean on) {
+        if (fingerMode == on) return;
+        fingerMode = on;
+        fingerState = FINGER_IDLE;
+        removeCallbacks(palmTimer);
+        palmFilter.reset();
+    }
+
+    public boolean isFingerMode() {
+        return fingerMode;
+    }
+
+    /** One finger's touch as the pen's: the same place and time, the pen's tool type, an even pressure. */
+    private static MotionEvent asPen(MotionEvent e, int action) {
+        MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
+        e.getPointerProperties(0, props[0]);
+        props[0].toolType = MotionEvent.TOOL_TYPE_STYLUS;
+        MotionEvent.PointerCoords[] c = {new MotionEvent.PointerCoords()};
+        int n = action == MotionEvent.ACTION_MOVE ? e.getHistorySize() : 0;
+        if (n > 0) e.getHistoricalPointerCoords(0, 0, c[0]);
+        else e.getPointerCoords(0, c[0]);
+        c[0].pressure = 0.5f;
+        MotionEvent out = MotionEvent.obtain(e.getDownTime(), n > 0 ? e.getHistoricalEventTime(0) : e.getEventTime(),
+                action, 1, props, c, e.getMetaState(), 0, e.getXPrecision(), e.getYPrecision(),
+                e.getDeviceId(), e.getEdgeFlags(), android.view.InputDevice.SOURCE_STYLUS, e.getFlags());
+        for (int h = 1; h <= n; h++) {
+            if (h < n) e.getHistoricalPointerCoords(0, h, c[0]);
+            else e.getPointerCoords(0, c[0]);
+            c[0].pressure = 0.5f;
+            out.addBatch(h < n ? e.getHistoricalEventTime(h) : e.getEventTime(), c, e.getMetaState());
+        }
+        return out;
+    }
+
+    private boolean dispatchAsPen(MotionEvent e, int action) {
+        MotionEvent pen = asPen(e, action);
+        try {
+            return super.dispatchTouchEvent(pen);
+        } finally {
+            pen.recycle();
+        }
+    }
+
+    /** A touch in finger mode. */
+    private boolean dispatchFingerMode(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            int tool = event.getToolType(0);
+            boolean pen = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER;
+            // A real pen is itself; with no document open there is nothing to write on.
+            fingerState = pen || !document.isOpen() ? FINGER_HANDS : FINGER_PEN;
+            fingerPenDownMs = event.getEventTime();
+            try {
+                requestUnbufferedDispatch(event);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (fingerState != FINGER_PEN) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) fingerState = FINGER_IDLE;
+            return super.dispatchTouchEvent(event);
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            // A second finger: this is scrolling or zooming. What the first one wrote while
+            // it was alone goes if it only just landed, and stays if it was well under way.
+            fingerState = FINGER_HANDS;
+            if (activeStroke != null && event.getEventTime() - fingerPenDownMs <= FINGER_INK_GRACE_MS) {
+                cancelShapeHold();
+                drawBaseline = null;
+                activeStroke = null;
+                clearInkPointer();
+                flushPendingPdfReady();
+                invalidate();
+            }
+            // The pen's gesture ends here; a stroke well under way is kept by this.
+            dispatchAsPen(event, MotionEvent.ACTION_CANCEL);
+            // The fingers' own gesture starts here, with the first finger where it is now.
+            MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
+            MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+            int first = event.getActionIndex() == 0 ? 1 : 0;
+            event.getPointerProperties(first, props[0]);
+            event.getPointerCoords(first, coords[0]);
+            MotionEvent down = MotionEvent.obtain(event.getDownTime(), event.getEventTime(), MotionEvent.ACTION_DOWN,
+                    1, props, coords, event.getMetaState(), 0, event.getXPrecision(), event.getYPrecision(),
+                    event.getDeviceId(), event.getEdgeFlags(), event.getSource(), event.getFlags());
+            try {
+                super.dispatchTouchEvent(down);
+            } finally {
+                down.recycle();
+            }
+            return super.dispatchTouchEvent(event);
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) fingerState = FINGER_IDLE;
+        return dispatchAsPen(event, action);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (fingerMode) return dispatchFingerMode(event);
+        if (!palmRejection) return super.dispatchTouchEvent(event);
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            // Asked on the real event: a touch held back reaches onTouchEvent outside of it.
+            try {
+                requestUnbufferedDispatch(event);
+            } catch (Throwable ignored) {
+            }
+        }
+        return palmFilter.onTouch(event, panFlinging || !panScroller.isFinished());
+    }
+
+    /** What the palm filter lets through, on to the canvas's own handling. */
+    private boolean deliverFilteredTouch(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) cameraAtPointer.clear();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            int i = e.getActionIndex();
+            int tool = e.getToolType(i);
+            if (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER) {
+                cameraAtPointer.put(e.getPointerId(i), new float[]{camScale, camScrollX, camScrollY});
+            }
+        }
+        return super.dispatchTouchEvent(e);
+    }
+
+    /** A contact the canvas had turned out to be the hand: the view goes back to where it was before it. */
+    private void undoHandContact(int pointerId) {
+        float[] cam = cameraAtPointer.get(pointerId);
+        cameraAtPointer.remove(pointerId);
+        if (cam == null || !document.isOpen()) return;
+        stopPanFling();
+        camScale = cam[0];
+        camScrollX = cam[1];
+        camScrollY = cam[2];
+        applyCamera();
+        markMatrixDirty();
+        invalidate();
     }
 
     /** A thin outline around pen strokes (and text) that are close to the page colour. */
@@ -441,108 +674,13 @@ public class CodeCanvasView extends View {
         }
     }
 
-    /**
-     * True when this finger touch should be dropped because the hand it belongs to is
-     * resting while the stylus writes. Writing on a tablet means a palm lands on the
-     * glass constantly; without this it pans the canvas out from under the nib.
-     */
-    private boolean rejectAsPalm(MotionEvent event, int toolType) {
-        if (!palmRejection) return false;
-        if (toolType == MotionEvent.TOOL_TYPE_STYLUS
-                || toolType == MotionEvent.TOOL_TYPE_ERASER) {
-            return false;
-        }
-        // A cancel has to get through whatever else is true: it is the event that
-        // clears the ink state, and swallowing it left activeStroke set forever, after
-        // which this method rejected every finger touch and the page could not be
-        // panned again until the pen was used.
-        if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) return false;
-        if (activeStroke != null || inkPointerId >= 0) {
-            // Same trap by a slower route: if the pen stroke was abandoned rather than
-            // lifted, nothing will ever clear it. Treat a long-stale stroke as gone —
-            // but only when a fresh touch starts, never mid-gesture: a pen held still
-            // sends no events, and cutting its stroke off would be worse than the trap.
-            boolean fresh = event.getActionMasked() == MotionEvent.ACTION_DOWN;
-            if (fresh && System.currentTimeMillis() - lastStylusAtMs > INK_ABANDON_MS) {
-                abandonInkStroke();
-                return false;
-            }
-            return true;
-        }
-        // The hand itself: a contact far wider than a fingertip, pen or no pen.
-        if (palmSizedContact(event)) {
-            palmBySize = true;
-            return true;
-        }
-        // Just after the pen, a touch where the writing hand rests is that hand, even
-        // while its first contact is still small (the edge of the hand lands first).
-        // A finger anywhere else is the other hand, and gets through at once.
-        if (System.currentTimeMillis() - lastStylusAtMs < PALM_WINDOW_MS) {
-            return inWritingHandZone(event);
-        }
-        return false;
-    }
-
-    /** Puts the camera back where the gesture found it and ends the gesture; the rest is swallowed. */
-    private void cancelGestureAsPalm(MotionEvent event) {
-        if (!Float.isNaN(palmStartScale) && document.isOpen()) {
-            camScale = palmStartScale;
-            camScrollX = palmStartScrollX;
-            camScrollY = palmStartScrollY;
-            applyCamera();
-        }
-        MotionEvent cancel = MotionEvent.obtain(event);
-        cancel.setAction(MotionEvent.ACTION_CANCEL);
-        try {
-            onTouchEvent(cancel);
-        } finally {
-            cancel.recycle();
-        }
-        palmHeldGesture = true;
-        invalidate();
-    }
-
-    /** Fingertips touch 7–11 mm across; the side of a hand or a palm, well over this. */
-    private static final float PALM_CONTACT_MM = 16f;
-    /** How far from the nib the writing hand rests. */
-    private static final float HAND_REACH_MM = 110f;
-    /** How far above the nib the hand can still be (it mostly rests beside and below). */
-    private static final float HAND_ABOVE_MM = 20f;
+    /** A single touch event never moves a real finger this far; a palm landing does. */
+    private static final float JUMP_MM = 30f;
 
     private float mmToPx(float mm) {
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         float dpi = dm.xdpi > 1f ? dm.xdpi : dm.densityDpi;
         return mm * dpi / 25.4f;
-    }
-
-    /**
-     * True when any finger contact in the event is as wide as a hand. Touchscreens
-     * that report no contact size give 0 here, and then only the time and place
-     * rules below apply.
-     */
-    private boolean palmSizedContact(MotionEvent event) {
-        float limit = mmToPx(PALM_CONTACT_MM);
-        for (int i = 0; i < event.getPointerCount(); i++) {
-            int tool = event.getToolType(i);
-            if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) continue;
-            if (Math.max(event.getTouchMajor(i), event.getToolMajor(i)) >= limit) return true;
-        }
-        return false;
-    }
-
-    /** True when a finger of this event lies where the hand holding the pen rests. */
-    private boolean inWritingHandZone(MotionEvent event) {
-        if (Float.isNaN(lastPenX)) return true;
-        float reach = mmToPx(HAND_REACH_MM);
-        float above = mmToPx(HAND_ABOVE_MM);
-        for (int i = 0; i < event.getPointerCount(); i++) {
-            int tool = event.getToolType(i);
-            if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) continue;
-            float dx = event.getX(i) - lastPenX;
-            float dy = event.getY(i) - lastPenY;
-            if (dy >= -above && dx * dx + dy * dy <= reach * reach) return true;
-        }
-        return false;
     }
 
     /** No pen event for this long with a stroke still open = the stroke is never coming back. */
@@ -789,6 +927,7 @@ public class CodeCanvasView extends View {
         if (activeStroke != null && !activeStroke.samples.isEmpty()) {
             Stroke done = activeStroke;
             done.recomputeBounds();
+            done.thin();
             recordUndoPoint();
             inkStrokes.add(done);
             commitStrokeToBackdrop(done);
@@ -915,8 +1054,13 @@ public class CodeCanvasView extends View {
     /** Place an artifact at the middle of what is on screen. */
     public CanvasImage addLiveArtifact(String path) {
         float[] c = getViewCenterWorld();
+        return addLiveArtifact(path, c[0], c[1]);
+    }
+
+    /** Place an artifact centred on a world point (a drop). */
+    public CanvasImage addLiveArtifact(String path, float worldX, float worldY) {
         float w = defaultLiveWidth();
-        CanvasImage img = new CanvasImage(null, c[0], c[1], w, w * 0.66f);
+        CanvasImage img = new CanvasImage(null, worldX, worldY, w, w * 0.66f);
         img.livePath = path;
         recordUndoPoint();
         images.add(img);
@@ -1066,6 +1210,12 @@ public class CodeCanvasView extends View {
     private static final float OVERSCROLL_CHARGE_PX = 480f;
     /** Ring full: the indicator shows "ready", and releasing now adds a page. */
     private static final float OVERSCROLL_READY = 0.999f;
+    /**
+     * A finger still this fast when it lifts was flicking, not pulling (dp/s): no page. Quick
+     * swipes towards the end of a long document filled the ring on the way and added blank
+     * pages nobody asked for; a pull that means it slows down to let go.
+     */
+    private static final float OVERSCROLL_COMMIT_MAX_SPEED_DP = 1000f;
     /** Ready state already announced with a haptic tick for this pull. */
     private boolean overscrollReadyFelt;
     /** Resting inset above first / below last page (dp). */
@@ -1127,7 +1277,9 @@ public class CodeCanvasView extends View {
     private boolean transformingSelection;
     private float selLastScreenX, selLastScreenY;
 
-    private enum SelGesture { NONE, MOVE, ROTATE, SCALE, RESIZE }
+    private enum SelGesture { NONE, MOVE, ROTATE, SCALE, RESIZE, STRETCH }
+    /** {@link SelGesture#STRETCH}: which edge is dragged — 0 top, 1 bottom, 2 left, 3 right. */
+    private int stretchEdge = -1;
     private SelGesture selGesture = SelGesture.NONE;
     private int resizeHandle = -1;
     private final RectF resizeStartUnion = new RectF();
@@ -1224,12 +1376,7 @@ public class CodeCanvasView extends View {
     private final Runnable coalescePdfReadyRunnable = this::flushCoalescedPdfReady;
     private boolean pdfReadyCoalescePosted;
     private final java.util.concurrent.ExecutorService navRebuildExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "cc-nav-rebuild");
-                t.setDaemon(true);
-                t.setPriority(Thread.NORM_PRIORITY - 1);
-                return t;
-            });
+            Pools.create("cc-nav-rebuild", 1, Thread.NORM_PRIORITY - 1);
     private volatile boolean navRebuildInFlight;
     /**
      * Set when the frozen scene's content (not just its camera) is out of date, so the
@@ -1265,12 +1412,7 @@ public class CodeCanvasView extends View {
     private final SceneKit[] navBandKits = {navKit, new SceneKit(), new SceneKit(), new SceneKit()};
     private final Canvas[] navBandCanvases = {new Canvas(), new Canvas(), new Canvas(), new Canvas()};
     private final java.util.concurrent.ExecutorService navBandPool =
-            java.util.concurrent.Executors.newFixedThreadPool(NAV_BANDS - 1, r -> {
-                Thread t = new Thread(r, "cc-nav-band");
-                t.setDaemon(true);
-                t.setPriority(Thread.NORM_PRIORITY - 1);
-                return t;
-            });
+            Pools.create("cc-nav-band", NAV_BANDS - 1, Thread.NORM_PRIORITY - 1);
     /** Text fields and images share draw state internally; one draws at a time. */
     private final Object sharedItemDrawLock = new Object();
     private Bitmap navBuildBitmap;
@@ -1322,6 +1464,13 @@ public class CodeCanvasView extends View {
         CanvasTextField skipEditing;
         /** Leave out the document's pages (paper + PDF): the export's annotation layer. */
         boolean skipDocument;
+        /**
+         * Output px per world unit of a render that is not the view (thumbnail, slide,
+         * screenshot), or 0: its pages are drawn without touching the view's PDF caches.
+         */
+        float offscreenPx;
+        /** {@link #currentLodFp()} when the snapshot was taken; null = no page images. */
+        long[] lodFp;
     }
 
     /**
@@ -1349,11 +1498,78 @@ public class CodeCanvasView extends View {
         float[] segs;
         int[] segColors;
 
+        /** Thinned geometry ({@link #thinnedGeom}): the full geometry it was made from, and its zoom bucket. */
+        StrokeGeom thinBase;
+        int thinBucket;
+
         StrokeGeom(Path[] paths, float[] widths, int version) {
             this.paths = paths;
             this.widths = widths;
             this.version = version;
         }
+    }
+
+    /**
+     * Zoomed out, a stroke's samples lie far closer together on screen than a pixel: a line
+     * of handwriting at 0.15 has 20-30 samples per screen pixel of travel, each a quad and
+     * a stroke join the rasteriser works through. Below this zoom the stroke is drawn from
+     * a copy with samples closer than {@link #THIN_TOLERANCE_PX} screen pixels dropped.
+     */
+    private static final float THIN_BELOW_SCALE = 2f;
+    private static final float THIN_TOLERANCE_PX = 0.6f;
+    /** Widths may differ this much within one path of a thinned stroke (too thin to see). */
+    private static final float THIN_WIDTH_TOLERANCE = 0.15f;
+
+    /** Half-octave zoom bucket: the thinned copy is reused across nearby zooms. */
+    private static int thinBucket(float scale) {
+        return (int) Math.floor(-2.0 * Math.log(Math.max(1e-4f, scale)) / Math.log(2.0));
+    }
+
+    /**
+     * The thinned geometry of {@code s} for {@code scale}, or null to draw the full one.
+     * Built once per zoom bucket and dropped with the full geometry (any edit nulls it).
+     */
+    private StrokeGeom thinnedGeom(Stroke s, StrokeGeom full, float scale) {
+        if (scale >= THIN_BELOW_SCALE || full == null || s.samples.size() < 6) return null;
+        int bucket = thinBucket(scale);
+        StrokeGeom t = s.thinGeom;
+        if (t != null && t.thinBase == full && t.thinBucket == bucket) return t;
+        // The largest zoom in the bucket, so the tolerance never exceeds THIN_TOLERANCE_PX.
+        float bucketScale = (float) Math.pow(2.0, -bucket / 2.0);
+        float tol = THIN_TOLERANCE_PX / bucketScale;
+        List<Sample> src = s.samples;
+        int n = src.size();
+        ArrayList<Sample> kept = new ArrayList<>(Math.min(n, 32));
+        Sample last = src.get(0);
+        kept.add(last);
+        float tol2 = tol * tol;
+        for (int i = 1; i < n - 1; i++) {
+            Sample p = src.get(i);
+            float dx = p.x - last.x, dy = p.y - last.y;
+            boolean widthJump = Math.abs(p.width - last.width) > last.width * 0.3f;
+            if (dx * dx + dy * dy >= tol2 || widthJump) {
+                kept.add(p);
+                last = p;
+            }
+        }
+        kept.add(src.get(n - 1));
+        StrokeGeom built = null;
+        if (kept.size() * 4 <= n * 3 && kept.size() >= 3) {
+            built = buildStrokeGeom(kept, full.version, THIN_WIDTH_TOLERANCE);
+        }
+        // Nothing worth dropping: remember that (thinGeom == full) so it is not tried again.
+        StrokeGeom result = built != null ? built : full;
+        if (result != full) {
+            result.thinBase = full;
+            result.thinBucket = bucket;
+            s.thinGeom = result;
+            return result;
+        }
+        StrokeGeom marker = new StrokeGeom(full.paths, full.widths, full.version);
+        marker.thinBase = full;
+        marker.thinBucket = bucket;
+        s.thinGeom = marker;
+        return marker;
     }
 
     private static final float GEOM_WIDTH_TOLERANCE = 0.04f;
@@ -1385,6 +1601,8 @@ public class CodeCanvasView extends View {
         org.json.JSONObject json;
         /** Cached draw geometry; see {@link StrokeGeom}. Dropped on any geometry change. */
         volatile StrokeGeom geom;
+        /** Zoomed-out copy of {@link #geom}; valid only while its thinBase is the current geom. */
+        volatile StrokeGeom thinGeom;
         /**
          * Samples as undo snapshots hold them, shared by every snapshot taken while the
          * stroke is unchanged. Each pen-up snapshots the whole document; copying every
@@ -1404,6 +1622,38 @@ public class CodeCanvasView extends View {
         boolean revealed;
         /** Line style ({@link #LINE_SOLID} …): pen strokes and shape borders. */
         int dash;
+        /** Samples already thinned ({@link InkThinning}); saved, so a load does not redo it. */
+        boolean thinned;
+        /**
+         * Who drew it when it was not the user: "professor" for Professor mode's pen, else null.
+         * Saved, so the professor can take its own ink away later (another session, after a
+         * restart) and never the user's. A copy the user makes of it is theirs.
+         */
+        String guest;
+
+        /** Drops the samples a finished pen stroke does not need. Once per stroke. */
+        void thin() {
+            if (thinned) return;
+            thinned = true;
+            // Pen and glow strokes are drawn as a smoothed line through the samples.
+            if (brush != BRUSH_INK && brush != BRUSH_GLOW) return;
+            int n = samples.size();
+            if (n <= 2) return;
+            float[] xs = new float[n], ys = new float[n], ws = new float[n];
+            for (int i = 0; i < n; i++) {
+                Sample p = samples.get(i);
+                xs[i] = p.x;
+                ys[i] = p.y;
+                ws[i] = p.width;
+            }
+            boolean[] keep = InkThinning.keep(xs, ys, ws, n);
+            List<Sample> kept = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) if (keep[i]) kept.add(samples.get(i));
+            if (kept.size() == n) return;
+            samples.clear();
+            samples.addAll(kept);
+            recomputeBounds();
+        }
 
         Stroke(int color, String colorName) {
             this.color = color;
@@ -1485,6 +1735,7 @@ public class CodeCanvasView extends View {
             n.fill = fill;
             n.revealed = revealed;
             n.dash = dash;
+            n.thinned = thinned;
             for (Sample p : samples) {
                 n.samples.add(new Sample(p.x, p.y, p.width));
             }
@@ -1513,6 +1764,12 @@ public class CodeCanvasView extends View {
         favoritesRadial = new RadialFavoritesPainter(context);
         favoritesRadial.setDensity(getResources().getDisplayMetrics().density);
         favoritesRadial.setRedraw(this::invalidate);
+        favoritesRadial.setBrushDrawer((c, b, color, cx, cy, size) -> {
+            c.save();
+            c.translate(cx - size / 2f, cy - size / 2f);
+            drawBrushPreview(c, b, color, size * 0.07f, size, size);
+            c.restore();
+        });
         radialTipLongPress = this::onRadialTipLongPress;
         setFocusable(true);
         setFocusableInTouchMode(true);
@@ -1574,8 +1831,8 @@ public class CodeCanvasView extends View {
         gimbalStrokePaint.setStyle(Paint.Style.STROKE);
         gimbalStrokePaint.setStrokeWidth(2f);
 
-        applyCodeStyle(ThemeConfig.CODE_STYLES[0]);
-        applyAppTheme(ThemeConfig.APP_THEMES[0]);
+        applyCodeStyle(ThemeConfig.current().code);
+        applyAppTheme(ThemeConfig.current());
 
         document.setPageReadyListener(() -> post(this::onDocumentPageReady));
 
@@ -1606,6 +1863,7 @@ public class CodeCanvasView extends View {
             public boolean onScale(ScaleGestureDetector detector) {
                 if (transformingSelection || movingSelection) return false;
                 float factor = detector.getScaleFactor();
+                if (factor < 0.7f || factor > 1.45f) return false;
                 float fx = detector.getFocusX();
                 float fy = detector.getFocusY();
                 float scaleFx = documentFitsHorizontally() ? getWidth() * 0.5f : fx;
@@ -1641,11 +1899,44 @@ public class CodeCanvasView extends View {
             }
         });
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        fingerSwipes = new FingerSwipes(touchSlop, getResources().getDisplayMetrics().density, fingerSwipesHost());
         ViewConfiguration vc = ViewConfiguration.get(context);
         minFlingVelocity = vc.getScaledMinimumFlingVelocity();
         maxFlingVelocity = vc.getScaledMaximumFlingVelocity();
         panScroller = new OverScroller(context);
         panScroller.setFriction(ViewConfiguration.getScrollFriction() * PAN_FLING_FRICTION);
+        palmFilter = new PalmFilter(mmToPx(1f), new PalmFilter.Sink() {
+            @Override
+            public boolean deliver(MotionEvent e) {
+                return deliverFilteredTouch(e);
+            }
+
+            @Override
+            public void handWithdrawn(int pointerId) {
+                undoHandContact(pointerId);
+            }
+
+            @Override
+            public void schedule(long delayMs) {
+                removeCallbacks(palmTimer);
+                postDelayed(palmTimer, delayMs);
+            }
+        });
+        // What fingertips are like on this screen, and which hand holds the pen, carry over.
+        palmPrefs = context.getSharedPreferences("palm", Context.MODE_PRIVATE);
+        palmFilter.rejector().restoreLearned(palmPrefs.getString("learned", null));
+        palmFilter.rejector().setListener(new PalmRejector.Listener() {
+            @Override
+            public void contactEnded(String summary) {
+                android.util.Log.d("InksidePalm", summary);
+            }
+
+            @Override
+            public void learnedChanged() {
+                removeCallbacks(savePalmLearned);
+                postDelayed(savePalmLearned, 3000L);
+            }
+        });
         gestureDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public void onLongPress(MotionEvent e) {
@@ -1936,16 +2227,31 @@ public class CodeCanvasView extends View {
         if (Math.max(w, h) > maxPx) scale = maxPx / (float) Math.max(w, h);
         int bw = Math.max(2, Math.round(w * scale));
         int bh = Math.max(2, Math.round(h * scale));
-        Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
-        Canvas c = new Canvas(bmp);
-        c.scale(scale, scale);
-        c.translate(-x, -y);
-        draw(c);
-        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-        bmp.compress(Bitmap.CompressFormat.PNG, 92, bos);
-        bmp.recycle();
-        return bos.toByteArray();
+        Bitmap bmp = null;
+        // A bitmap canvas is drawn in software, which cannot draw the GPU-only copies the
+        // screen uses (the backdrop's, the scroll bands'): drawing them threw and closed
+        // the app on "Add selection to chat". Use the plain pixels for this draw.
+        softwareDraw = true;
+        try {
+            bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            c.scale(scale, scale);
+            c.translate(-x, -y);
+            draw(c);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.PNG, 92, bos);
+            return bos.toByteArray();
+        } catch (RuntimeException | OutOfMemoryError e) {
+            android.util.Log.w("CodeCanvasView", "capture failed", e);
+            return null;
+        } finally {
+            softwareDraw = false;
+            if (bmp != null) bmp.recycle();
+        }
     }
+
+    /** True while drawing into a bitmap (software): GPU-only bitmaps must not be drawn. */
+    private boolean softwareDraw;
 
     public boolean hasDocument() {
         return document.isOpen();
@@ -2006,8 +2312,9 @@ public class CodeCanvasView extends View {
             matrixBackup = new float[9];
             viewMatrix.getValues(matrixBackup);
         }
+        clearLodCache();
         document.open(ctx, path, pdfBytes, annotationPageCount, blankOwned, blankPrefix);
-        documentBytesHash = hashBytes(pdfBytes);
+        documentBytesHash = document.contentKey;
         searchHits.clear();
         document.applyTheme(chromeLight);
         appendPageRequested = false;
@@ -2025,12 +2332,33 @@ public class CodeCanvasView extends View {
         if (keepView && matrixBackup != null) {
             viewMatrix.setValues(matrixBackup);
             syncCameraFromMatrix();
+            // The saved view may come from another canvas width (a side panel open then,
+            // the other device): a page that fits is centred in this one.
+            settleCameraX();
             markMatrixDirty();
         } else {
             fitDocumentInView();
         }
+        primeDocumentView();
         markSceneDirty();
         invalidate();
+    }
+
+    /** Low-res pages for whatever the camera shows now, so a just-opened document is not blank. */
+    private void primeDocumentView() {
+        int w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) {
+            document.primeView(0, 0);
+            return;
+        }
+        Matrix inv = new Matrix();
+        if (!viewMatrix.invert(inv)) {
+            document.primeView(0, 0);
+            return;
+        }
+        RectF r = new RectF(0, 0, w, h);
+        inv.mapRect(r);
+        document.primeView(document.pageIndexAt(r.top), document.pageIndexAt(r.bottom));
     }
 
     /** The PDF's own page behind document page {@code index}, or −1 for an app-only page. */
@@ -2076,8 +2404,76 @@ public class CodeCanvasView extends View {
         return document.blankPrefix;
     }
 
+    /**
+     * Releases rebuildable caches: page bitmaps ({@link DocumentPages#trimMemory}) and
+     * the spare scene buffers — the scroll build buffer, the rebuild back buffer and
+     * the GPU copy, one overscanned 4096px bitmap (~67MB) each, which otherwise stay
+     * allocated for good. {@code dropBackdrop} lets the backdrop itself go too; the
+     * next frame redraws it.
+     */
+    /**
+     * A few seconds after the view came to rest, let go of what only scrolling uses: the
+     * second scene buffer the background redraw swaps with, the back buffer, and the scroll
+     * bands. On the pad that is 4096x4096 (67 MB) each for the buffers plus up to ~100 MB of
+     * bands, held for as long as the document stayed open. The next scroll makes them again
+     * off the UI thread; the backdrop on screen and its GPU copy stay.
+     */
+    private static final long IDLE_RELEASE_MS = 4000L;
+    private final Runnable idleReleaseRunnable = this::releaseIdleBuffers;
+
+    private void scheduleIdleRelease() {
+        removeCallbacks(idleReleaseRunnable);
+        postDelayed(idleReleaseRunnable, IDLE_RELEASE_MS);
+    }
+
+    private void releaseIdleBuffers() {
+        if (isNavigating() || navSnapshotActive || navRebuildBusy || navRebuildInFlight
+                || pinchScaling || overscrollSnapping) {
+            scheduleIdleRelease();
+            return;
+        }
+        if (navBuildBitmap != null && !navBuildBitmap.isRecycled()) navBuildBitmap.recycle();
+        navBuildBitmap = null;
+        releaseSceneBackdropBack();
+        resetBands();
+        synchronized (bandScratch) {
+            for (Bitmap b : bandScratch) b.recycle();
+            bandScratch.clear();
+        }
+        document.trimIdle();
+        prebuildLodPages();
+    }
+
+    public void trimMemory(boolean dropBackdrop) {
+        document.trimMemory();
+        clearLodCache();
+        if (dropBackdrop) dropParked();
+        removeCallbacks(hwRefreshRunnable);
+        if (!isNavigating() && !navSnapshotActive) {
+            resetBands();
+            synchronized (bandScratch) {
+                for (Bitmap b : bandScratch) b.recycle();
+                bandScratch.clear();
+            }
+        }
+        // The rebuild thread draws into these and copies from the backdrop.
+        if (navRebuildBusy || navRebuildInFlight) return;
+        if (navBuildBitmap != null && !navBuildBitmap.isRecycled()) navBuildBitmap.recycle();
+        navBuildBitmap = null;
+        releaseSceneBackdropBack();
+        releaseBackdropHw();
+        if (!dropBackdrop || navSnapshotActive) return;
+        recycleBackdropBitmap(sceneBackdrop);
+        sceneBackdrop = null;
+        sceneBackdropCanvas.setBitmap(null);
+        sceneBackdropReady = false;
+        sceneBackdropDirty = true;
+    }
+
     public void closeDocument() {
+        clearLodCache();
         searchHits.clear();
+        clearSyncConflicts();
         document.close();
         document.resetLooks();
         appendPageRequested = false;
@@ -2097,6 +2493,22 @@ public class CodeCanvasView extends View {
         invalidate();
     }
 
+    /** True when pages can be added and removed in place, the PDF following in the background. */
+    public boolean isPaperOnlyDocument() {
+        return document.isPaperOnly();
+    }
+
+    /**
+     * The open paper-only document's PDF was written again with {@code pages} empty pages.
+     * Nothing on screen changes. Ignored when the page count moved on meanwhile: the write
+     * for that count follows.
+     */
+    public void blankFileWritten(String path, int pages, long bytesHash) {
+        if (!document.isPaperOnly() || !document.path.equals(path) || document.pageCount != pages) return;
+        document.blankFileWritten(bytesHash);
+        documentBytesHash = bytesHash;
+    }
+
     /** Grow page stack by one (after host rewrote blank PDF or for virtual pages). */
     public void appendDocumentPage() {
         if (!document.isOpen()) return;
@@ -2113,7 +2525,7 @@ public class CodeCanvasView extends View {
      * existing content stays visually fixed.
      */
     public void prependDocumentPage() {
-        if (!document.isOpen()) return;
+        if (!document.isOpen() || hasSyncConflicts()) return;
         float stride = document.pageHeight + DocumentPages.PAGE_GAP;
         shiftDocumentContent(0f, stride);
         // Keep the viewport visually fixed: content moved down by stride.
@@ -2134,7 +2546,7 @@ public class CodeCanvasView extends View {
     }
 
     public boolean canDeleteDocumentPage(int index) {
-        if (!document.isOpen() || document.pageCount <= 1) return false;
+        if (!document.isOpen() || document.pageCount <= 1 || hasSyncConflicts()) return false;
         if (index < 0 || index >= document.pageCount) return false;
         if (document.blankOwned) return true;
         // Imported PDFs: only virtual prefix/suffix blanks.
@@ -2207,7 +2619,7 @@ public class CodeCanvasView extends View {
      * any other page change.
      */
     public void applyPageOrder(int[] order) {
-        if (!document.isOpen() || order == null || order.length == 0) return;
+        if (!document.isOpen() || order == null || order.length == 0 || hasSyncConflicts()) return;
         final float stride = document.pageHeight + DocumentPages.PAGE_GAP;
         final int oldCount = document.pageCount;
         List<List<Stroke>> strokesBy = new ArrayList<>();
@@ -2340,6 +2752,20 @@ public class CodeCanvasView extends View {
     }
 
     /** Rebuild viewMatrix from ScrollView-style camera (scale + scroll). */
+    /** Test hook (adb, performance runs): zoom to {@code s} around the view centre. */
+    void debugZoom(float s) {
+        if (s <= 0.01f || getWidth() <= 0) return;
+        float cx = getWidth() / 2f, cy = getHeight() / 2f;
+        float wx = (cx + camScrollX) / camScale, wy = (cy + camScrollY) / camScale;
+        camScale = s;
+        camScrollX = Math.round(wx * s - cx);
+        camScrollY = Math.round(wy * s - cy);
+        applyCamera();
+        sceneBackdropDirty = true;
+        post(warmBackdropRunnable);
+        invalidate();
+    }
+
     private void applyCamera() {
         viewMatrix.reset();
         viewMatrix.postScale(camScale, camScale);
@@ -2351,6 +2777,7 @@ public class CodeCanvasView extends View {
         float scale = (float) Math.hypot(sx, shy);
         cachedViewScale = scale < 0.01f ? 0.01f : scale;
         fireSceneChanged(false);
+        notePageBadgeCamera();
         if (navSnapshotActive) {
             trackNavVelocity(matrixValues[Matrix.MTRANS_X], matrixValues[Matrix.MTRANS_Y]);
             updateNavSnapshotTransform();
@@ -2534,21 +2961,23 @@ public class CodeCanvasView extends View {
 
     /**
      * On finger-up: commit if the ring was nearly full, otherwise snap back.
+     * @param releaseSpeedY the finger's vertical speed as it lifted (px/s)
      * @return true if a page was requested
      */
-    private boolean finishOverscrollOnRelease() {
+    private boolean finishOverscrollOnRelease(float releaseSpeedY) {
         if (!document.isOpen()) return false;
         if (appendPageRequested || prependPageRequested) return false;
         overscrollReadyFelt = false;
         // Only when the indicator said "ready" at the moment of release.
         if (overscrollCharge < OVERSCROLL_READY) return false;
+        if (Math.abs(releaseSpeedY) > dp(OVERSCROLL_COMMIT_MAX_SPEED_DP)) return false;
         overscrollCharge = 1f;
         maybeCommitOverscrollPage();
         return appendPageRequested || prependPageRequested;
     }
 
     private float contentWidthPx() {
-        return document.isOpen() ? document.pageWidth * camScale : 0f;
+        return document.isOpen() ? document.contentRight() * camScale : 0f;
     }
 
     private float contentHeightPx() {
@@ -2582,6 +3011,24 @@ public class CodeCanvasView extends View {
     /** True when the page fits the canvas width, so it is centred rather than scrolled. */
     public boolean documentFitsWidth() {
         return documentFitsHorizontally();
+    }
+
+    /**
+     * Horizontal position for the canvas width as it is now: a page that fits is centred,
+     * one zoomed past the width is only kept inside its range. Used when the width changed
+     * or a view saved at another width is restored.
+     */
+    private void settleCameraX() {
+        if (!document.isOpen() || getWidth() <= 0) return;
+        float[] range = new float[4];
+        scrollRange(range);
+        if (documentFitsHorizontally()) {
+            camScrollX = range[0];
+        } else {
+            if (camScrollX < range[0]) camScrollX = range[0];
+            if (camScrollX > range[1]) camScrollX = range[1];
+        }
+        applyCamera();
     }
 
     private boolean documentFitsHorizontally() {
@@ -2784,6 +3231,64 @@ public class CodeCanvasView extends View {
         return addPlainTextField(text, worldX, worldY);
     }
 
+    /** Gap between pages in world units (page stride = page height + this). */
+    public float documentPageGap() {
+        return DocumentPages.PAGE_GAP;
+    }
+
+    /**
+     * A text box placed by the agent: page {@code page} (0-based), top-left at page-local
+     * ({@code x}, {@code y}) in points. {@code size} 0 keeps the default; {@code width} 0 fits the text.
+     * Text with {@code $...$} is typeset as LaTeX like any other box.
+     */
+    public CanvasTextField addTextOnPage(int page, float x, float y, String text, float size, float width) {
+        if (!document.isOpen() || page < 0 || page >= document.pageCount) return null;
+        RectF b = document.pageBounds(page);
+        CanvasTextField tf = addPlainTextField(text, b.left + x, b.top + y, size);
+        if (text != null && text.indexOf('$') >= 0) tf.plainOnly = false;
+        if (width > 0f) {
+            tf.width = Math.max(60f, width);
+            tf.userSized = false;
+            tf.invalidateLayout();
+        }
+        tf.cx = b.left + x + tf.width * 0.5f;
+        tf.cy = b.top + y + tf.height * 0.5f;
+        clearSelection();
+        recomputeSelectionFrame();
+        markSceneDirty();
+        invalidate();
+        maybeRequestLatexRender(tf);
+        return tf;
+    }
+
+    /** Moves text box {@code id} so its top-left is at page-local ({@code x}, {@code y}) on page {@code page} (0-based). */
+    public boolean moveTextToPage(String id, int page, float x, float y) {
+        CanvasTextField tf = findTextField(id);
+        if (tf == null || !document.isOpen() || page < 0 || page >= document.pageCount) return false;
+        recordUndoPoint();
+        RectF b = document.pageBounds(page);
+        tf.cx = b.left + x + tf.width * 0.5f;
+        tf.cy = b.top + y + tf.height * 0.5f;
+        recomputeSelectionFrame();
+        markSceneDirty();
+        invalidate();
+        return true;
+    }
+
+    /** Page (0-based) a text box is on, or −1. */
+    public int pageOfTextField(String id) {
+        CanvasTextField tf = findTextField(id);
+        return tf == null || !document.isOpen() ? -1 : document.pageIndexAt(tf.cy);
+    }
+
+    /** Top-left of a text box on its page, in points: {x, y}, or null. */
+    public float[] textFieldPagePosition(String id) {
+        CanvasTextField tf = findTextField(id);
+        if (tf == null || !document.isOpen()) return null;
+        RectF b = document.pageBounds(document.pageIndexAt(tf.cy));
+        return new float[] {tf.cx - tf.width * 0.5f - b.left, tf.cy - tf.height * 0.5f - b.top};
+    }
+
     /** Widest a dropped text box starts; longer lines wrap. */
     static final float DROPPED_TEXT_MAX_W = 560f;
 
@@ -2793,8 +3298,65 @@ public class CodeCanvasView extends View {
      * longest line allows.
      */
     public CanvasTextField addPlainTextField(String text, float worldX, float worldY) {
+        return addPlainTextField(text, worldX, worldY, 0f);
+    }
+
+    /** A calculation's result as a text box just right of the ink it came from. */
+    public CanvasTextField addResultText(String text, RectF ink) {
+        float size = Math.max(16f, Math.min(48f, ink.height() * 0.45f));
+        CanvasTextField tf = addPlainTextField(text, ink.right + size * 0.6f, ink.top, size);
+        tf.cy = ink.centerY();
+        recomputeSelectionFrame();
+        markSceneDirty();
+        invalidate();
+        return tf;
+    }
+
+    /**
+     * The result of something on paper ({@link NeoPenMagic}) as a text box: just right of its line
+     * {@code ink}, or under it where the page ({@code pageWidth} wide, 0 = no matter) ends too soon.
+     */
+    static CanvasTextField resultField(String text, RectF ink, float pageWidth) {
+        float size = Math.max(12f, Math.min(28f, ink.height() * 0.6f));
+        CanvasTextField tf = plainField(text, ink.right + size * 0.6f, ink.top, size);
+        tf.cy = ink.centerY();
+        if (pageWidth > 0f && tf.cx + tf.width * 0.5f > pageWidth) {
+            tf.cx = Math.max(tf.width * 0.5f, Math.min(ink.right, pageWidth) - tf.width * 0.5f);
+            tf.cy = ink.bottom + size * 0.3f + tf.height * 0.5f;
+        }
+        return tf;
+    }
+
+    /** Puts {@code tf} on the open document as one undo step, leaving the selection alone; false while the user is writing. */
+    public boolean addPlacedText(CanvasTextField tf) {
+        if (isInkInProgress()) return false;
         recordUndoPoint();
+        textFields.add(tf);
+        markSceneDirty();
+        notifyContentChanged();
+        invalidate();
+        return true;
+    }
+
+    /** {@code textSize} 0 keeps the default size. */
+    private CanvasTextField addPlainTextField(String text, float worldX, float worldY, float textSize) {
+        recordUndoPoint();
+        CanvasTextField tf = plainField(text, worldX, worldY, textSize);
+        textFields.add(tf);
+        clearSelection();
+        selectedTextFields.add(tf);
+        selOverlayActive = false;
+        recomputeSelectionFrame();
+        markSceneDirty();
+        notifySelectionChanged();
+        invalidate();
+        maybeRequestLatexRender(tf);
+        return tf;
+    }
+
+    private static CanvasTextField plainField(String text, float worldX, float worldY, float textSize) {
         CanvasTextField tf = new CanvasTextField(worldX, worldY);
+        if (textSize > 0f) tf.textSize = textSize;
         // Just text: dropped chat text is never rendered as LaTeX/markdown.
         tf.plainOnly = true;
         String t = text == null ? "" : text;
@@ -2809,15 +3371,6 @@ public class CodeCanvasView extends View {
         tf.setText(t);
         tf.cx = worldX + tf.width * 0.5f;
         tf.cy = worldY + tf.height * 0.5f;
-        textFields.add(tf);
-        clearSelection();
-        selectedTextFields.add(tf);
-        selOverlayActive = false;
-        recomputeSelectionFrame();
-        markSceneDirty();
-        notifySelectionChanged();
-        invalidate();
-        maybeRequestLatexRender(tf);
         return tf;
     }
 
@@ -3069,6 +3622,11 @@ public class CodeCanvasView extends View {
         if (sceneChangedHook != null) sceneChangedHook.changed(content);
     }
 
+    /** The page at world height {@code y}, or −1 with no document. */
+    public int pageIndexAtY(float y) {
+        return document.isOpen() ? document.pageIndexAt(y) : -1;
+    }
+
     /** The page under the middle of the view, or −1 with no document. */
     public int currentPageIndex() {
         if (!document.isOpen()) return -1;
@@ -3112,7 +3670,8 @@ public class CodeCanvasView extends View {
             // Elements marked "hidden in presentation" stay on the tablet, not on the slide.
             for (Stroke s : snap.strokes) if (s.presentHidden) snap.skipStrokes.add(s);
             for (CanvasImage img : snap.imgs) if (img.presentHidden) snap.skipImages.add(img);
-            for (CanvasTextField tf : snap.texts) if (tf.presentHidden) snap.skipTexts.add(tf);
+            // An empty box's placeholder is for the tablet, not the slide.
+            for (CanvasTextField tf : snap.texts) if (tf.presentHidden || tf.isEmptyText()) snap.skipTexts.add(tf);
         }
         try {
             bandPool.execute(() -> {
@@ -3126,6 +3685,7 @@ public class CodeCanvasView extends View {
                     m.postTranslate(-page.left * scale, -page.top * scale);
                     SceneKit kit = new SceneKit();
                     shareSceneKit(kit, snap);
+                    kit.offscreenPx = scale;
                     drawSceneWorld(c, /*includeOverlays*/ false, /*skipSelected*/ false,
                             m, scale, new RectF(page), kit);
                 } catch (Throwable t) {
@@ -3137,6 +3697,84 @@ public class CodeCanvasView extends View {
             });
         } catch (RuntimeException rejected) {
             done.accept(null);
+        }
+    }
+
+    /**
+     * One number per page that changes whenever what the page shows changes: its PDF page
+     * and look, and the ink, images and text boxes on it. Thumbnails are kept under it, so
+     * a page nobody touched is not drawn again.
+     */
+    public long[] pageFingerprints() {
+        int n = document.isOpen() ? document.pageCount : 0;
+        long[] out = new long[n];
+        if (n == 0) return out;
+        for (int i = 0; i < n; i++) out[i] = document.lookKey(i, pagePaperColor);
+        float stride = document.pageHeight + DocumentPages.PAGE_GAP;
+        for (Stroke st : inkStrokes) {
+            long h = System.identityHashCode(st);
+            h = h * 31 + st.samples.size();
+            h = h * 31 + st.color;
+            h = h * 31 + st.brush;
+            h = h * 31 + (st.presentHidden ? 1 : 0);
+            foldIntoPages(out, st.bounds, stride, mixRect(h, st.bounds));
+        }
+        for (CanvasImage img : images) {
+            RectF b = img.bounds();
+            long h = System.identityHashCode(img);
+            h = h * 31 + System.identityHashCode(img.bitmap);
+            h = h * 31 + Float.floatToIntBits(img.rotationDeg);
+            h = h * 31 + (img.presentHidden ? 1 : 0);
+            foldIntoPages(out, b, stride, mixRect(h, b));
+        }
+        for (CanvasTextField tf : textFields) {
+            RectF b = tf.bounds();
+            long h = System.identityHashCode(tf);
+            h = h * 31 + (tf.text != null ? tf.text.hashCode() : 0);
+            h = h * 31 + (tf.presentHidden ? 1 : 0);
+            foldIntoPages(out, b, stride, mixRect(h, b));
+        }
+        return out;
+    }
+
+    private static long mixRect(long h, RectF r) {
+        h = h * 31 + Float.floatToIntBits(r.left);
+        h = h * 31 + Float.floatToIntBits(r.top);
+        h = h * 31 + Float.floatToIntBits(r.right);
+        h = h * 31 + Float.floatToIntBits(r.bottom);
+        return h;
+    }
+
+    private static void foldIntoPages(long[] pages, RectF b, float stride, long h) {
+        if (b == null || stride <= 0f) return;
+        int first = Math.max(0, (int) Math.floor(b.top / stride));
+        int last = Math.min(pages.length - 1, (int) Math.floor(b.bottom / stride));
+        // Order-independent, so the same items always give the same page number.
+        long mixed = h * 0x9E3779B97F4A7C15L;
+        mixed ^= (mixed >>> 31);
+        for (int i = first; i <= last; i++) pages[i] += mixed;
+    }
+
+    /** The paper a page added now gets (its look, not the theme's plain white). */
+    public int newPagePaperColor() {
+        return document.isOpen() ? document.newPagePaper(pagePaperColor) : pagePaperColor;
+    }
+
+    /** A thumbnail of a page added now: the document's paper and ruling for new pages. */
+    public Bitmap renderNewPageThumb(int maxW, int maxH) {
+        float pw = document.pageWidth, ph = document.pageHeight;
+        float scale = Math.min(maxW / Math.max(1f, pw), maxH / Math.max(1f, ph));
+        int bw = Math.max(1, Math.round(pw * scale));
+        int bh = Math.max(1, Math.round(ph * scale));
+        try {
+            Bitmap out = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(out);
+            c.drawColor(newPagePaperColor());
+            c.scale(scale, scale);
+            document.drawNewPageLook(c, new RectF(0, 0, pw, ph), pagePaperColor);
+            return out;
+        } catch (Throwable t) {
+            return null;
         }
     }
 
@@ -3232,6 +3870,24 @@ public class CodeCanvasView extends View {
         exportAnnotationLayer(new ExportOptions(), null, done);
     }
 
+    /**
+     * Where export results are delivered. Not {@link #post}: a canvas made only to export a
+     * document that is not on screen is never attached, and its posts would never run.
+     */
+    private static final android.os.Handler EXPORT_MAIN =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /**
+     * Opens a document for {@link #exportAnnotationLayer} only — its page geometry, nothing
+     * rendered. With {@link #importCanvasState} first, as when a document is opened.
+     */
+    public void openDocumentForExport(String path, int pdfPageCount, float firstPageWidth,
+                                      float firstPageHeight, int annotationPageCount,
+                                      boolean blankOwned, int blankPrefix) {
+        document.openForExport(path, pdfPageCount, firstPageWidth, firstPageHeight,
+                annotationPageCount, blankOwned, blankPrefix);
+    }
+
     /** What goes into an export. Defaults: every page, everything on it. */
     public static final class ExportOptions {
         /** Document page indices to export, in order; null = all. */
@@ -3288,7 +3944,8 @@ public class CodeCanvasView extends View {
             if (!opts.ink || (!opts.presentHidden && st.presentHidden)) kit.skipStrokes.add(st);
         }
         for (CanvasTextField tf : kit.texts) {
-            if (!opts.text || (!opts.presentHidden && tf.presentHidden)) kit.skipTexts.add(tf);
+            // An empty box draws only its on-screen placeholder: nothing to print.
+            if (!opts.text || tf.isEmptyText() || (!opts.presentHidden && tf.presentHidden)) kit.skipTexts.add(tf);
         }
         final boolean pageLook = opts.pageLook;
         Thread t = new Thread(() -> {
@@ -3316,7 +3973,7 @@ public class CodeCanvasView extends View {
                     pdf.finishPage(page);
                     if (progress != null) {
                         final int drawn = i + 1;
-                        post(() -> progress.accept(drawn, count));
+                        EXPORT_MAIN.post(() -> progress.accept(drawn, count));
                     }
                 }
                 java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
@@ -3330,7 +3987,7 @@ public class CodeCanvasView extends View {
                 pdf.close();
             }
             final ExportLayer r = result;
-            post(() -> done.accept(r));
+            EXPORT_MAIN.post(() -> done.accept(r));
         }, "cc-export-layer");
         t.start();
     }
@@ -3406,6 +4063,57 @@ public class CodeCanvasView extends View {
         invalidate();
         notifyContentChanged();
         return true;
+    }
+
+    // ---- Editing selected shapes afterwards: which shape, fill, line style ----------------
+
+    private Stroke firstSelectedShape() {
+        for (Stroke st : selectedStrokes) {
+            if (st.brush == BRUSH_SHAPE) return st;
+        }
+        return null;
+    }
+
+    /** True when the selection holds shapes from the shape tool. */
+    public boolean selectionHasShapes() {
+        return firstSelectedShape() != null;
+    }
+
+    /** The first selected shape's kind, fill and line style ({@code {kind, fill, dash}}), or null. */
+    public int[] selectionShapeLook() {
+        Stroke st = firstSelectedShape();
+        return st == null ? null : new int[]{st.shape, st.fill, st.dash};
+    }
+
+    /** Gives every selected shape this kind (-1 keeps it), fill and line style; one undo step. */
+    private boolean restyleSelectedShapes(int kind, Integer fill, int dash) {
+        if (!selectionHasShapes()) return false;
+        recordUndoPoint();
+        for (Stroke st : selectedStrokes) {
+            if (st.brush != BRUSH_SHAPE) continue;
+            if (kind >= 0) st.shape = ShapeLibrary.clamp(kind);
+            if (fill != null) st.fill = fill;
+            if (dash >= 0) st.dash = Math.max(0, Math.min(LINE_STYLE_COUNT - 1, dash));
+            st.geom = null;
+            st.json = null;
+        }
+        releaseSelDragBitmap();
+        markSceneDirty();
+        invalidate();
+        notifyContentChanged();
+        return true;
+    }
+
+    public boolean setSelectionShapeKind(int kind) {
+        return restyleSelectedShapes(kind, null, -1);
+    }
+
+    public boolean setSelectionShapeFill(int fill) {
+        return restyleSelectedShapes(-1, fill, -1);
+    }
+
+    public boolean setSelectionShapeDash(int dash) {
+        return restyleSelectedShapes(-1, null, dash);
     }
 
     // ---- Thickness of selected strokes and shape borders ---------------------------------
@@ -3709,11 +4417,17 @@ public class CodeCanvasView extends View {
 
     /** Duplicate selected ink + images + text fields (offset). */
     public void copySelection() {
-        if (!hasSelection()) return;
-        recordUndoPoint();
         float scale = viewScale();
-        float ox = 48f / scale;
-        float oy = 48f / scale;
+        duplicateSelection(48f / scale, 48f / scale);
+    }
+
+    /**
+     * Copies everything selected, (ox, oy) away from the original, as one undo step; the
+     * copies become the selection. False when there was nothing that could be copied.
+     */
+    private boolean duplicateSelection(float ox, float oy) {
+        if (!hasSelection()) return false;
+        recordUndoPoint();
 
         List<Stroke> newStrokes = new ArrayList<>();
         List<CanvasImage> newImages = new ArrayList<>();
@@ -3740,7 +4454,11 @@ public class CodeCanvasView extends View {
             newTextFields.add(dup);
         }
 
-        if (newStrokes.isEmpty() && newImages.isEmpty() && newTextFields.isEmpty()) return;
+        if (newStrokes.isEmpty() && newImages.isEmpty() && newTextFields.isEmpty()) {
+            dropNewestStep();
+            historyChanged();
+            return false;
+        }
 
         selectedStrokes.clear();
         selectedImages.clear();
@@ -3760,6 +4478,7 @@ public class CodeCanvasView extends View {
         notifyContentChanged();
         notifySelectionChanged();
         invalidate();
+        return true;
     }
 
     // ---- Canvas clipboard: cut / copy / paste of handwriting (and anything else selected) ----
@@ -3805,7 +4524,36 @@ public class CodeCanvasView extends View {
         }
         if (union == null) clipBounds.setEmpty();
         else clipBounds.set(union);
-        return hasCanvasClipboard();
+        boolean copied = hasCanvasClipboard();
+        if (copied && listener != null) listener.onCanvasCopied();
+        return copied;
+    }
+
+    /**
+     * A picture of what the canvas clipboard holds, on the page colour, so the copy can sit on
+     * the system clipboard as an image too (the chat and other apps paste that).
+     */
+    public Bitmap renderCanvasClipboard(int maxPx) {
+        if (!hasCanvasClipboard() || clipBounds.isEmpty()) return null;
+        float pad = Math.max(clipBounds.width(), clipBounds.height()) * 0.06f;
+        RectF r = new RectF(clipBounds);
+        r.inset(-pad, -pad);
+        float scale = Math.min(2f, maxPx / Math.max(r.width(), r.height()));
+        int w = Math.max(1, Math.round(r.width() * scale));
+        int h = Math.max(1, Math.round(r.height() * scale));
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        c.drawColor(paperPaint.getColor() | 0xFF000000);
+        c.scale(scale, scale);
+        c.translate(-r.left, -r.top);
+        Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Path scratch = new Path();
+        for (Stroke st : clipStrokes) drawStroke(c, st, ink, scratch);
+        for (CanvasImage img : clipImages) {
+            if (!img.isLive()) img.draw(c, imagePaint);
+        }
+        for (CanvasTextField tf : clipTextFields) tf.draw(c, false);
+        return bmp;
     }
 
     /** Copy the selection to the canvas clipboard, then remove it (one undo step). */
@@ -3849,6 +4597,350 @@ public class CodeCanvasView extends View {
         notifyContentChanged();
         notifySelectionChanged();
         invalidate();
+        return true;
+    }
+
+    /**
+     * Handwriting from an extension ({@link InkAppend}) laid out under the lowest ink of the
+     * open document, in the pen colour in use, as one step of undo. Returns what was added,
+     * {@code {page, strokes, pagesNeeded}} (page 1-based), or null when there was nothing to add.
+     * The caller adds a page when {@code pagesNeeded} is more than the document has.
+     */
+    public org.json.JSONObject appendInk(org.json.JSONArray mm, float scale) throws Exception {
+        return appendInk(mm, scale, false);
+    }
+
+    /** As above; {@code newPage}: at the top of a page added after the last one. */
+    public org.json.JSONObject appendInk(org.json.JSONArray mm, float scale, boolean newPage) throws Exception {
+        if (!document.isOpen() || isInkInProgress()) return null;
+        float bottom = Float.NaN;
+        for (Stroke s : inkStrokes) {
+            if (s.bounds.isEmpty()) continue;
+            if (Float.isNaN(bottom) || s.bounds.bottom > bottom) bottom = s.bounds.bottom;
+        }
+        InkAppend.Placed placed = InkAppend.place(mm, scale, document.pageWidth, document.pageHeight,
+                document.pageCount, bottom, inkColor, inkName, newPage);
+        if (placed == null) return null;
+        recordUndoPoint();
+        int added = 0;
+        for (int i = 0; i < placed.strokes.length(); i++) {
+            Stroke s = strokeFromJson(placed.strokes.getJSONObject(i));
+            if (s == null) continue;
+            inkStrokes.add(s);
+            added++;
+        }
+        markSceneDirty();
+        notifyContentChanged();
+        invalidate();
+        return new org.json.JSONObject().put("page", placed.page + 1).put("strokes", added)
+                .put("pagesNeeded", placed.pagesNeeded);
+    }
+
+    /**
+     * Adds stroke records already in page coordinates (as {@link InkAppend} makes them) to the
+     * open document as one undo step: a smartpen's writing put where it was written on paper
+     * ({@link NeoPen}). Returns how many were added; -1 while the user is writing (try later).
+     */
+    public int addPlacedInk(org.json.JSONArray strokes) throws Exception {
+        if (!document.isOpen()) return 0;
+        if (isInkInProgress()) return -1;
+        if (strokes == null || strokes.length() == 0) return 0;
+        recordUndoPoint();
+        int added = 0;
+        for (int i = 0; i < strokes.length(); i++) {
+            Stroke s = strokeFromJson(strokes.getJSONObject(i));
+            if (s == null) continue;
+            inkStrokes.add(s);
+            added++;
+        }
+        markSceneDirty();
+        notifyContentChanged();
+        invalidate();
+        return added;
+    }
+
+    // ---- Professor mode: a guest's pen on the page -----------------------------------------
+
+    /**
+     * Drawn over the page on every frame (Professor mode's pen in motion and its pointer), in
+     * screen space; {@code worldToScreen} maps page coordinates to the screen. Returns true
+     * while it is still moving (another frame follows). Never drawn into captures.
+     */
+    public interface LiveLayer {
+        boolean draw(Canvas canvas, Matrix worldToScreen);
+    }
+
+    private LiveLayer liveLayer;
+
+    public void setLiveLayer(LiveLayer layer) {
+        liveLayer = layer;
+        invalidate();
+    }
+
+    private void drawLiveLayer(Canvas canvas) {
+        LiveLayer l = liveLayer;
+        if (l == null || softwareDraw) return;
+        if (l.draw(canvas, viewMatrix)) postInvalidateOnAnimation();
+    }
+
+    /** Counts undo steps recorded, so a guest can tell whether someone else recorded one since. */
+    private int undoStamp;
+
+    public int undoStamp() {
+        return undoStamp;
+    }
+
+    /**
+     * Adds strokes another pen drew (Professor mode) to the open document: polylines in page
+     * coordinates, one width and colour. Nothing that is there already is touched. With
+     * {@code newStep} an undo step is recorded first. Returns the added strokes as handles for
+     * {@link #removeGuestStrokes}, or null when the document is closed or the user is writing.
+     */
+    public List<Object> addGuestStrokes(List<float[]> polylines, float width, int color, String colorName,
+                                        boolean newStep) {
+        return addGuestStrokes(polylines, width, color, colorName, newStep, null);
+    }
+
+    /** As above; {@code guest} marks the strokes as that guest's (saved with them, see Stroke#guest). */
+    public List<Object> addGuestStrokes(List<float[]> polylines, float width, int color, String colorName,
+                                        boolean newStep, String guest) {
+        if (!document.isOpen() || isInkInProgress() || polylines == null || polylines.isEmpty()) return null;
+        if (newStep) recordUndoPoint();
+        List<Object> handles = new ArrayList<>();
+        for (float[] pl : polylines) {
+            if (pl == null || pl.length < 2) continue;
+            Stroke s = new Stroke(color, colorName);
+            for (int i = 0; i + 1 < pl.length; i += 2) {
+                if (!Float.isFinite(pl[i]) || !Float.isFinite(pl[i + 1])) continue;
+                s.samples.add(new Sample(pl[i], pl[i + 1], width));
+            }
+            if (s.samples.isEmpty()) continue;
+            if (s.samples.size() == 1) {
+                Sample a = s.samples.get(0);
+                s.samples.add(new Sample(a.x + 0.01f, a.y, width));
+            }
+            s.recomputeBounds();
+            s.thin();
+            s.guest = guest;
+            inkStrokes.add(s);
+            handles.add(s);
+        }
+        if (handles.isEmpty()) return handles;
+        markSceneDirty();
+        notifyContentChanged();
+        invalidate();
+        return handles;
+    }
+
+    /**
+     * Takes away strokes {@link #addGuestStrokes} added (those still there; an undo may have
+     * replaced them). Only those: no other ink is ever touched. One undo step when any go.
+     */
+    public int removeGuestStrokes(List<Object> handles) {
+        if (handles == null || handles.isEmpty() || !document.isOpen() || isInkInProgress()) return 0;
+        java.util.Set<Object> gone = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        gone.addAll(handles);
+        boolean any = false;
+        for (Stroke s : inkStrokes) {
+            if (gone.contains(s)) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return 0;
+        recordUndoPoint();
+        int removed = 0;
+        for (int i = inkStrokes.size() - 1; i >= 0; i--) {
+            Stroke s = inkStrokes.get(i);
+            if (gone.contains(s)) {
+                inkStrokes.remove(i);
+                selectedStrokes.remove(s);
+                removed++;
+            }
+        }
+        markSceneDirty();
+        notifyContentChanged();
+        invalidate();
+        return removed;
+    }
+
+    /**
+     * Strokes of {@code guest} (see Stroke#guest) lying in {@code area} (page coordinates; null:
+     * anywhere), of colour {@code colorName} (null: any), as handles for
+     * {@link #removeGuestStrokes}. Never one of the user's.
+     */
+    public List<Object> guestStrokesIn(String guest, RectF area, String colorName) {
+        List<Object> out = new ArrayList<>();
+        if (guest == null || !document.isOpen()) return out;
+        for (Stroke s : inkStrokes) {
+            if (!guest.equals(s.guest)) continue;
+            if (area != null && !RectF.intersects(area, s.bounds)) continue;
+            if (colorName != null && !colorName.equals(s.colorName)) continue;
+            out.add(s);
+        }
+        return out;
+    }
+
+    /** How many points of the user's own ink (not a guest's) lie in {@code area} (page coordinates). */
+    public int userInkSamplesIn(RectF area) {
+        int n = 0;
+        if (area == null || !document.isOpen()) return 0;
+        for (Stroke s : inkStrokes) {
+            if (s.guest != null || !RectF.intersects(area, s.bounds)) continue;
+            for (Sample p : s.samples) if (area.contains(p.x, p.y)) n++;
+        }
+        return n;
+    }
+
+    /** A stroke's look, copied: its points (x, y pairs, page coordinates), width and colour. */
+    public static final class GuestInk {
+        public final float[] points;
+        public final float width;
+        public final int color;
+
+        GuestInk(float[] points, float width, int color) {
+            this.points = points;
+            this.width = width;
+            this.color = color;
+        }
+    }
+
+    /** Copies of the strokes behind {@code handles} that are still in the document (for a fade-out). */
+    public List<GuestInk> inkCopies(List<Object> handles) {
+        List<GuestInk> out = new ArrayList<>();
+        if (handles == null || handles.isEmpty()) return out;
+        java.util.Set<Object> want = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        want.addAll(handles);
+        for (Stroke s : inkStrokes) {
+            if (!want.contains(s) || s.samples.isEmpty()) continue;
+            float[] pts = new float[s.samples.size() * 2];
+            float w = 0;
+            for (int i = 0; i < s.samples.size(); i++) {
+                Sample p = s.samples.get(i);
+                pts[2 * i] = p.x;
+                pts[2 * i + 1] = p.y;
+                w = Math.max(w, p.width);
+            }
+            out.add(new GuestInk(pts, w, s.color));
+        }
+        return out;
+    }
+
+    /** The bounds of the strokes behind {@code handles} still in the document, or null. */
+    public RectF inkBounds(List<Object> handles) {
+        RectF box = null;
+        if (handles == null) return null;
+        java.util.Set<Object> want = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        want.addAll(handles);
+        for (Stroke s : inkStrokes) {
+            if (!want.contains(s) || s.bounds.isEmpty()) continue;
+            if (box == null) box = new RectF(s.bounds);
+            else box.union(s.bounds);
+        }
+        return box;
+    }
+
+    /** The pen hovering over the canvas (view coordinates), or leaving it ({@code inside} false). */
+    public interface PenHoverListener {
+        void onPenHover(float x, float y, boolean inside);
+    }
+
+    private PenHoverListener penHoverListener;
+
+    public void setPenHoverListener(PenHoverListener l) {
+        penHoverListener = l;
+    }
+
+    /** The part of the page area on screen now, in page coordinates (null when nothing is open). */
+    public RectF visiblePageArea() {
+        if (!document.isOpen() || getWidth() <= 0 || getHeight() <= 0) return null;
+        // screenToWorld hands back one shared array: copy each corner out of it.
+        float[] a = screenToWorld(0, 0).clone(), b = screenToWorld(getWidth(), getHeight()).clone();
+        RectF r = new RectF(Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1]));
+        RectF last = document.pageBounds(document.pageCount - 1);
+        RectF first = document.pageBounds(0);
+        r.left = Math.max(r.left, first.left);
+        r.right = Math.min(r.right, first.right);
+        r.top = Math.max(r.top, first.top);
+        r.bottom = Math.min(r.bottom, last.bottom);
+        return r.width() > 1 && r.height() > 1 ? r : null;
+    }
+
+    /**
+     * The lowest edge of anything on the page inside {@code area} (ink, pictures, text boxes,
+     * in page coordinates), or NaN when the area is empty. The PDF's own content is not
+     * counted: see {@link #pageHasFileContent}.
+     */
+    public float contentBottomIn(RectF area) {
+        float bottom = Float.NaN;
+        if (area == null) return bottom;
+        for (Stroke s : inkStrokes) {
+            if (RectF.intersects(area, s.bounds) && !(s.bounds.bottom <= bottom)) bottom = s.bounds.bottom;
+        }
+        for (CanvasImage img : images) {
+            RectF b = img.bounds();
+            if (RectF.intersects(area, b) && !(b.bottom <= bottom)) bottom = b.bottom;
+        }
+        for (CanvasTextField tf : textFields) {
+            RectF b = tf.bounds();
+            if (RectF.intersects(area, b) && !(b.bottom <= bottom)) bottom = b.bottom;
+        }
+        return bottom;
+    }
+
+    /** The bounds of every stroke, picture and text box that lies (partly) in {@code area}, page coordinates. */
+    public List<RectF> contentBoundsIn(RectF area) {
+        List<RectF> out = new ArrayList<>();
+        if (area == null) return out;
+        for (Stroke s : inkStrokes) {
+            if (RectF.intersects(area, s.bounds)) out.add(new RectF(s.bounds));
+        }
+        for (CanvasImage img : images) {
+            RectF b = img.bounds();
+            if (RectF.intersects(area, b)) out.add(new RectF(b));
+        }
+        for (CanvasTextField tf : textFields) {
+            RectF b = tf.bounds();
+            if (RectF.intersects(area, b)) out.add(new RectF(b));
+        }
+        return out;
+    }
+
+    /** Whether document page {@code index} shows a page of the PDF (printed content), not blank paper. */
+    public boolean pageHasFileContent(int index) {
+        if (!document.isOpen() || index < 0 || index >= document.pageCount) return false;
+        return document.filePageFor(index) >= 0 && !isBlankOwnedDocument();
+    }
+
+    /** Scrolls so page height {@code y} is at the top of the view (as far as the document lets it). */
+    public void revealWorldY(float y) {
+        if (!document.isOpen()) return;
+        stopPanFling();
+        camScrollY = y * camScale - documentRestPadPx();
+        applyCamera();
+        clampDocumentCamera();
+        markMatrixDirty();
+        markSceneDirty();
+        invalidate();
+    }
+
+    /** Page {@code index}'s bounds in page coordinates. */
+    public RectF documentPageBounds(int index) {
+        if (!document.isOpen() || index < 0 || index >= document.pageCount) return null;
+        return new RectF(document.pageBounds(index));
+    }
+
+    /**
+     * Whether page {@code index} is blank paper: no ink, picture or text box on it, and no
+     * page of the PDF behind it (an added page, or a page of the app's own blank notes).
+     */
+    public boolean isPageBlank(int index) {
+        if (!document.isOpen() || index < 0 || index >= document.pageCount) return false;
+        if (document.filePageFor(index) >= 0 && !isBlankOwnedDocument()) return false;
+        RectF page = document.pageBounds(index);
+        for (Stroke s : inkStrokes) if (RectF.intersects(page, s.bounds)) return false;
+        for (CanvasImage img : images) if (RectF.intersects(page, img.bounds())) return false;
+        for (CanvasTextField tf : textFields) if (RectF.intersects(page, tf.bounds())) return false;
         return true;
     }
 
@@ -3900,6 +4992,12 @@ public class CodeCanvasView extends View {
                 return true;
             }
         }
+        // Shapes lie over images: the topmost shape under the finger, anywhere on it.
+        Stroke shape = shapeAt(wx, wy, 12f / viewScale());
+        if (shape != null) {
+            selectOnlyStroke(shape);
+            return true;
+        }
         for (int i = images.size() - 1; i >= 0; i--) {
             CanvasImage img = images.get(i);
             if (img.contains(wx, wy)) {
@@ -3912,6 +5010,109 @@ public class CodeCanvasView extends View {
             return true;
         }
         return false;
+    }
+
+    /** The topmost shape (shape tool) at a world point: inside it, or on its border. */
+    private Stroke shapeAt(float wx, float wy, float r) {
+        for (int i = inkStrokes.size() - 1; i >= 0; i--) {
+            Stroke st = inkStrokes.get(i);
+            if (st.brush != BRUSH_SHAPE || st.samples.size() < 3) continue;
+            if (st.bounds.isEmpty() || !st.bounds.contains(wx, wy)) {
+                float pad = r;
+                if (wx < st.bounds.left - pad || wx > st.bounds.right + pad
+                        || wy < st.bounds.top - pad || wy > st.bounds.bottom + pad) continue;
+            }
+            if (shapeTouches(st, wx, wy, r)) return st;
+        }
+        return null;
+    }
+
+    /** The shape's outline in world space, as drawn. */
+    private static Path shapeWorldPath(Stroke s) {
+        Matrix m = new Matrix();
+        if (!shapeFrame(s, false, m)) return null;
+        Path path = ShapeLibrary.unitPath(s.shape);
+        path.transform(m);
+        return path;
+    }
+
+    /** Points along a shape's outline (world space), about every {@code step} units. */
+    private static float[] shapeOutlinePoints(Stroke s, float step) {
+        Path path = shapeWorldPath(s);
+        if (path == null) return new float[0];
+        android.graphics.PathMeasure pm = new android.graphics.PathMeasure(path, false);
+        float[] out = new float[128];
+        int count = 0;
+        float[] pos = new float[2];
+        do {
+            float len = pm.getLength();
+            int n = Math.max(8, Math.min(400, (int) (len / Math.max(1f, step))));
+            for (int i = 0; i <= n; i++) {
+                if (!pm.getPosTan(len * i / n, pos, null)) continue;
+                if (count + 2 > out.length) out = java.util.Arrays.copyOf(out, out.length * 2);
+                out[count++] = pos[0];
+                out[count++] = pos[1];
+            }
+        } while (pm.nextContour());
+        return java.util.Arrays.copyOf(out, count);
+    }
+
+    /**
+     * Whether a point is on a shape: inside a closed one (its real outline, not its box),
+     * or within {@code r} plus half the border of its line.
+     */
+    private static boolean shapeTouches(Stroke s, float wx, float wy, float r) {
+        float reach = r + (s.samples.isEmpty() ? 0f : s.samples.get(0).width * 0.5f);
+        float[] pts = shapeOutlinePoints(s, Math.max(2f, reach * 0.5f));
+        for (int i = 0; i + 1 < pts.length; i += 2) {
+            float dx = pts[i] - wx, dy = pts[i + 1] - wy;
+            if (dx * dx + dy * dy <= reach * reach) return true;
+        }
+        if (ShapeLibrary.isOpen(s.shape)) return false;
+        Path path = shapeWorldPath(s);
+        if (path == null) return false;
+        RectF b = new RectF();
+        path.computeBounds(b, true);
+        if (!b.contains(wx, wy)) return false;
+        // Region works in whole units: scale small shapes up so thin ones still count.
+        float k = Math.max(1f, 256f / Math.max(1f, Math.min(b.width(), b.height())));
+        Matrix up = new Matrix();
+        up.setScale(k, k);
+        path.transform(up);
+        android.graphics.Region clip = new android.graphics.Region(
+                (int) Math.floor(b.left * k) - 1, (int) Math.floor(b.top * k) - 1,
+                (int) Math.ceil(b.right * k) + 1, (int) Math.ceil(b.bottom * k) + 1);
+        android.graphics.Region region = new android.graphics.Region();
+        region.setPath(path, clip);
+        return region.contains(Math.round(wx * k), Math.round(wy * k));
+    }
+
+    /** Whether the lasso takes in any part of a shape's outline: touching it is enough. */
+    private boolean lassoTouchesShape(Stroke s) {
+        float[] pts = shapeOutlinePoints(s, 4f / Math.max(0.01f, viewScale()));
+        for (int i = 0; i + 1 < pts.length; i += 2) {
+            float x = pts[i], y = pts[i + 1];
+            if (x < lassoRegionBounds.left || x > lassoRegionBounds.right
+                    || y < lassoRegionBounds.top || y > lassoRegionBounds.bottom) continue;
+            if (pointInPolygon(x, y, lassoPoints)) return true;
+        }
+        return false;
+    }
+
+    private void selectOnlyStroke(Stroke st) {
+        selectedStrokes.clear();
+        selectedImages.clear();
+        selectedTextFields.clear();
+        clearLassoRegion();
+        selectedStrokes.add(st);
+        movingSelection = false;
+        transformingSelection = false;
+        selGesture = SelGesture.NONE;
+        selOverlayActive = false;
+        recomputeSelectionFrame();
+        markSceneDirty();
+        invalidate();
+        notifySelectionChanged();
     }
 
     private void selectOnlyTextField(CanvasTextField tf) {
@@ -4278,6 +5479,7 @@ public class CodeCanvasView extends View {
         pagePaperColor = theme.code != null ? theme.code.paper
                 : (theme.light ? 0xFFFAFAFA : 0xFF1A1A1E);
         lassoHaloPaint.setColor((pagePaperColor & 0x00FFFFFF) | 0xCC000000);
+        applyConflictTheme(theme);
         document.applyTheme(theme.light);
         emptyHintPaint.setColor(theme.onSurfaceVariant);
         emptyHintPaint.setTextAlign(Paint.Align.CENTER);
@@ -4389,7 +5591,61 @@ public class CodeCanvasView extends View {
         root.put("lassoSelectHighlighter", lassoSelectHighlighter);
         root.put("lassoSelectText", lassoSelectText);
         root.put("eraseSelectText", eraseSelectText);
+        // Last, so a quick look at the end of the file finds it (SyncMerge.hasConflicts).
+        writeSyncConflicts(root);
         return root;
+    }
+
+    /**
+     * Puts an earlier version of the open document's handwriting, images and text boxes in
+     * place of what is there now, as one undo step: Undo brings back what was replaced. The
+     * view and the page looks stay; pages the version needs are added. Returns how many items
+     * it brought.
+     */
+    public int restoreAnnotationsFrom(org.json.JSONObject slice) throws Exception {
+        List<Stroke> strokes = new ArrayList<>();
+        org.json.JSONArray sj = slice.optJSONArray("strokes");
+        if (sj != null) {
+            for (int i = 0; i < sj.length(); i++) {
+                Stroke s = strokeFromJson(sj.getJSONObject(i));
+                if (s != null) strokes.add(s);
+            }
+        }
+        List<CanvasImage> imgs = new ArrayList<>();
+        org.json.JSONArray ij = slice.optJSONArray("images");
+        if (ij != null) {
+            for (int i = 0; i < ij.length(); i++) {
+                CanvasImage img = CanvasImage.fromJson(ij.getJSONObject(i));
+                if (img != null) imgs.add(img);
+            }
+        }
+        List<CanvasTextField> texts = new ArrayList<>();
+        org.json.JSONArray tj = slice.optJSONArray("textFields");
+        if (tj != null) {
+            for (int i = 0; i < tj.length(); i++) {
+                CanvasTextField tf = CanvasTextField.fromJson(tj.getJSONObject(i));
+                if (tf != null && !isAgentPlacedId(tf.id)) texts.add(tf);
+            }
+        }
+        // Everything is read before anything changes: a bad file leaves the page as it is.
+        activeStroke = null;
+        clearSelection();
+        recordUndoPoint();
+        inkStrokes.clear();
+        inkStrokes.addAll(strokes);
+        images.clear();
+        images.addAll(imgs);
+        textFields.clear();
+        textFields.addAll(texts);
+        for (CanvasTextField tf : textFields) maybeRequestLatexRender(tf);
+        if (document.isOpen()) {
+            int want = slice.optInt("pageCount", 0);
+            while (want > document.pageCount) document.appendVirtualPage();
+        }
+        markSceneDirty();
+        notifyContentChanged();
+        invalidate();
+        return strokes.size() + imgs.size() + texts.size();
     }
 
     /** Restore strokes, images, text fields and viewport. */
@@ -4404,6 +5660,175 @@ public class CodeCanvasView extends View {
     private static boolean hasEntries(org.json.JSONObject root, String key) {
         org.json.JSONArray a = root.optJSONArray(key);
         return a != null && a.length() > 0;
+    }
+
+    /**
+     * The strokes and images of a saved document, built off the UI thread by
+     * {@link #prepareImport} for the {@link #importCanvasState} that reads those same arrays.
+     * Building 37k strokes (unpacking their samples, thinning, bounds) took ~0.5 s of the UI
+     * thread for lang.pdf, at every open.
+     */
+    private static final class PreparedImport {
+        final org.json.JSONArray strokesJson;
+        final org.json.JSONArray imagesJson;
+        final List<Stroke> strokes;
+        final List<CanvasImage> images;
+
+        PreparedImport(org.json.JSONArray strokesJson, org.json.JSONArray imagesJson,
+                       List<Stroke> strokes, List<CanvasImage> images) {
+            this.strokesJson = strokesJson;
+            this.imagesJson = imagesJson;
+            this.strokes = strokes;
+            this.images = images;
+        }
+    }
+
+    private static final Object PREPARED_LOCK = new Object();
+    /** At most one, for the document being opened; taken (or dropped) by the next import. */
+    private static PreparedImport prepared;
+
+    /**
+     * Any thread: builds the strokes and images of {@code root}, a slice nothing else holds yet,
+     * so the import that follows only takes them. Exactly what the import would build itself.
+     */
+    static void prepareImport(org.json.JSONObject root) {
+        if (root == null) return;
+        try {
+            org.json.JSONArray strokesJson = root.optJSONArray("strokes");
+            org.json.JSONArray imagesJson = root.optJSONArray("images");
+            long perf = Perf.begin("ahead.strokes");
+            List<Stroke> strokes = buildStrokesParallel(strokesJson);
+            Perf.end("ahead.strokes", perf, strokes.size() + " strokes");
+            perf = Perf.begin("ahead.images");
+            List<CanvasImage> imgs = buildImagesParallel(imagesJson);
+            Perf.end("ahead.images", perf, imgs.size() + " images");
+            synchronized (PREPARED_LOCK) {
+                prepared = new PreparedImport(strokesJson, imagesJson, strokes, imgs);
+            }
+        } catch (Throwable t) {
+            // The import builds them itself.
+        }
+    }
+
+    private static final java.util.concurrent.ExecutorService PREPARE_POOL = Pools.create("cc-prepare",
+            Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 1)));
+
+    /** {@link #strokeFromJson} over the array in a few chunks at once, in the array's order. */
+    private static List<Stroke> buildStrokesParallel(final org.json.JSONArray json) throws Exception {
+        List<Stroke> out = new ArrayList<>();
+        if (json == null) return out;
+        final int n = json.length();
+        int chunks = n < 2000 ? 1 : Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
+        if (chunks == 1) {
+            for (int i = 0; i < n; i++) {
+                Stroke s = strokeFromJson(json.getJSONObject(i));
+                if (s != null) out.add(s);
+            }
+            return out;
+        }
+        List<java.util.concurrent.Future<List<Stroke>>> parts = new ArrayList<>();
+        for (int c = 0; c < chunks; c++) {
+            final int from = (int) ((long) n * c / chunks);
+            final int to = (int) ((long) n * (c + 1) / chunks);
+            parts.add(PREPARE_POOL.submit(() -> {
+                List<Stroke> part = new ArrayList<>(to - from);
+                for (int i = from; i < to; i++) {
+                    Stroke s = strokeFromJson(json.getJSONObject(i));
+                    if (s != null) part.add(s);
+                }
+                return part;
+            }));
+        }
+        for (java.util.concurrent.Future<List<Stroke>> f : parts) out.addAll(f.get());
+        return out;
+    }
+
+    /** {@link CanvasImage#fromJson} (decoding each picture) a few at once, in the array's order. */
+    private static List<CanvasImage> buildImagesParallel(final org.json.JSONArray json) throws Exception {
+        List<CanvasImage> out = new ArrayList<>();
+        if (json == null) return out;
+        List<java.util.concurrent.Future<CanvasImage>> parts = new ArrayList<>();
+        for (int i = 0; i < json.length(); i++) {
+            final org.json.JSONObject o = json.getJSONObject(i);
+            parts.add(PREPARE_POOL.submit(() -> CanvasImage.fromJson(o)));
+        }
+        for (java.util.concurrent.Future<CanvasImage> f : parts) {
+            CanvasImage img = f.get();
+            if (img != null) out.add(img);
+        }
+        return out;
+    }
+
+    /**
+     * The document switched away from last, kept whole: the slice that went into the store
+     * and the canvas's own strokes and images it was written from. Switching back imports
+     * that same slice, so these are handed over instead of parsing and building everything
+     * again — lang.pdf's 28 MB of ink took ~0.5 s to read and ~0.2 s to rebuild each time.
+     */
+    private static final class ParkedDoc {
+        final String path;
+        final org.json.JSONObject slice;
+        final PreparedImport objects;
+
+        ParkedDoc(String path, org.json.JSONObject slice, PreparedImport objects) {
+            this.path = path;
+            this.slice = slice;
+            this.objects = objects;
+        }
+    }
+
+    /** The last documents switched away from, oldest first (two: going back and forth). */
+    private final java.util.LinkedHashMap<String, ParkedDoc> parkedDocs = new java.util.LinkedHashMap<>();
+    private static final int PARKED_DOCS = 2;
+
+    /** UI thread, right after the open document was stashed into {@code slice}. */
+    void parkForReturn(String path, org.json.JSONObject slice) {
+        if (path == null || slice == null) return;
+        parkedDocs.remove(path);
+        org.json.JSONArray sj = slice.optJSONArray("strokes");
+        org.json.JSONArray ij = slice.optJSONArray("images");
+        List<CanvasImage> imgs = new ArrayList<>();
+        for (CanvasImage img : images) {
+            if (img == null) continue;
+            boolean hasPixels = img.bitmap != null && !img.bitmap.isRecycled();
+            if (hasPixels || img.isLive()) imgs.add(img);  // as exportCanvasState wrote them
+        }
+        // Only when the arrays are exactly these objects, one for one.
+        if (sj == null || ij == null || sj.length() != inkStrokes.size() || ij.length() != imgs.size()) return;
+        parkedDocs.put(path, new ParkedDoc(path, slice, new PreparedImport(sj, ij, new ArrayList<>(inkStrokes), imgs)));
+        while (parkedDocs.size() > PARKED_DOCS) parkedDocs.remove(parkedDocs.keySet().iterator().next());
+    }
+
+    /** The paths whose slices are parked (the store keeps those in memory). */
+    java.util.Set<String> parkedPaths() {
+        return new java.util.HashSet<>(parkedDocs.keySet());
+    }
+
+    /** Before importing {@code slice}: when it is a parked one, its objects are used. */
+    void adoptParked(String path, org.json.JSONObject slice) {
+        ParkedDoc p = path != null ? parkedDocs.remove(path) : null;
+        if (p == null || slice == null || p.slice != slice) return;
+        synchronized (PREPARED_LOCK) {
+            prepared = p.objects;
+        }
+    }
+
+    boolean isParked(String path) {
+        return path != null && parkedDocs.containsKey(path);
+    }
+
+    void dropParked() {
+        parkedDocs.clear();
+    }
+
+    /** What {@link #prepareImport} built from these very arrays, or null; drops anything else. */
+    private static PreparedImport takePrepared(org.json.JSONArray strokesJson, org.json.JSONArray imagesJson) {
+        synchronized (PREPARED_LOCK) {
+            PreparedImport p = prepared;
+            prepared = null;
+            if (p == null || p.strokesJson != strokesJson || p.imagesJson != imagesJson) return null;
+            return p;
+        }
     }
 
     public void importCanvasState(org.json.JSONObject root) throws Exception {
@@ -4461,15 +5886,20 @@ public class CodeCanvasView extends View {
             }
         }
         org.json.JSONArray strokesJson = root.optJSONArray("strokes");
-        if (strokesJson != null) {
+        org.json.JSONArray imagesJson = root.optJSONArray("images");
+        PreparedImport ready = takePrepared(strokesJson, imagesJson);
+        if (ready != null) {
+            inkStrokes.addAll(ready.strokes);
+        } else if (strokesJson != null) {
             for (int i = 0; i < strokesJson.length(); i++) {
                 Stroke s = strokeFromJson(strokesJson.getJSONObject(i));
                 if (s != null) inkStrokes.add(s);
             }
         }
         if (removeDuplicateStartDots()) post(this::notifyContentChanged);
-        org.json.JSONArray imagesJson = root.optJSONArray("images");
-        if (imagesJson != null) {
+        if (ready != null) {
+            images.addAll(ready.images);
+        } else if (imagesJson != null) {
             for (int i = 0; i < imagesJson.length(); i++) {
                 CanvasImage img = CanvasImage.fromJson(imagesJson.getJSONObject(i));
                 if (img != null) images.add(img);
@@ -4521,10 +5951,445 @@ public class CodeCanvasView extends View {
         lassoSelectHighlighter = root.optBoolean("lassoSelectHighlighter", lassoSelectInk);
         lassoSelectText = root.optBoolean("lassoSelectText", true);
         markSceneDirty();
+        readSyncConflicts(root);
         notifyContentChanged();
         invalidate();
         // LaTeX boxes are drawn from a rendered bitmap that is not saved: bring them back.
         post(this::refreshAllLatexTextFields);
+    }
+
+    // ---- Sync conflicts: the other device's version of a page beside this one ----------------
+
+    /**
+     * A page both devices changed (see SyncMerge). This device's version is on the page; the
+     * other's sits {@link #conflictDx} to the right, drawn on a second copy of the page, and both
+     * are ordinary content: anything can be moved between them with the usual tools until one of
+     * the two pages is chosen. While any are open, page operations that would move pages wait.
+     */
+    static final class SyncConflict {
+        final int page;
+        final long mineTime, theirsTime;
+
+        SyncConflict(int page, long mineTime, long theirsTime) {
+            this.page = page;
+            this.mineTime = mineTime;
+            this.theirsTime = theirsTime;
+        }
+    }
+
+    private final List<SyncConflict> syncConflicts = new ArrayList<>();
+    private float conflictDx;
+    /** UI thread: pages to settle appeared, or one was settled (or brought back). */
+    public Runnable onSyncConflictsChanged;
+
+    /** The last page settled, to bring back with Undo: what it removed and what it moved. */
+    private static final class SettledConflict {
+        int index;
+        SyncConflict conflict;
+        final List<Stroke> removedStrokes = new ArrayList<>(), movedStrokes = new ArrayList<>();
+        final List<CanvasImage> removedImages = new ArrayList<>(), movedImages = new ArrayList<>();
+        final List<CanvasTextField> removedTexts = new ArrayList<>(), movedTexts = new ArrayList<>();
+        float moved;
+    }
+
+    private SettledConflict lastSettled;
+
+    public boolean hasSyncConflicts() {
+        return !syncConflicts.isEmpty();
+    }
+
+    public int syncConflictCount() {
+        return syncConflicts.size();
+    }
+
+    /** The page (0-based) of conflict {@code i}. */
+    public int syncConflictPage(int i) {
+        return syncConflicts.get(i).page;
+    }
+
+    /** When each side last changed conflict {@code i}'s document: {this device, the other}. */
+    public long[] syncConflictTimes(int i) {
+        SyncConflict c = syncConflicts.get(i);
+        return new long[]{c.mineTime, c.theirsTime};
+    }
+
+    public boolean canUndoSettledConflict() {
+        return lastSettled != null;
+    }
+
+    private void readSyncConflicts(org.json.JSONObject root) {
+        syncConflicts.clear();
+        lastSettled = null;
+        org.json.JSONObject c = root.optJSONObject(SyncMerge.CONFLICTS_KEY);
+        org.json.JSONArray pages = c != null ? c.optJSONArray("pages") : null;
+        conflictDx = c != null ? (float) c.optDouble("dx", 0) : 0f;
+        if (pages != null && conflictDx > 0f) {
+            for (int i = 0; i < pages.length(); i++) {
+                org.json.JSONObject o = pages.optJSONObject(i);
+                if (o == null) continue;
+                syncConflicts.add(new SyncConflict(o.optInt("page", 0), o.optLong("mineTime", 0), o.optLong("theirsTime", 0)));
+            }
+        }
+        syncConflictsChanged();
+    }
+
+    private void writeSyncConflicts(org.json.JSONObject root) throws Exception {
+        if (syncConflicts.isEmpty()) return;
+        org.json.JSONArray pages = new org.json.JSONArray();
+        for (SyncConflict sc : syncConflicts) {
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("page", sc.page);
+            o.put("mineTime", sc.mineTime);
+            o.put("theirsTime", sc.theirsTime);
+            pages.put(o);
+        }
+        org.json.JSONObject c = new org.json.JSONObject();
+        c.put("dx", conflictDx);
+        c.put("pages", pages);
+        root.put(SyncMerge.CONFLICTS_KEY, c);
+    }
+
+    private void clearSyncConflicts() {
+        if (syncConflicts.isEmpty() && lastSettled == null) return;
+        syncConflicts.clear();
+        lastSettled = null;
+        syncConflictsChanged();
+    }
+
+    private void syncConflictsChanged() {
+        int[] pages = new int[syncConflicts.size()];
+        for (int i = 0; i < pages.length; i++) pages[i] = syncConflicts.get(i).page;
+        document.setMirrorPages(pages, conflictDx);
+        markSceneDirty();
+        invalidate();
+        if (onSyncConflictsChanged != null) post(onSyncConflictsChanged);
+    }
+
+    /** Shows conflict {@code i}: both versions of the page side by side, filling the width. */
+    public void focusSyncConflict(int i) {
+        if (i < 0 || i >= syncConflicts.size() || !document.isOpen()) return;
+        int w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        float margin = documentRestPadPx();
+        float width = conflictDx + document.pageWidth;
+        float scale = Math.min((w - 2f * margin) / width, (h - 2f * margin) / document.pageHeight);
+        camScale = Math.max(0.15f, Math.min(3f, scale));
+        float contentW = width * camScale;
+        camScrollX = contentW <= w ? -(w - contentW) * 0.5f : 0f;
+        RectF page = document.pageBounds(syncConflicts.get(i).page);
+        camScrollY = page.top * camScale - Math.max(margin, (h - document.pageHeight * camScale) * 0.5f);
+        applyCamera();
+        markSceneDirty();
+    }
+
+    /**
+     * Settles conflict {@code i}: what is in the chosen column now becomes the page (whatever was
+     * moved across with it included) and the other column's content goes. Undo history is
+     * cleared, as for other page changes; {@link #undoSettledConflict} brings it back once.
+     */
+    public void settleSyncConflict(int i, boolean keepOther) {
+        if (i < 0 || i >= syncConflicts.size()) return;
+        clearSelection();
+        SyncConflict sc = syncConflicts.get(i);
+        RectF page = document.pageBounds(sc.page);
+        float top = page.top - DocumentPages.PAGE_GAP * 0.5f;
+        float bottom = page.bottom + DocumentPages.PAGE_GAP * 0.5f;
+        float split = document.pageWidth + SyncMerge.CONFLICT_GAP * 0.5f;
+        SettledConflict undo = new SettledConflict();
+        undo.index = i;
+        undo.conflict = sc;
+        undo.moved = keepOther ? -conflictDx : 0f;
+        for (int k = inkStrokes.size() - 1; k >= 0; k--) {
+            Stroke st = inkStrokes.get(k);
+            if (st.bounds.isEmpty()) st.recomputeBounds();
+            if (st.bounds.isEmpty()) continue;
+            float cy = st.bounds.centerY();
+            if (cy < top || cy >= bottom) continue;
+            boolean right = st.bounds.centerX() > split;
+            if (right != keepOther) {
+                inkStrokes.remove(k);
+                undo.removedStrokes.add(st);
+            } else if (keepOther) {
+                st.translate(-conflictDx, 0f);
+                undo.movedStrokes.add(st);
+            }
+        }
+        for (int k = images.size() - 1; k >= 0; k--) {
+            CanvasImage img = images.get(k);
+            if (img.cy < top || img.cy >= bottom) continue;
+            boolean right = img.cx > split;
+            if (right != keepOther) {
+                images.remove(k);
+                undo.removedImages.add(img);
+            } else if (keepOther) {
+                img.setCenter(img.cx - conflictDx, img.cy);
+                undo.movedImages.add(img);
+            }
+        }
+        for (int k = textFields.size() - 1; k >= 0; k--) {
+            CanvasTextField tf = textFields.get(k);
+            if (tf.cy < top || tf.cy >= bottom) continue;
+            boolean right = tf.cx > split;
+            if (right != keepOther) {
+                textFields.remove(k);
+                undo.removedTexts.add(tf);
+            } else if (keepOther) {
+                tf.cx -= conflictDx;
+                undo.movedTexts.add(tf);
+            }
+        }
+        syncConflicts.remove(i);
+        lastSettled = undo;
+        undoStack.clear();
+        redoStack.clear();
+        historyChanged();
+        syncConflictsChanged();
+        notifyContentChanged();
+    }
+
+    /** Brings back the page last settled, both versions side by side again. */
+    public void undoSettledConflict() {
+        SettledConflict u = lastSettled;
+        if (u == null) return;
+        lastSettled = null;
+        clearSelection();
+        for (Stroke st : u.movedStrokes) st.translate(-u.moved, 0f);
+        for (CanvasImage img : u.movedImages) img.setCenter(img.cx - u.moved, img.cy);
+        for (CanvasTextField tf : u.movedTexts) tf.cx -= u.moved;
+        inkStrokes.addAll(u.removedStrokes);
+        images.addAll(u.removedImages);
+        textFields.addAll(u.removedTexts);
+        syncConflicts.add(Math.min(u.index, syncConflicts.size()), u.conflict);
+        undoStack.clear();
+        redoStack.clear();
+        historyChanged();
+        syncConflictsChanged();
+        notifyContentChanged();
+    }
+
+    /**
+     * Settles conflict {@code i} keeping both versions: this device's stays the page and the
+     * other device's becomes a new page right below it, on a copy of the same page; everything
+     * further down moves one page down. This moves only what the app draws; the PDF gets its
+     * extra page from the caller ({@link PageOrganizerDialog#rewritePages}), with the order
+     * {@link #keepBothPageOrder} gives. No Undo: the page added can be deleted like any other.
+     */
+    public void settleSyncConflictKeepingBoth(int i) {
+        if (i < 0 || i >= syncConflicts.size() || !document.isOpen()) return;
+        clearSelection();
+        SyncConflict sc = syncConflicts.get(i);
+        int[] order = keepBothPageOrder(i);
+        RectF page = document.pageBounds(sc.page);
+        float stride = document.pageHeight + DocumentPages.PAGE_GAP;
+        float top = page.top - DocumentPages.PAGE_GAP * 0.5f;
+        float bottom = page.bottom + DocumentPages.PAGE_GAP * 0.5f;
+        float split = document.pageWidth + SyncMerge.CONFLICT_GAP * 0.5f;
+        // Items belong to the page their middle is on, as when a conflict is settled: below the
+        // page, everything moves a page down; the other column of this page moves under it.
+        for (Stroke st : inkStrokes) {
+            if (st.bounds.isEmpty()) st.recomputeBounds();
+            if (st.bounds.isEmpty()) continue;
+            float cy = st.bounds.centerY();
+            if (cy >= bottom) st.translate(0f, stride);
+            else if (cy >= top && st.bounds.centerX() > split) st.translate(-conflictDx, stride);
+        }
+        for (CanvasImage img : images) {
+            if (img.cy >= bottom) img.setCenter(img.cx, img.cy + stride);
+            else if (img.cy >= top && img.cx > split) img.setCenter(img.cx - conflictDx, img.cy + stride);
+        }
+        for (CanvasTextField tf : textFields) {
+            if (tf.cy >= bottom) {
+                tf.cy += stride;
+            } else if (tf.cy >= top && tf.cx > split) {
+                tf.cx -= conflictDx;
+                tf.cy += stride;
+            }
+        }
+        syncConflicts.remove(i);
+        // Conflicts further down are a page further down now.
+        for (int k = 0; k < syncConflicts.size(); k++) {
+            SyncConflict o = syncConflicts.get(k);
+            if (o.page > sc.page) syncConflicts.set(k, new SyncConflict(o.page + 1, o.mineTime, o.theirsTime));
+        }
+        document.remapPageLooks(order);
+        lastSettled = null;
+        undoStack.clear();
+        redoStack.clear();
+        historyChanged();
+        syncConflictsChanged();
+        notifyContentChanged();
+    }
+
+    /** The page order keeping both versions of conflict {@code i} makes: its page twice. */
+    public int[] keepBothPageOrder(int i) {
+        int p = syncConflicts.get(i).page;
+        int n = document.pageCount;
+        int[] order = new int[n + 1];
+        for (int j = 0, src = 0; j <= n; j++) order[j] = j == p + 1 ? p : src++;
+        return order;
+    }
+
+    private final Paint conflictFrame = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint conflictChip = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint conflictText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /**
+     * The two versions' colours, from the app theme (see {@link #applyAppTheme}): this device's in
+     * the theme's accent, the other device's in its tonal accent container. The conflict card's
+     * buttons use the same pair. {@code On} is the text drawn on each.
+     */
+    private int conflictMine = 0xFF3B5BDB, conflictMineOn = 0xFFFFFFFF;
+    private int conflictTheirs = 0xFFDBE4FF, conflictTheirsOn = 0xFF1A2C80;
+    /** The other device's frame: its container colour, or its on-colour where that is too pale to see. */
+    private int conflictTheirsFrame = 0xFF1A2C80;
+
+    private void applyConflictTheme(ThemeConfig.AppTheme theme) {
+        conflictMine = theme.primary | 0xFF000000;
+        conflictMineOn = readableOn(conflictMine);
+        conflictTheirs = theme.primaryContainer | 0xFF000000;
+        conflictTheirsOn = theme.onPrimaryContainer | 0xFF000000;
+        conflictTheirsFrame = contrast(conflictTheirs, pagePaperColor) >= 1.6
+                ? conflictTheirs : conflictTheirsOn;
+    }
+
+    /** Black-ish or white text for a fill, whichever reads better. */
+    static int readableOn(int fill) {
+        return contrast(fill, 0xFFFFFFFF) >= contrast(fill, 0xFF121212) ? 0xFFFFFFFF : 0xFF121212;
+    }
+
+    /** WCAG contrast ratio of two opaque colours. */
+    static double contrast(int a, int b) {
+        double la = luminance(a), lb = luminance(b);
+        return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    }
+
+    private static double luminance(int c) {
+        double r = channel((c >> 16) & 0xFF), g = channel((c >> 8) & 0xFF), b = channel(c & 0xFF);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    private static double channel(int v) {
+        double x = v / 255.0;
+        return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+    }
+
+    // ---- Page number, shown while the page scrolls ----------------------------------------
+
+    /** How long the page number stays after the last camera move, then how long it fades. */
+    private static final long PAGE_BADGE_HOLD_MS = 900L;
+    private static final long PAGE_BADGE_FADE_MS = 350L;
+    /** When the camera last moved (uptime ms); 0 while the badge is hidden. */
+    private long pageBadgeMovedAt;
+    private float pageBadgeLastY = Float.NaN, pageBadgeLastScale = Float.NaN;
+    private String pageBadgeDoc;
+    private final Paint pageBadgeText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pageBadgeBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF pageBadgeRect = new RectF();
+    private final Runnable pageBadgeFade = this::postInvalidateOnAnimation;
+    /** On a phone the tools button sits in the bottom right corner: the number goes left. */
+    private boolean pageBadgeLeft;
+
+    void setPageBadgeLeft(boolean left) {
+        if (pageBadgeLeft == left) return;
+        pageBadgeLeft = left;
+        if (pageBadgeMovedAt != 0L) postInvalidateOnAnimation();
+    }
+
+    /** The camera moved: show the page number, unless this is a document just opening. */
+    private void notePageBadgeCamera() {
+        if (!document.isOpen() || document.pageCount < 2) return;
+        if (camScrollY == pageBadgeLastY && camScale == pageBadgeLastScale) return;
+        boolean fresh = !document.path.equals(pageBadgeDoc) || Float.isNaN(pageBadgeLastY);
+        pageBadgeDoc = document.path;
+        pageBadgeLastY = camScrollY;
+        pageBadgeLastScale = camScale;
+        if (fresh) return;
+        pageBadgeMovedAt = android.os.SystemClock.uptimeMillis();
+        removeCallbacks(pageBadgeFade);
+        postDelayed(pageBadgeFade, PAGE_BADGE_HOLD_MS);
+    }
+
+    /**
+     * "3 / 12", small and quiet in the bottom right corner (bottom left on a phone, clear of the
+     * tools button); fades once the scrolling stops.
+     */
+    private void drawPageBadge(Canvas canvas) {
+        if (pageBadgeMovedAt == 0L || !document.isOpen() || document.pageCount < 2) return;
+        long age = android.os.SystemClock.uptimeMillis() - pageBadgeMovedAt;
+        float alpha = 1f;
+        if (age > PAGE_BADGE_HOLD_MS) {
+            alpha = 1f - (age - PAGE_BADGE_HOLD_MS) / (float) PAGE_BADGE_FADE_MS;
+            if (alpha <= 0f) {
+                pageBadgeMovedAt = 0L;
+                return;
+            }
+            postInvalidateOnAnimation();
+        }
+        float d = getResources().getDisplayMetrics().density;
+        int page = Math.max(1, Math.min(document.pageCount, currentPageIndex() + 1));
+        String label = page + " / " + document.pageCount;
+        pageBadgeText.setTextSize(11f * getResources().getDisplayMetrics().scaledDensity);
+        pageBadgeText.setTypeface(Typeface.DEFAULT);
+        pageBadgeText.setTextAlign(Paint.Align.CENTER);
+        pageBadgeText.setColor(0xFFFFFFFF);
+        pageBadgeText.setAlpha(Math.round(220 * alpha));
+        pageBadgeBg.setColor(0xFF202124);
+        pageBadgeBg.setAlpha(Math.round(110 * alpha));
+        float tw = pageBadgeText.measureText(label);
+        float hw = tw * 0.5f + 7f * d;
+        float hh = 10f * d;
+        float cx = pageBadgeLeft ? 14f * d + hw : getWidth() - 14f * d - hw;
+        float cy = getHeight() - 14f * d - hh;
+        pageBadgeRect.set(cx - hw, cy - hh, cx + hw, cy + hh);
+        canvas.drawRoundRect(pageBadgeRect, hh, hh, pageBadgeBg);
+        Paint.FontMetrics fm = pageBadgeText.getFontMetrics();
+        canvas.drawText(label, cx, cy - (fm.ascent + fm.descent) * 0.5f, pageBadgeText);
+    }
+
+    /** A coloured frame and a heading on each version: which device it is from, and when. */
+    private void drawSyncConflictOverlay(Canvas canvas) {
+        if (syncConflicts.isEmpty() || !document.isOpen()) return;
+        float dp = getResources().getDisplayMetrics().density;
+        conflictFrame.setStyle(Paint.Style.STROKE);
+        conflictFrame.setStrokeWidth(2.5f * dp);
+        conflictText.setTextSize(13f * dp);
+        conflictText.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        RectF r = new RectF();
+        for (SyncConflict sc : syncConflicts) {
+            for (int side = 0; side < 2; side++) {
+                r.set(document.pageBounds(sc.page));
+                if (side == 1) r.offset(conflictDx, 0f);
+                viewMatrix.mapRect(r);
+                if (r.bottom < 0 || r.top > getHeight() || r.right < 0 || r.left > getWidth()) continue;
+                int color = side == 0 ? conflictMine : conflictTheirs;
+                conflictFrame.setColor(side == 0 ? conflictMine : conflictTheirsFrame);
+                float pad = 3f * dp;
+                canvas.drawRoundRect(r.left - pad, r.top - pad, r.right + pad, r.bottom + pad, 6f * dp, 6f * dp, conflictFrame);
+                String label = (side == 0 ? "This device" : "Other device") + " · "
+                        + conflictTime(side == 0 ? sc.mineTime : sc.theirsTime);
+                float tw = conflictText.measureText(label);
+                float chipH = 26f * dp;
+                float x = r.left + 10f * dp;
+                // The heading stays in view while the page scrolls by.
+                float y = Math.min(Math.max(r.top + 10f * dp, 10f * dp), r.bottom - chipH - 10f * dp);
+                conflictChip.setColor(color);
+                canvas.drawRoundRect(x, y, x + tw + 22f * dp, y + chipH, chipH / 2f, chipH / 2f, conflictChip);
+                conflictText.setColor(side == 0 ? conflictMineOn : conflictTheirsOn);
+                canvas.drawText(label, x + 11f * dp, y + chipH / 2f + conflictText.getTextSize() * 0.35f, conflictText);
+            }
+        }
+    }
+
+    private static String conflictTime(long ms) {
+        if (ms <= 0) return "earlier";
+        java.util.Calendar then = java.util.Calendar.getInstance();
+        then.setTimeInMillis(ms);
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        java.text.DateFormat time = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT);
+        boolean today = then.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR)
+                && then.get(java.util.Calendar.DAY_OF_YEAR) == now.get(java.util.Calendar.DAY_OF_YEAR);
+        if (today) return time.format(then.getTime());
+        return java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT).format(then.getTime())
+                + " " + time.format(then.getTime());
     }
 
     private static org.json.JSONObject strokeToJson(Stroke s) throws Exception {
@@ -4548,6 +6413,8 @@ public class CodeCanvasView extends View {
         }
         if (s.brush == BRUSH_TAPE && s.revealed) o.put("revealed", true);
         if (s.dash != LINE_SOLID) o.put("dash", s.dash);
+        if (s.thinned) o.put("thin", 1);
+        if (s.guest != null) o.put("guest", s.guest);
     }
 
     private static void readStrokeExtras(Stroke s, org.json.JSONObject o) {
@@ -4555,6 +6422,9 @@ public class CodeCanvasView extends View {
         s.fill = o.optInt("fill", 0);
         s.revealed = o.optBoolean("revealed", false);
         s.dash = Math.max(0, Math.min(LINE_STYLE_COUNT - 1, o.optInt("dash", LINE_SOLID)));
+        s.thinned = o.optInt("thin", 0) == 1;
+        String guest = o.optString("guest", "");
+        s.guest = guest.isEmpty() ? null : guest;
     }
 
     /**
@@ -4631,7 +6501,13 @@ public class CodeCanvasView extends View {
             }
         }
         s.recomputeBounds();
-        return s.samples.isEmpty() ? null : s;
+        s.thin();
+        if (s.samples.isEmpty()) return null;
+        // Kept as read when it says exactly what the stroke now holds (nothing thinned away,
+        // no older fields): the first save after opening a document re-packed every stroke of it
+        // on the UI thread otherwise. The object is never changed in place (see Stroke#json).
+        if (!packed.isEmpty() && s.thinned == (o.optInt("thin", 0) == 1) && !o.has("glow")) s.json = o;
+        return s;
     }
 
     public void undoStroke() {
@@ -4646,6 +6522,7 @@ public class CodeCanvasView extends View {
 
     /** Steps {@link #redo} can still take. */
     public int redoDepth() {
+        if (redoStack.isEmpty()) dropEmptySteps();
         return redoStack.size();
     }
 
@@ -4655,6 +6532,8 @@ public class CodeCanvasView extends View {
         dropEmptySteps();
         if (undoStack.isEmpty()) return;
         ContentSnap prev = undoStack.removeLast();
+        parkedRedo = null;
+        parkedRedoFor = null;
         if (prev.full) {
             redoStack.addLast(captureContent());
             restoreContent(prev);
@@ -4669,6 +6548,8 @@ public class CodeCanvasView extends View {
     public void redo() {
         activeStroke = null;
         eraseX = eraseY = Float.NaN;
+        // A step that changed nothing may be holding back the redo history (see recordUndoPoint).
+        if (redoStack.isEmpty()) dropEmptySteps();
         if (redoStack.isEmpty()) return;
         ContentSnap next = redoStack.removeLast();
         if (next.full) {
@@ -4686,9 +6567,25 @@ public class CodeCanvasView extends View {
     private boolean reportedCanUndo;
     private boolean reportedCanRedo;
 
+    /**
+     * The redo history a new step cleared, kept while that step ({@link #parkedRedoFor})
+     * has not changed anything yet: if it turns out empty and is dropped, redo comes back.
+     * Touching a slider or tapping a text box after an undo no longer loses the redo.
+     */
+    private List<ContentSnap> parkedRedo;
+    private ContentSnap parkedRedoFor;
+
+    /**
+     * True when undo would change something. Never drops steps itself: it is asked right
+     * after a step is recorded, before the edit lands — dropping then threw away the
+     * step of the very edit being made (the first stroke on a fresh page could not be
+     * undone, and the button stayed grey for the strokes after it).
+     */
     public boolean canUndo() {
-        dropEmptySteps();
-        return !undoStack.isEmpty();
+        for (java.util.Iterator<ContentSnap> it = undoStack.descendingIterator(); it.hasNext(); ) {
+            if (!matchesLive(it.next())) return true;
+        }
+        return false;
     }
 
     /**
@@ -4699,7 +6596,7 @@ public class CodeCanvasView extends View {
      */
     private void dropEmptySteps() {
         // The newest step against what is on the canvas now.
-        while (!undoStack.isEmpty() && matchesLive(undoStack.peekLast())) undoStack.removeLast();
+        while (!undoStack.isEmpty() && matchesLive(undoStack.peekLast())) dropNewestStep();
         // Older steps against the state the next step starts from (comparable only between
         // whole-canvas snapshots).
         if (undoStack.size() < 2) return;
@@ -4748,13 +6645,52 @@ public class CodeCanvasView extends View {
     }
 
     public boolean canRedo() {
-        return !redoStack.isEmpty();
+        if (!redoStack.isEmpty()) return true;
+        if (parkedRedo == null) return false;
+        // Redo comes back once the empty steps on top, down to the parking one, are dropped.
+        for (java.util.Iterator<ContentSnap> it = undoStack.descendingIterator(); it.hasNext(); ) {
+            ContentSnap s = it.next();
+            if (!matchesLive(s)) return false;
+            if (s == parkedRedoFor) return true;
+        }
+        return false;
     }
 
-    /** Tell the host when undo or redo becomes (un)available — not on every step. */
+    /** Removes the newest undo step; if it was the one holding the redo history, redo returns. */
+    private void dropNewestStep() {
+        ContentSnap s = undoStack.pollLast();
+        if (s != null && s == parkedRedoFor) {
+            if (redoStack.isEmpty() && parkedRedo != null) redoStack.addAll(parkedRedo);
+            parkedRedo = null;
+            parkedRedoFor = null;
+        }
+    }
+
+    /** A real edit: the redo history is gone for good. */
+    private void clearRedo() {
+        redoStack.clear();
+        parkedRedo = null;
+        parkedRedoFor = null;
+    }
+
+    private final Runnable reportHistory = this::reportHistoryNow;
+    private boolean historyReportPosted;
+
+    /**
+     * Tell the host when undo or redo becomes (un)available — not on every step. Judged
+     * once the current event is done: a step is recorded before its edit lands, and an
+     * empty step only counts as nothing to undo once the edit really did not happen.
+     */
     private void historyChanged() {
-        boolean u = !undoStack.isEmpty();
-        boolean r = !redoStack.isEmpty();
+        if (historyReportPosted) return;
+        historyReportPosted = true;
+        post(reportHistory);
+    }
+
+    private void reportHistoryNow() {
+        historyReportPosted = false;
+        boolean u = canUndo();
+        boolean r = canRedo();
         if (historyReported && u == reportedCanUndo && r == reportedCanRedo) return;
         historyReported = true;
         reportedCanUndo = u;
@@ -4772,18 +6708,34 @@ public class CodeCanvasView extends View {
     }
 
     private void recordUndoPoint() {
-        undoStack.addLast(captureContent());
+        undoStamp++;
+        ContentSnap snap = captureContent();
+        ContentSnap prev = undoStack.peekLast();
+        if (!redoStack.isEmpty()) {
+            parkedRedo = new ArrayList<>(redoStack);
+            parkedRedoFor = snap;
+        } else if (parkedRedoFor != null && prev == parkedRedoFor && matchesLive(prev)) {
+            // Still nothing changed since the redo was parked: the new step holds it now.
+            parkedRedoFor = snap;
+        } else {
+            parkedRedo = null;
+            parkedRedoFor = null;
+        }
+        undoStack.addLast(snap);
         redoStack.clear();
         historyChanged();
         while (undoStack.size() > MAX_UNDO) undoStack.removeFirst();
     }
 
     private void markSceneDirty() {
+        lodContentGen++;
         if (selGesture != SelGesture.NONE) return;
         // Keep sceneBackdropReady so pan/drag can still freeze/blit stale pixels.
         // Clearing ready forced a full-world redraw on the next gesture start (= hitch).
         sceneBackdropDirty = true;
         navFreezeFullDirty = true;
+        StackTraceElement[] perfAt = new Throwable().getStackTrace();
+        noteFullDirty(perfAt.length > 1 ? perfAt[1].getMethodName() : "?");
         resetBands();
         // Any rebuild already drawing is now of stale content — discard its result.
         navRebuildGen++;
@@ -4888,9 +6840,11 @@ public class CodeCanvasView extends View {
 
     private void endNavigation() {
         removeCallbacks(freezeNavigationRunnable);
-        // Invalidate in-flight background rebuilds so they don't swap onto a settled scene.
-        navRebuildGen++;
-        navRebuildInFlight = false;
+        // A background redraw still running is kept: its pixels carry their own camera
+        // (backdropMatrix), so they blit correctly, and it stays dirty until the settled
+        // redraw lands (applyNavRebuildResult). Throwing it away saved nothing — the next
+        // redraw has to wait for that thread anyway — and cost a whole extra redraw of
+        // waiting at the end of every pinch.
         boolean moved = !viewMatrix.equals(navStartViewMatrix);
         boolean willSnap = document.isOpen()
                 && !appendPageRequested && !prependPageRequested
@@ -4973,8 +6927,12 @@ public class CodeCanvasView extends View {
         Bitmap src = null;
         int shiftX = 0;
         int shiftY = 0;
-        if (!pinchScaling && !navFreezeFullDirty
-                && sceneBackdropReady && sceneBackdropOmitsSelection == skip) {
+        // Why the whole overscan is redrawn instead of a strip, for the timing log.
+        String fullWhy = pinchScaling ? "pinch"
+                : navFreezeFullDirty ? "changed:" + lastFullDirtyBy
+                : !sceneBackdropReady ? "no backdrop"
+                : sceneBackdropOmitsSelection != skip ? "selection" : null;
+        if (fullWhy == null) {
             backdropMatrix.getValues(navSrcVals);
             freezeMatrix.getValues(navDstVals);
             boolean sameScale = navSrcVals[Matrix.MSCALE_X] == navDstVals[Matrix.MSCALE_X]
@@ -4990,6 +6948,8 @@ public class CodeCanvasView extends View {
                 // it in place), so only a whole-pixel move qualifies. Mid-gesture the
                 // freeze may land anywhere near the camera.
                 boolean exact = Math.abs(fdx - shiftX) < 0.01f && Math.abs(fdy - shiftY) < 0.01f;
+                if (!(navSnapshotActive || exact)) fullWhy = "subpixel";
+                else if (Math.abs(shiftX) >= bw / 2 || Math.abs(shiftY) >= bh / 2) fullWhy = "far";
                 if ((navSnapshotActive || exact)
                         && Math.abs(shiftX) < bw / 2 && Math.abs(shiftY) < bh / 2) {
                     if (navSnapshotActive) {
@@ -5000,6 +6960,8 @@ public class CodeCanvasView extends View {
                     }
                     src = sceneBackdrop;
                 }
+            } else {
+                fullWhy = "zoom";
             }
         }
         if (src == null) navFreezeFullDirty = false;
@@ -5027,6 +6989,7 @@ public class CodeCanvasView extends View {
         final Bitmap.Config cfg = sceneBackdrop.getConfig() != null
                 ? sceneBackdrop.getConfig()
                 : Bitmap.Config.ARGB_8888;
+        perfWhy = src == null ? fullWhy : null;
         snapshotSceneInto(navKit, skip);
         for (int i = 1; i < NAV_BANDS; i++) shareSceneKit(navBandKits[i], navKit);
 
@@ -5040,6 +7003,7 @@ public class CodeCanvasView extends View {
             navRebuildInFlight = false;
             navRebuildSource = null;
             navFreezeFullDirty = true;
+            noteFullDirty("rejected");
         }
     }
 
@@ -5053,8 +7017,10 @@ public class CodeCanvasView extends View {
                                   float freezeTransX, float freezeTransY, float freezeScale,
                                   Bitmap.Config cfg, Bitmap source, int sx, int sy,
                                   List<RectF> landed, boolean wantHw) {
+        final String perfSize = perfSceneSize() + (source == null && perfWhy != null ? " · " + perfWhy : "");
         navRebuildExecutor.execute(() -> {
             Bitmap built = null;
+            long perf = Perf.begin("canvas.rebuildAsync");
             try {
                 built = ensureNavBuildBitmap(bw, bh, cfg);
                 navBuildCanvas.setBitmap(built);
@@ -5082,6 +7048,8 @@ public class CodeCanvasView extends View {
                 }
                 final Bitmap result = built;
                 built = null;
+                Perf.end("canvas.rebuildAsync", perf, (source != null ? "strip · " : "full · ") + perfSize);
+                perf = 0L;
                 // Upload here, off the render thread.
                 Bitmap hwCopy = null;
                 if (wantHw) {
@@ -5100,12 +7068,47 @@ public class CodeCanvasView extends View {
                 post(() -> {
                     navRebuildInFlight = false;
                     navFreezeFullDirty = true;
+                    noteFullDirty("failed");
                 });
             } finally {
+                if (perf != 0L) Trace.endSection();
                 navRebuildSource = null;
                 navRebuildBusy = false;
             }
         });
+    }
+
+    /** Why the next background redraw is a full one (timing log only). */
+    private String perfWhy;
+    /** What last marked the whole scene dirty (timing log only). */
+    private String lastFullDirtyBy = "start";
+
+    /** Records the caller that forced the next full redraw. */
+    private void noteFullDirty(String why) {
+        lastFullDirtyBy = why;
+    }
+
+    /** Stroke and sample counts, for the timing log. */
+    private String perfSceneSizeText;
+    private int perfSceneSizeGen = -1;
+    private int perfSceneSizeCount = -1;
+
+    /**
+     * Label for the timing log. Summing every stroke's samples on the UI thread before each
+     * background redraw was ~12% of the UI thread during a document switch (41k strokes);
+     * it is now counted once per content change.
+     */
+    private String perfSceneSize() {
+        if (perfSceneSizeText != null && perfSceneSizeGen == lodContentGen
+                && perfSceneSizeCount == inkStrokes.size()) {
+            return perfSceneSizeText;
+        }
+        int samples = 0;
+        for (Stroke st : inkStrokes) samples += st.samples.size();
+        perfSceneSizeGen = lodContentGen;
+        perfSceneSizeCount = inkStrokes.size();
+        perfSceneSizeText = inkStrokes.size() + " strokes, " + samples + " samples, " + images.size() + " images";
+        return perfSceneSizeText;
     }
 
     /**
@@ -5130,6 +7133,7 @@ public class CodeCanvasView extends View {
             kit.skipImages.addAll(selectedImages);
         }
         kit.skipEditing = editingTextField;
+        kit.lodFp = currentLodFp();
     }
 
     /** Band kits read the same snapshot lists; paints and scratch state are their own. */
@@ -5149,6 +7153,7 @@ public class CodeCanvasView extends View {
         dst.skipImages.clear();
         dst.skipImages.addAll(src.skipImages);
         dst.skipEditing = src.skipEditing;
+        dst.lodFp = src.lodFp;
     }
 
     /**
@@ -5238,6 +7243,7 @@ public class CodeCanvasView extends View {
             navRebuildInFlight = false;
             // Its drained page updates are lost with it.
             navFreezeFullDirty = true;
+            noteFullDirty("stale result");
             invalidate();
             return;
         }
@@ -5255,7 +7261,11 @@ public class CodeCanvasView extends View {
             }
             navBuildBitmap = old;
         }
-        sceneBackdropDirty = false;
+        // Drawn for a camera the view has since left (a gesture ended meanwhile): show
+        // it, but redraw sharp for where the view is now.
+        boolean behindCamera = !isNavigating() && !navSnapshotActive && !freezeMatrix.equals(viewMatrix);
+        sceneBackdropDirty = behindCamera;
+        if (behindCamera) post(warmBackdropRunnable);
         sceneBackdropReady = true;
         sceneBackdropOmitsSelection = navRebuildSkipSelected;
         // Requested after the deselect (it bumps the generation), so it has them.
@@ -5265,6 +7275,8 @@ public class CodeCanvasView extends View {
             sceneBackdropHw = hw;
             sceneBackdropHwFor = result;
         }
+        scheduleIdleRelease();
+        if (document.isOpen()) Perf.switchMark("shown");
         if (!strokesAfterRebuild.isEmpty()) {
             // Finished after this redraw started. If it sits exactly at the camera and
             // nothing else changed meanwhile, stamp them in like any finished stroke.
@@ -5286,6 +7298,7 @@ public class CodeCanvasView extends View {
                 deselectedStrokes.addAll(strokesAfterRebuild);
                 sceneBackdropDirty = true;
                 navFreezeFullDirty = true;
+                noteFullDirty("strokes after redraw");
                 post(warmBackdropRunnable);
             }
             strokesAfterRebuild.clear();
@@ -5314,6 +7327,7 @@ public class CodeCanvasView extends View {
     /** A PDF page finished rendering off-thread — fold the pixels into the scene. */
     private void onDocumentPageReady() {
         if (!document.isOpen()) return;
+        Perf.switchMark("pageLanded");
         // Don't kill the ink fast path mid-stroke — defer until the tip lifts.
         if (activeStroke != null || !Float.isNaN(eraseX)) {
             pendingPdfReady = true;
@@ -5589,6 +7603,7 @@ public class CodeCanvasView extends View {
                 // First real size. Fitting here would undo a camera restored from the
                 // session before the view had been measured.
                 if (!cameraRestored) fitDocumentInView();
+                else settleCameraX();
             } else if (w > 0 && w != oldw) {
                 // Side panels changed the content width. A page that fits re-centres in
                 // the new strip; zoomed in past the page width there is nothing to
@@ -5596,15 +7611,7 @@ public class CodeCanvasView extends View {
                 // range[0] first and clamped after, which is the same as always
                 // slamming to the left edge — that was the jump when a panel opened
                 // at high zoom.
-                float[] range = new float[4];
-                scrollRange(range);
-                if (documentFitsHorizontally()) {
-                    camScrollX = range[0];
-                } else {
-                    if (camScrollX < range[0]) camScrollX = range[0];
-                    if (camScrollX > range[1]) camScrollX = range[1];
-                }
-                applyCamera();
+                settleCameraX();
                 invalidate();
             } else if (h > 0 && h != oldh) {
                 invalidate();
@@ -5719,6 +7726,8 @@ public class CodeCanvasView extends View {
         final int color;
         final String colorName;
         final boolean presentHidden;
+        /** A shape's look: which shape, its fill and line style (edited afterwards too). */
+        final int shape, fill, dash;
 
         StrokeSnap(Stroke s, float[] xs, float[] ys, float[] ws, int color, String colorName,
                    boolean presentHidden) {
@@ -5729,6 +7738,9 @@ public class CodeCanvasView extends View {
             this.color = color;
             this.colorName = colorName;
             this.presentHidden = presentHidden;
+            shape = s.shape;
+            fill = s.fill;
+            dash = s.dash;
         }
 
         StrokeSnap(Stroke s) {
@@ -5736,6 +7748,9 @@ public class CodeCanvasView extends View {
             color = s.color;
             colorName = s.colorName;
             presentHidden = s.presentHidden;
+            shape = s.shape;
+            fill = s.fill;
+            dash = s.dash;
             int n = s.samples.size();
             if (s.snapXs != null && s.snapXs.length == n) {
                 xs = s.snapXs;
@@ -5760,6 +7775,7 @@ public class CodeCanvasView extends View {
         boolean matchesLive() {
             Stroke s = stroke;
             if (s.color != color || s.presentHidden != presentHidden
+                    || s.shape != shape || s.fill != fill || s.dash != dash
                     || !java.util.Objects.equals(s.colorName, colorName)) return false;
             if (s.snapXs == xs && s.snapYs == ys && s.snapWs == ws) return true;
             if (s.samples.size() != xs.length) return false;
@@ -5772,6 +7788,7 @@ public class CodeCanvasView extends View {
 
         boolean sameAs(StrokeSnap o) {
             return stroke == o.stroke && color == o.color && presentHidden == o.presentHidden
+                    && shape == o.shape && fill == o.fill && dash == o.dash
                     && java.util.Objects.equals(colorName, o.colorName)
                     && (xs == o.xs || java.util.Arrays.equals(xs, o.xs))
                     && (ys == o.ys || java.util.Arrays.equals(ys, o.ys))
@@ -5782,6 +7799,9 @@ public class CodeCanvasView extends View {
             stroke.color = color;
             stroke.colorName = colorName;
             stroke.presentHidden = presentHidden;
+            stroke.shape = shape;
+            stroke.fill = fill;
+            stroke.dash = dash;
             // Grow or shrink sample list to match snapshot length.
             while (stroke.samples.size() > xs.length) {
                 stroke.samples.remove(stroke.samples.size() - 1);
@@ -6378,6 +8398,16 @@ public class CodeCanvasView extends View {
         return inkStrokes.size() + "/" + imgs.size() + "/" + tfs.size() + "/" + Long.toHexString(h);
     }
 
+    /**
+     * Changes whenever the history (or how much content there is) does: an undo step taken, undone
+     * or dropped. Cheap, for telling whether the saved history is still the current one.
+     */
+    public String historyKey() {
+        return undoStack.size() + "/" + redoStack.size() + "/" + System.identityHashCode(undoStack.peekLast())
+                + "/" + System.identityHashCode(redoStack.peekLast()) + "/" + inkStrokes.size() + "/"
+                + images.size() + "/" + textFields.size();
+    }
+
     /** The current history for saving, or null when there is none. */
     public HistoryCapture captureUndoHistory() {
         if (activeStroke != null) return null;
@@ -6841,6 +8871,40 @@ public class CodeCanvasView extends View {
 
     public int getBrush() {
         return brush;
+    }
+
+    /** A stroke's samples, copied so they can be read off the UI thread. */
+    static final class InkCopy {
+        final int color;
+        final float[] xs, ys, ws;
+
+        InkCopy(int color, float[] xs, float[] ys, float[] ws) {
+            this.color = color;
+            this.xs = xs;
+            this.ys = ys;
+            this.ws = ws;
+        }
+    }
+
+    /** The selected handwriting, in world coordinates; {@code bounds} gets its extent. */
+    public List<InkCopy> selectedInk(RectF bounds) {
+        List<InkCopy> out = new ArrayList<>();
+        bounds.setEmpty();
+        for (Stroke s : selectedStrokes) {
+            if (s.samples.isEmpty() || s.brush == BRUSH_TAPE || s.brush == BRUSH_SHAPE) continue;
+            int n = s.samples.size();
+            float[] xs = new float[n], ys = new float[n], ws = new float[n];
+            for (int i = 0; i < n; i++) {
+                Sample p = s.samples.get(i);
+                xs[i] = p.x;
+                ys[i] = p.y;
+                ws[i] = p.width;
+            }
+            out.add(new InkCopy(s.color, xs, ys, ws));
+            if (bounds.isEmpty()) bounds.set(s.bounds);
+            else bounds.union(s.bounds);
+        }
+        return out;
     }
 
     /**
@@ -8424,6 +10488,8 @@ public class CodeCanvasView extends View {
     @Override
     public boolean onHoverEvent(MotionEvent event) {
         if (event == null) return false;
+        // The pen coming near the glass: touches where its hand goes are that hand.
+        if (palmRejection) palmFilter.onHover(event);
         int action = event.getActionMasked();
         boolean hasPt = hoverPoint(event, hoverTmp);
         if (hasPt) {
@@ -8444,6 +10510,10 @@ public class CodeCanvasView extends View {
             prevHoverY = lastHoverY = hoverTmp[1];
             prevHoverMs = now;
             pushHoverTrail(lastHoverX, lastHoverY, now);
+        }
+        if (penHoverListener != null) {
+            if (action == MotionEvent.ACTION_HOVER_EXIT) penHoverListener.onPenHover(lastHoverX, lastHoverY, false);
+            else if (hasPt) penHoverListener.onPenHover(hoverTmp[0], hoverTmp[1], true);
         }
 
         dispatchStylusButtons(event);
@@ -8502,6 +10572,7 @@ public class CodeCanvasView extends View {
                 strokesAfterRebuild.add(s);
                 sceneBackdropDirty = true;
                 navFreezeFullDirty = true;
+                noteFullDirty("stroke during redraw");
                 resetBands();
             } else {
                 markSceneDirty();
@@ -8561,8 +10632,9 @@ public class CodeCanvasView extends View {
     private void refreshBackdropHw() {
         Bitmap src = sceneBackdrop;
         // A dirty backdrop is about to be redrawn, and the redraw brings its own copy.
+        // Out of sight a copy only holds ~67MB of GPU memory nobody looks at.
         if (src == null || src.isRecycled() || !sceneBackdropReady || sceneBackdropDirty
-                || hwRefreshInFlight) {
+                || hwRefreshInFlight || getWindowVisibility() != VISIBLE) {
             return;
         }
         if (sceneBackdropHw != null && sceneBackdropHwFor == src && strokesOverHw.isEmpty()) return;
@@ -8866,6 +10938,17 @@ public class CodeCanvasView extends View {
                     return SelGesture.SCALE;
                 }
             }
+            if (selectionCanStretch()) {
+                fillBoxResizeHandles(box, gimbalHandles);
+                for (int i = 4; i < 8; i++) {
+                    dx = lx - gimbalHandles[i * 2];
+                    dy = ly - gimbalHandles[i * 2 + 1];
+                    if (dx * dx + dy * dy <= r2) {
+                        stretchEdge = i - 4;
+                        return SelGesture.STRETCH;
+                    }
+                }
+            }
             RectF hit = new RectF(box);
             hit.inset(-r, -r);
             if (hit.contains(lx, ly) || hitSelection(screenX, screenY)) {
@@ -8933,9 +11016,18 @@ public class CodeCanvasView extends View {
         }
         selGesture = g;
         movingSelection = (g == SelGesture.MOVE);
-        transformingSelection = (g == SelGesture.ROTATE || g == SelGesture.SCALE || g == SelGesture.RESIZE);
+        transformingSelection = (g == SelGesture.ROTATE || g == SelGesture.SCALE || g == SelGesture.RESIZE
+                || g == SelGesture.STRETCH);
         selLastScreenX = screenX;
         selLastScreenY = screenY;
+        selMoveWorldDx = 0f;
+        selMoveWorldDy = 0f;
+        selShaken = false;
+        if (shake == null) {
+            // A short back and forth is enough; a selection carried further is being moved.
+            shake = new ShakeDetector(dp(10f), dp(100f));
+        }
+        shake.reset(screenX, screenY, android.os.SystemClock.uptimeMillis());
         // Defer undo snapshot — copying stroke points on DOWN blocked the first MOVE.
         gestureStartSnap = null;
         contentDirty = false;
@@ -8953,10 +11045,30 @@ public class CodeCanvasView extends View {
             if (listener != null) listener.onNavigationChanged(true);
         }
         if (selGesture == SelGesture.MOVE) {
+            if (selShaken) return true;
             float scale = viewScale();
+            long nowMs = android.os.SystemClock.uptimeMillis();
+            // Shaking the selection asks for the magic button.
+            boolean shaken = shake.onMove(screenX, screenY, nowMs);
+            if (shaken && !selectedStrokes.isEmpty()) {
+                selShaken = true;
+                // It was not a move: everything goes back to where it was picked up.
+                translateSelection(-selMoveWorldDx, -selMoveWorldDy);
+                selDragScreenDx -= selMoveWorldDx * scale;
+                selDragScreenDy -= selMoveWorldDy * scale;
+                selMoveWorldDx = 0f;
+                selMoveWorldDy = 0f;
+                performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM);
+                invalidate();
+                notifySelectionLayout();
+                selDropAfterShake = listener != null && listener.onSelectionShaken();
+                return true;
+            }
             float sdx = screenX - selLastScreenX;
             float sdy = screenY - selLastScreenY;
             translateSelection(sdx / scale, sdy / scale);
+            selMoveWorldDx += sdx / scale;
+            selMoveWorldDy += sdy / scale;
             selDragScreenDx += sdx;
             selDragScreenDy += sdy;
             selLastScreenX = screenX;
@@ -9005,21 +11117,113 @@ public class CodeCanvasView extends View {
             if (editingTextField != null) notifySelectionLayout();
             return true;
         }
+        if (selGesture == SelGesture.STRETCH) {
+            stretchSelectionTo(w[0], w[1]);
+            invalidate();
+            notifySelectionLayout();
+            return true;
+        }
         return false;
     }
 
+    /**
+     * Handwriting and shapes can be stretched along one side of their (turned) frame: the
+     * mid-edge handles. Images and text boxes keep their proportions, so not with those.
+     */
+    private boolean selectionCanStretch() {
+        return selFrameValid && !selectedStrokes.isEmpty()
+                && selectedImages.isEmpty() && selectedTextFields.isEmpty();
+    }
+
+    /**
+     * Drags the {@link #stretchEdge} of the selection frame to the pointer, the opposite
+     * edge staying put: everything selected is stretched (or squashed) along that axis of
+     * the frame. A shape keeps its border width; it is the shape that changes.
+     */
+    private void stretchSelectionTo(float wx, float wy) {
+        float[] local = worldToSelLocal(wx, wy);
+        RectF b = selFrameLocalBounds;
+        boolean horiz = stretchEdge >= 2;
+        float min = 12f / Math.max(0.01f, viewScale());
+        float anchor, edge, target;
+        switch (stretchEdge) {
+            case 0:
+                anchor = b.bottom;
+                edge = b.top;
+                target = Math.min(local[1], anchor - min);
+                break;
+            case 1:
+                anchor = b.top;
+                edge = b.bottom;
+                target = Math.max(local[1], anchor + min);
+                break;
+            case 2:
+                anchor = b.right;
+                edge = b.left;
+                target = Math.min(local[0], anchor - min);
+                break;
+            case 3:
+                anchor = b.left;
+                edge = b.right;
+                target = Math.max(local[0], anchor + min);
+                break;
+            default:
+                return;
+        }
+        float span = edge - anchor;
+        if (Math.abs(span) < 1e-3f) return;
+        float f = (target - anchor) / span;
+        if (!(f > 0f) || Math.abs(f - 1f) < 1e-4f) return;
+        double rad = Math.toRadians(selFrameRotDeg);
+        float cos = (float) Math.cos(rad), sin = (float) Math.sin(rad);
+        float px = selFramePivotX, py = selFramePivotY;
+        for (Stroke st : selectedStrokes) {
+            for (Sample p : st.samples) {
+                float dx = p.x - px, dy = p.y - py;
+                float lx = cos * dx + sin * dy;
+                float ly = -sin * dx + cos * dy;
+                if (horiz) lx = anchor + (lx - anchor) * f;
+                else ly = anchor + (ly - anchor) * f;
+                p.x = px + cos * lx - sin * ly;
+                p.y = py + sin * lx + cos * ly;
+            }
+            st.recomputeBounds();
+        }
+        switch (stretchEdge) {
+            case 0: b.top = target; break;
+            case 1: b.bottom = target; break;
+            case 2: b.left = target; break;
+            default: b.right = target; break;
+        }
+        // Keep the pivot at the frame's centre, so turning it afterwards turns it in place.
+        float[] c = selLocalToWorld(b.centerX(), b.centerY());
+        b.offset(-b.centerX(), -b.centerY());
+        selFramePivotX = c[0];
+        selFramePivotY = c[1];
+        contentDirty = true;
+    }
+
+    /** How far (world units) the current selection move has carried it so far. */
+    private float selMoveWorldDx, selMoveWorldDy;
+
     private void endSelectionGesture() {
         boolean wasActive = selGesture != SelGesture.NONE;
+        // A shake put everything back: nothing moved, so no undo step and nothing to save.
+        if (selShaken) contentDirty = false;
+        selShaken = false;
+        boolean drop = selDropAfterShake;
+        selDropAfterShake = false;
         boolean dirty = contentDirty;
         if (wasActive) enforceLiveAspects();
         movingSelection = false;
         transformingSelection = false;
         selGesture = SelGesture.NONE;
         resizeHandle = -1;
+        stretchEdge = -1;
         releaseSelDragBitmap();
         if (wasActive && dirty && gestureStartSnap != null) {
             undoStack.addLast(gestureStartSnap);
-            redoStack.clear();
+            clearRedo();
             historyChanged();
             while (undoStack.size() > MAX_UNDO) undoStack.removeFirst();
         }
@@ -9031,6 +11235,8 @@ public class CodeCanvasView extends View {
             if (listener != null) listener.onNavigationChanged(false);
         }
         if (dirty) flushContentDirty();
+        // The shake was the whole point of picking it up: the ink is on its own again.
+        if (drop && hasSelection()) clearSelection();
     }
 
     private void drawSelectionGimbals(Canvas canvas, RectF bounds, float scale) {
@@ -9051,6 +11257,20 @@ public class CodeCanvasView extends View {
             float hr = (i >= 4) ? r * 0.85f : r;
             canvas.drawCircle(hx, hy, hr, gimbalFillPaint);
             canvas.drawCircle(hx, hy, hr, gimbalStrokePaint);
+        }
+        if (handleCount == 4 && selectionCanStretch()) {
+            // Stretch handles: a short bar along each edge's middle.
+            fillBoxResizeHandles(box, gimbalHandles);
+            for (int i = 4; i < 8; i++) {
+                float hx = gimbalHandles[i * 2];
+                float hy = gimbalHandles[i * 2 + 1];
+                boolean vertical = i >= 6;
+                float hw = vertical ? r * 0.55f : r * 1.3f;
+                float hh = vertical ? r * 1.3f : r * 0.55f;
+                tmpRect2.set(hx - hw, hy - hh, hx + hw, hy + hh);
+                canvas.drawRoundRect(tmpRect2, r * 0.55f, r * 0.55f, gimbalFillPaint);
+                canvas.drawRoundRect(tmpRect2, r * 0.55f, r * 0.55f, gimbalStrokePaint);
+            }
         }
         if (selectionCanTransform() && !selectionSupportsBoxResize()) {
             float cx = box.centerX();
@@ -9202,35 +11422,73 @@ public class CodeCanvasView extends View {
     }
 
     private void finalizeLassoSelection() {
+        long perf = Perf.begin("canvas.lassoSelect");
+        try {
+            finalizeLassoSelectionInner();
+        } finally {
+            Perf.end("canvas.lassoSelect", perf, perfSceneSize());
+        }
+    }
+
+    /** The lasso hardly moved: a tap, not a loop. */
+    private boolean lassoIsTap() {
+        float[] a = lassoPoints.get(0);
+        float max = 10f / Math.max(0.01f, viewScale());
+        for (float[] p : lassoPoints) {
+            if (Math.abs(p[0] - a[0]) > max || Math.abs(p[1] - a[1]) > max) return false;
+        }
+        return true;
+    }
+
+    private void finalizeLassoSelectionInner() {
         selectedStrokes.clear();
         selectedImages.clear();
         selectedTextFields.clear();
         hasLassoRegion = false;
         lassoRegionBounds.setEmpty();
 
-        if (lassoPoints.size() < 3) {
+        if (lassoPoints.size() < 3 || lassoIsTap()) {
+            // A tap with the lasso: pick the text box, shape or image under the tip.
+            float[] at = lassoPoints.isEmpty() ? null : lassoPoints.get(0);
             lassoPoints.clear();
             drawingLasso = false;
+            if (at != null && tapSelectAt(at[0], at[1]) && hasSelection()) {
+                if (listener != null) listener.onLassoRegionChanged(false);
+                return;
+            }
             invalidate();
             notifySelectionChanged();
             if (listener != null) listener.onLassoRegionChanged(false);
             return;
         }
 
+        // Min/max by hand: a RectF set to one point is still isEmpty(), so an
+        // isEmpty()-then-union loop kept restarting and ended on the last point alone.
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE;
+        float maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
         for (float[] p : lassoPoints) {
-            if (lassoRegionBounds.isEmpty()) {
-                lassoRegionBounds.set(p[0], p[1], p[0], p[1]);
-            } else {
-                lassoRegionBounds.union(p[0], p[1]);
-            }
+            minX = Math.min(minX, p[0]);
+            minY = Math.min(minY, p[1]);
+            maxX = Math.max(maxX, p[0]);
+            maxY = Math.max(maxY, p[1]);
         }
+        lassoRegionBounds.set(minX, minY, maxX, maxY);
         hasLassoRegion = true;
 
         if (lassoSelectInk || lassoSelectHighlighter) {
             for (Stroke s : inkStrokes) {
                 boolean target = s.brush == BRUSH_HIGHLIGHTER ? lassoSelectHighlighter : lassoSelectInk;
                 if (!target) continue;
+                // Most strokes are nowhere near the lasso; the polygon test is per sample.
+                if (!s.bounds.isEmpty() && !RectF.intersects(s.bounds, lassoRegionBounds)) continue;
+                if (s.brush == BRUSH_SHAPE) {
+                    // A shape's samples are its frame, not its outline: test the outline.
+                    if (lassoTouchesShape(s)) selectedStrokes.add(s);
+                    continue;
+                }
                 for (Sample p : s.samples) {
+                    if (p.x < lassoRegionBounds.left || p.x > lassoRegionBounds.right
+                            || p.y < lassoRegionBounds.top || p.y > lassoRegionBounds.bottom) continue;
                     if (pointInPolygon(p.x, p.y, lassoPoints)) {
                         selectedStrokes.add(s);
                         break;
@@ -9570,46 +11828,18 @@ public class CodeCanvasView extends View {
                 || toolType == MotionEvent.TOOL_TYPE_ERASER) {
             lastStylusAtMs = System.currentTimeMillis();
         } else if (action == MotionEvent.ACTION_DOWN) {
-            palmBySize = false;
+            // The hand resting on the glass never gets here: dispatchTouchEvent takes it out.
+            palmStartDownMs = event.getDownTime();
             palmStartScrollX = camScrollX;
             palmStartScrollY = camScrollY;
             palmStartScale = camScale;
-            if (rejectAsPalm(event, toolType)) {
-                // Swallow it: returning true keeps the gesture from reaching pan/zoom.
-                palmHeldGesture = true;
-                return true;
+            // A pen stroke whose lift never came is over once a finger comes down well after it.
+            // Only on a fresh touch: a pen held still sends nothing, and cutting it off mid-stroke
+            // would be worse.
+            if ((activeStroke != null || inkPointerId >= 0)
+                    && System.currentTimeMillis() - lastStylusAtMs > INK_ABANDON_MS) {
+                abandonInkStroke();
             }
-        } else if (!palmHeldGesture) {
-            boolean inking = activeStroke != null || inkPointerId >= 0;
-            // An accepted gesture's own lift always gets through, or it never ends.
-            if ((inking || action != MotionEvent.ACTION_UP) && rejectAsPalm(event, toolType)) {
-                // While the pen writes, a cancel would end its stroke: just drop these.
-                if (!inking) {
-                    // Began as a fingertip and turned out to be the hand (it spread, or
-                    // came to rest by the nib): undo what it did and drop the rest.
-                    cancelGestureAsPalm(event);
-                }
-                return true;
-            }
-        } else if (action != MotionEvent.ACTION_CANCEL) {
-            if (!palmBySize && action == MotionEvent.ACTION_MOVE && event.getPointerCount() == 1
-                    && !rejectAsPalm(event, toolType)) {
-                // Past the palm window: start the gesture here, where the finger is now.
-                palmHeldGesture = false;
-                MotionEvent down = MotionEvent.obtain(event);
-                down.setAction(MotionEvent.ACTION_DOWN);
-                try {
-                    return onTouchEvent(down);
-                } finally {
-                    down.recycle();
-                }
-            }
-            // Nothing started that an UP could finish; extra fingers wait for the next DOWN.
-            if (action == MotionEvent.ACTION_UP) palmHeldGesture = false;
-            return true;
-        }
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_CANCEL) {
-            palmHeldGesture = false;
         }
 
         if (action == MotionEvent.ACTION_DOWN) {
@@ -9655,6 +11885,9 @@ public class CodeCanvasView extends View {
             }
         }
 
+        // Before the tools: with the text tool out, fingers would only ever draw a box.
+        if (!stylus && handleFingerSwipes(event, action)) return true;
+
         if (currentTool == Tool.TEXT && !hardwareEraser) {
             handleTextFinger(event, action);
             return true;
@@ -9689,7 +11922,6 @@ public class CodeCanvasView extends View {
         }
 
         if (!stylus) {
-            if (handleThreeFingerScrub(event, action)) return true;
             // Stepping into a placed element is checked before anything else: the first
             // tap selects it, and from then on the selection handler eats every touch,
             // so a GestureDetector would never see the second one.
@@ -9773,6 +12005,7 @@ public class CodeCanvasView extends View {
                 case MotionEvent.ACTION_MOVE:
                     if (panVelocityTracker != null) panVelocityTracker.addMovement(event);
                     if (suppressFingerNav) break;
+                    boolean armedNow = false;
                     if (!fingerPanArmed && event.getPointerCount() == 1) {
                         float dx = event.getX() - fingerDownX;
                         float dy = event.getY() - fingerDownY;
@@ -9789,11 +12022,23 @@ public class CodeCanvasView extends View {
                         if (!navSnapshotActive) beginNavigation();
                         lastFocusX = fingerDownX;
                         lastFocusY = fingerDownY;
+                        armedNow = true;
                     }
                     if (navigating && event.getPointerCount() > 0) {
                         float[] focus = navFocus(event, -1);
                         float dx = focus[0] - lastFocusX;
                         float dy = focus[1] - lastFocusY;
+                        float jump = mmToPx(JUMP_MM);
+                        // The move that arms a one-finger pan carries all the way from where
+                        // it landed, which after the palm filter's hold can be far: that is
+                        // the finger, not a leap, and dropping it left the page behind it.
+                        if (!armedNow && dx * dx + dy * dy > jump * jump) {
+                            // The touch point leapt: a palm joining or leaving, not a
+                            // finger. Carry on from where it is now instead of jumping.
+                            lastFocusX = focus[0];
+                            lastFocusY = focus[1];
+                            break;
+                        }
                         // Pages that fit the width stay centered — ignore horizontal pan.
                         if (documentFitsHorizontally() || pinchScaling) dx = 0f;
                         // During pinch, onScale usually already applied focus pan + scale and
@@ -9835,7 +12080,7 @@ public class CodeCanvasView extends View {
                     boolean tapStoppedFling = interruptedPanFling && !fingerPanArmed;
                     boolean committedPage = false;
                     if (action == MotionEvent.ACTION_UP && !tapStoppedFling) {
-                        committedPage = finishOverscrollOnRelease();
+                        committedPage = finishOverscrollOnRelease(vy);
                     }
                     boolean pastRest = documentPastRestBottom() > 0.5f
                             || documentPastRestTop() > 0.5f
@@ -9961,6 +12206,7 @@ public class CodeCanvasView extends View {
                     commitInkTip(activeStroke);
                     final Stroke done = activeStroke;
                     done.recomputeBounds();
+                    done.thin();
                     // Snapshot before add so undo removes this stroke.
                     recordUndoPoint();
                     inkStrokes.add(done);
@@ -10038,6 +12284,18 @@ public class CodeCanvasView extends View {
     private static final float TAP_TEXT_BOX_W = 320f;
     private static final float TAP_TEXT_BOX_H = 64f;
 
+    /** Selects the topmost plain text box at (wx, wy) and asks for it to be edited. */
+    private boolean editTextFieldAt(float wx, float wy) {
+        for (int i = textFields.size() - 1; i >= 0; i--) {
+            CanvasTextField tf = textFields.get(i);
+            if (tf.contentBlock || tf.isLink() || !tf.contains(wx, wy)) continue;
+            if (tf != editingTextField) selectOnlyTextField(tf);
+            if (listener != null) listener.onTextFieldEditRequested(tf.id);
+            return true;
+        }
+        return false;
+    }
+
     private void handleTextFinger(MotionEvent event, int action) {
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
@@ -10065,9 +12323,14 @@ public class CodeCanvasView extends View {
                 float width = Math.abs(textRectEndX - textRectStartX);
                 float height = Math.abs(textRectEndY - textRectStartY);
                 invalidate();
+                // The touch became something else (three fingers landed): no box.
+                if (action == MotionEvent.ACTION_CANCEL) break;
                 if (width > 12f && height > 12f) {
                     addTextFieldRect(left, top, width, height);
                     if (listener != null) listener.onTextFieldRectCreated();
+                } else if (editTextFieldAt(textRectStartX, textRectStartY)) {
+                    // A tap on a box that is already there (empty ones too) opens it,
+                    // rather than stacking a new box on top of it.
                 } else {
                     // A tap: a fixed-size box with its top-left corner at the tap.
                     addTextFieldRect(textRectStartX, textRectStartY, TAP_TEXT_BOX_W, TAP_TEXT_BOX_H);
@@ -10161,7 +12424,7 @@ public class CodeCanvasView extends View {
                 eraseX = eraseY = Float.NaN;
                 if (eraseDidRemove && eraseBaseline != null) {
                     undoStack.addLast(eraseBaseline);
-                    redoStack.clear();
+                    clearRedo();
                     historyChanged();
                     while (undoStack.size() > MAX_UNDO) undoStack.removeFirst();
                 }
@@ -10402,6 +12665,9 @@ public class CodeCanvasView extends View {
 
     private void notifyContentChanged() {
         fireSceneChanged(true);
+        // An edit landing after its step was recorded (a drag, a slider) can make undo
+        // possible or a step empty; the buttons follow.
+        historyChanged();
         if (listener == null) return;
         listener.onContentChanged();
     }
@@ -10412,6 +12678,11 @@ public class CodeCanvasView extends View {
 
     /** Draws a finished stroke from its cached geometry, building it on first use. */
     private void drawStroke(Canvas canvas, Stroke s, Paint ink, Path scratch) {
+        drawStroke(canvas, s, ink, scratch, Float.MAX_VALUE);
+    }
+
+    /** @param scale screen px per world unit; below {@link #THIN_BELOW_SCALE} a thinned copy is drawn. */
+    private void drawStroke(Canvas canvas, Stroke s, Paint ink, Path scratch, float scale) {
         if (s.brush != BRUSH_INK) {
             drawEffectStroke(canvas, s, ink, false);
             return;
@@ -10434,6 +12705,8 @@ public class CodeCanvasView extends View {
             }
             s.geom = g;
         }
+        StrokeGeom thin = thinnedGeom(s, g, scale);
+        if (thin != null) g = thin;
         ink.setStyle(Paint.Style.STROKE);
         ink.setStrokeCap(Paint.Cap.ROUND);
         ink.setStrokeJoin(Paint.Join.ROUND);
@@ -10460,7 +12733,10 @@ public class CodeCanvasView extends View {
      * Consecutive pieces of similar width share one path.
      */
     private StrokeGeom buildStrokeGeom(Stroke s, int version) {
-        List<Sample> pts = s.samples;
+        return buildStrokeGeom(s.samples, version, GEOM_WIDTH_TOLERANCE);
+    }
+
+    private StrokeGeom buildStrokeGeom(List<Sample> pts, int version, float widthTolerance) {
         int n = pts.size();
         if (n < 3) return null;
         float follow = strokeFollow;
@@ -10488,7 +12764,7 @@ public class CodeCanvasView extends View {
             float y1 = (a.y + b.y) * 0.5f;
             float ctrlX = a.x + ((2f * a.x - (x0 + x1) * 0.5f) - a.x) * follow;
             float ctrlY = a.y + ((2f * a.y - (y0 + y1) * 0.5f) - a.y) * follow;
-            if (Math.abs(a.width - curW) > curW * GEOM_WIDTH_TOLERANCE) {
+            if (Math.abs(a.width - curW) > curW * widthTolerance) {
                 paths.add(cur);
                 widths.add(curW);
                 cur = new Path();
@@ -10501,7 +12777,7 @@ public class CodeCanvasView extends View {
         Sample last = pts.get(n - 1);
         Sample prev = pts.get(n - 2);
         float endW = (prev.width + last.width) * 0.5f;
-        if (Math.abs(endW - curW) > curW * GEOM_WIDTH_TOLERANCE) {
+        if (Math.abs(endW - curW) > curW * widthTolerance) {
             paths.add(cur);
             widths.add(curW);
             cur = new Path();
@@ -10731,6 +13007,8 @@ public class CodeCanvasView extends View {
         if (!document.isOpen()) {
             canvas.drawColor(sceneBgColor);
             drawEmptyState(canvas, w, h);
+            drawPageBadge(canvas);
+            drawSyncConflictOverlay(canvas);
             drawFavoritesRadialOverlay(canvas);
             return;
         }
@@ -10754,6 +13032,8 @@ public class CodeCanvasView extends View {
             canvas.concat(viewMatrix);
             drawActiveStroke(canvas);
             canvas.restore();
+            drawPageBadge(canvas);
+            drawSyncConflictOverlay(canvas);
             drawFavoritesRadialOverlay(canvas);
             return;
         }
@@ -10780,6 +13060,8 @@ public class CodeCanvasView extends View {
                 if (selDragBitmapReady) drawSelDragOverlay(canvas);
             }
             drawOverscrollCharge(canvas, w, h);
+            drawPageBadge(canvas);
+            drawSyncConflictOverlay(canvas);
             drawFavoritesRadialOverlay(canvas);
             return;
         }
@@ -10790,12 +13072,17 @@ public class CodeCanvasView extends View {
             drawSceneWorld(canvas, /*includeOverlays*/ true, /*skipSelected*/ false);
             drawLassoPreview(canvas);
             drawOverscrollCharge(canvas, w, h);
+            drawPageBadge(canvas);
+            drawSyncConflictOverlay(canvas);
             drawFavoritesRadialOverlay(canvas);
             return;
         }
 
         ensureSceneBackdrop(w, h);
         boolean selectionDragging = hasSelection() && selGesture != SelGesture.NONE;
+        if (selectionDragging && sceneBackdropReady && !sceneBackdropOmitsSelection) {
+            rebuildSceneBackdropNow(true);
+        }
         if (selectionDragging) {
             // Blit backdrop (already without selection) + live selection — no punch/rebuild.
             if (sceneBackdrop != null && !sceneBackdrop.isRecycled() && backdropMatches(w, h)) {
@@ -10810,6 +13097,8 @@ public class CodeCanvasView extends View {
             drawSelectedContent(canvas, scale);
             drawSelectionOverlay(canvas, scale);
             canvas.restore();
+            drawPageBadge(canvas);
+            drawSyncConflictOverlay(canvas);
             drawFavoritesRadialOverlay(canvas);
             return;
         }
@@ -10823,6 +13112,15 @@ public class CodeCanvasView extends View {
         // A plain deselect is covered by drawing the deselected items live meanwhile.
         boolean coveredByPending = selectionOmitChanged && !hasSelection()
                 && sceneBackdropOmitsSelection && hasDeselectedPending();
+        // Just selected: the backdrop still shows the items where they are, and the
+        // selection is drawn over them, so the redraw that leaves them out can wait for
+        // the background. Doing it here held the pen-up of every lasso for a full redraw.
+        boolean coveredInPlace = selectionOmitChanged && hasSelection()
+                && !sceneBackdropOmitsSelection;
+        if (coveredInPlace) {
+            coveredByPending = true;
+            sceneBackdropDirty = true;
+        }
         if (sizeOrReady || (selectionOmitChanged && !coveredByPending)) {
             rebuildSceneBackdropNow(backdropSkipSelected());
         } else if (sceneBackdropDirty || coveredByPending) {
@@ -10832,6 +13130,8 @@ public class CodeCanvasView extends View {
 
         if (sceneBackdrop == null || sceneBackdrop.isRecycled()) {
             canvas.drawColor(sceneBgColor);
+            drawPageBadge(canvas);
+            drawSyncConflictOverlay(canvas);
             drawFavoritesRadialOverlay(canvas);
             return;
         }
@@ -10867,12 +13167,51 @@ public class CodeCanvasView extends View {
         canvas.restore();
         drawLassoPreview(canvas);
         drawOverscrollCharge(canvas, w, h);
-        drawFavoritesRadialOverlay(canvas);
+        drawPageBadge(canvas);
+        drawSyncConflictOverlay(canvas);
+            drawFavoritesRadialOverlay(canvas);
     }
 
     private void drawFavoritesRadialOverlay(Canvas canvas) {
+        drawLiveLayer(canvas);
+        drawMagicFx(canvas);
         if (favoritesRadial.isOpen()) favoritesRadial.draw(canvas);
     }
+
+    // ---- Magic: sparkles around the ink being worked out, and the shake that asks for it ----
+
+    private MagicSparkle magicFx;
+    private final RectF magicFxWorld = new RectF();
+    private final RectF magicFxScreen = new RectF();
+
+    /** Sparkles around {@code world} until {@link #endMagicFx}. */
+    public void startMagicFx(RectF world) {
+        if (magicFx == null) magicFx = new MagicSparkle(getResources().getDisplayMetrics().density);
+        magicFxWorld.set(world);
+        magicFx.start(android.os.SystemClock.uptimeMillis());
+        invalidate();
+    }
+
+    /** {@code found}: there is an answer, and the sparkles leave with a flourish. */
+    public void endMagicFx(boolean found) {
+        if (magicFx == null || !magicFx.isOn()) return;
+        magicFx.finish(found, android.os.SystemClock.uptimeMillis());
+        invalidate();
+    }
+
+    private void drawMagicFx(Canvas canvas) {
+        if (magicFx == null || !magicFx.isOn()) return;
+        mapWorldRectToScreen(magicFxWorld, magicFxScreen);
+        if (magicFx.draw(canvas, magicFxScreen, android.os.SystemClock.uptimeMillis())) {
+            postInvalidateOnAnimation();
+        }
+    }
+
+    private ShakeDetector shake;
+    /** This drag was a shake: the selection is back in place and stays there until the lift. */
+    private boolean selShaken;
+    /** The shake set the magic off: the selection is dropped when the finger or pen lifts. */
+    private boolean selDropAfterShake;
 
     /** Margin for one axis: the requested fraction, clipped by {@link #MAX_BACKDROP_DIM}. */
     private static int overscanMargin(int size, float frac) {
@@ -10978,17 +13317,351 @@ public class CodeCanvasView extends View {
     /** Page updates the overscan freeze has not folded in yet (bands take theirs directly). */
     private final List<RectF> freezeLandedPending = new ArrayList<>();
     private final java.util.concurrent.ExecutorService bandPool =
-            java.util.concurrent.Executors.newFixedThreadPool(3, r -> {
-                Thread t = new Thread(r, "cc-scroll-band");
-                t.setDaemon(true);
-                t.setPriority(Thread.NORM_PRIORITY - 1);
-                return t;
-            });
+            Pools.create("cc-scroll-band", 3, Thread.NORM_PRIORITY - 1);
     private final ThreadLocal<SceneKit> bandKitTl = ThreadLocal.withInitial(SceneKit::new);
     private final ThreadLocal<Canvas> bandCanvasTl = ThreadLocal.withInitial(Canvas::new);
     /** Software scratch bitmaps for band rendering, reused across bands. */
     private final ArrayDeque<Bitmap> bandScratch = new ArrayDeque<>();
     private final float[] bandVals = new float[9];
+
+    // ---- Page images for zoomed-out views ------------------------------------------------
+    //
+    // Zoomed far out every page is on screen, and redrawing the view meant stroking all of
+    // the document's ink: 1.2-1.6 s for lang.pdf (26k strokes) on the marble, so panning
+    // ran far ahead of the picture. Instead each page is drawn once, in the background, into
+    // a small image of itself at one of LOD_LEVELS (long edge in px), and a redraw blits
+    // those. A page's image is used while it matches the page's fingerprint (its PDF look,
+    // ink, text and images: pageFingerprints plus the theme); any edit there makes the page
+    // fall back to plain drawing until its new image lands. Items reaching outside a page
+    // are always drawn normally.
+
+    private static final int[] LOD_LEVELS = {256, 512, 1024};
+    /** Images of more pages than this are dropped, farthest from the view first. */
+    private static final long LOD_BUDGET_BYTES = 48L * 1024 * 1024;
+
+    private static final class LodPage {
+        final Bitmap bmp;
+        final long fp;
+        final int level;
+
+        LodPage(Bitmap bmp, long fp, int level) {
+            this.bmp = bmp;
+            this.fp = fp;
+            this.level = level;
+        }
+    }
+
+    private final Object lodLock = new Object();
+    /** Key: page * LOD_LEVELS.length + level index. Guarded by lodLock. */
+    private final java.util.HashMap<Long, LodPage> lodCache = new java.util.HashMap<>();
+    private long lodCacheBytes;
+    /** Bumped by every content change; the fingerprints are recomputed when it moved. */
+    private int lodContentGen;
+    private int lodFpGen = -1;
+    private volatile long[] lodFp;
+    private long lodFpDoc;
+    /** Bumped when the cache is dropped (other document), so builds in flight are discarded. */
+    private volatile int lodEpoch;
+    private final Set<Long> lodWanted = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.atomic.AtomicBoolean lodPumpPosted =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile int lodViewPage;
+    private final Paint lodPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final java.util.concurrent.ExecutorService lodExec =
+            Pools.create("cc-page-lod", 2, Thread.NORM_PRIORITY - 2);
+    /** The whole-document pass of {@link #prebuildLodPages}: its own thread, so it never delays the view's. */
+    private final java.util.concurrent.ExecutorService lodPrebuildExec =
+            Pools.create("cc-page-lod-pre", 1, Thread.MIN_PRIORITY);
+    private final Runnable lodPump = this::pumpLod;
+
+    /** Page fingerprints plus the theme, for the current content (UI thread). */
+    private long[] currentLodFp() {
+        if (!document.isOpen()) return null;
+        if (lodFp != null && lodFpGen == lodContentGen && lodFpDoc == document.contentKey
+                && lodFp.length == document.pageCount) {
+            return lodFp;
+        }
+        long perf = Perf.begin("canvas.lodFp");
+        long[] fp = pageFingerprints();
+        long look = sceneBgColor;
+        look = look * 31 + strokeGeomVersion;
+        look = look * 31 + System.identityHashCode(strokePaint.getColorFilter());
+        look = look * 31 + (chromeLight ? 1 : 0);
+        look *= 0x9E3779B97F4A7C15L;
+        for (int i = 0; i < fp.length; i++) fp[i] ^= look;
+        Perf.end("canvas.lodFp", perf, fp.length + " pages");
+        lodFp = fp;
+        lodFpGen = lodContentGen;
+        lodFpDoc = document.contentKey;
+        return fp;
+    }
+
+    private static int lodLevelFor(float onScreenPx) {
+        for (int i = 0; i < LOD_LEVELS.length; i++) if (onScreenPx <= LOD_LEVELS[i]) return i;
+        return -1;
+    }
+
+    /** True when {@code b} lies inside one page that is drawn from its image. */
+    private boolean lodCovers(LodPage[] covered, RectF b) {
+        if (b == null || b.isEmpty()) return false;
+        float stride = document.pageHeight + DocumentPages.PAGE_GAP;
+        int first = (int) Math.floor(b.top / stride);
+        if (first < 0 || first >= covered.length || covered[first] == null) return false;
+        float top = first * stride;
+        return b.top >= top && b.bottom <= top + document.pageHeight
+                && b.left >= 0f && b.right <= document.pageWidth;
+    }
+
+    /** Draws the images {@link #lodPagesFor} picked, in place of their pages. */
+    private void drawLodImages(Canvas canvas, RectF cull, LodPage[] use) {
+        float stride = document.pageHeight + DocumentPages.PAGE_GAP;
+        RectF page = new RectF();
+        for (int i = 0; i < use.length; i++) {
+            LodPage e = use[i];
+            if (e == null) continue;
+            float top = i * stride;
+            page.set(0, top, document.pageWidth, top + document.pageHeight);
+            canvas.drawBitmap(e.bmp, null, page, lodPaint);
+        }
+    }
+
+    /**
+     * Which pages in {@code cull} have an image matching their fingerprint (indexed by
+     * page; null entries are drawn normally), or null when the zoom is too close for
+     * images. Asks for the images that are missing. Any thread: the rebuild and band
+     * threads draw the scene too.
+     */
+    private LodPage[] lodPagesFor(RectF cull, float scale, long[] fp) {
+        float onScreen = Math.max(document.pageWidth, document.pageHeight) * scale;
+        int want = lodLevelFor(onScreen);
+        if (want < 0 || fp.length != document.pageCount) return null;
+        float stride = document.pageHeight + DocumentPages.PAGE_GAP;
+        int first = Math.max(0, (int) Math.floor(cull.top / stride));
+        int last = Math.min(fp.length - 1, (int) Math.floor(cull.bottom / stride));
+        if (last < first) return null;
+        LodPage[] covered = null;
+        lodViewPage = (first + last) / 2;
+        RectF page = new RectF();
+        int nLevels = LOD_LEVELS.length;
+        for (int i = first; i <= last; i++) {
+            float top = i * stride;
+            page.set(0, top, document.pageWidth, top + document.pageHeight);
+            if (!RectF.intersects(cull, page)) continue;
+            LodPage use = null;
+            synchronized (lodLock) {
+                LodPage exact = lodCache.get((long) i * nLevels + want);
+                if (exact != null && exact.fp == fp[i]) {
+                    use = exact;
+                } else {
+                    // Another size of the same content stands in until this one lands:
+                    // larger first (sharper), then smaller (soft, but never wrong).
+                    for (int d = 1; d < nLevels && use == null; d++) {
+                        for (int l : new int[]{want + d, want - d}) {
+                            if (l < 0 || l >= nLevels) continue;
+                            LodPage e = lodCache.get((long) i * nLevels + l);
+                            if (e != null && e.fp == fp[i]) {
+                                use = e;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (use == null || use.level != want) lodWanted.add((long) i * nLevels + want);
+            if (use == null || use.bmp.isRecycled()) continue;
+            if (covered == null) covered = new LodPage[fp.length];
+            covered[i] = use;
+        }
+        if (!lodWanted.isEmpty() && lodPumpPosted.compareAndSet(false, true)) post(lodPump);
+        return covered;
+    }
+
+    /** UI thread: hands the wanted page images to the builder with a snapshot of the scene. */
+    private void pumpLod() {
+        lodPumpPosted.set(false);
+        if (lodWanted.isEmpty()) return;
+        if (!document.isOpen()) {
+            lodWanted.clear();
+            return;
+        }
+        List<Long> keys = new ArrayList<>(lodWanted);
+        lodWanted.clear();
+        submitLod(keys, false);
+    }
+
+    /** The fingerprints the smallest images of every page were last asked for under. */
+    private long[] lodPrebuiltFor;
+
+    /**
+     * The view is at rest: make the smallest image of every page that lacks a current one,
+     * in the background, so zooming out never has to draw a whole document's ink first —
+     * the first pan after zooming out used to stall on exactly that. ~0.2 MB a page.
+     */
+    private void prebuildLodPages() {
+        if (!document.isOpen()) return;
+        long[] fp = currentLodFp();
+        if (fp == null || fp == lodPrebuiltFor) return;
+        lodPrebuiltFor = fp;
+        int nLevels = LOD_LEVELS.length;
+        List<Long> keys = new ArrayList<>();
+        synchronized (lodLock) {
+            for (int i = 0; i < fp.length; i++) {
+                LodPage e = lodCache.get((long) i * nLevels);
+                if (e == null || e.fp != fp[i]) keys.add((long) i * nLevels);
+            }
+        }
+        if (!keys.isEmpty()) submitLod(keys, true);
+    }
+
+    /** @param allPages build every page asked for, not only those near the view. */
+    private void submitLod(List<Long> keys, final boolean allPages) {
+        final int nLevels = LOD_LEVELS.length;
+        final int center = lodViewPage;
+        keys.sort((a, b) -> Integer.compare(Math.abs((int) (a / nLevels) - center),
+                Math.abs((int) (b / nLevels) - center)));
+        final SceneKit snap = new SceneKit();
+        snapshotSceneInto(snap, false);
+        final long[] fp = snap.lodFp;
+        if (fp == null) return;
+        final int epoch = lodEpoch;
+        final int bg = sceneBgColor;
+        final float pw = document.pageWidth, ph = document.pageHeight;
+        final float stride = ph + DocumentPages.PAGE_GAP;
+        try {
+            (allPages ? lodPrebuildExec : lodExec).execute(() -> {
+                SceneKit kit = new SceneKit();
+                for (long key : keys) {
+                    if (epoch != lodEpoch || fp != lodFp) return;  // content moved on: re-asked on draw
+                    int page = (int) (key / nLevels);
+                    int level = (int) (key % nLevels);
+                    if (page < 0 || page >= fp.length) continue;
+                    if (!allPages && Math.abs(page - lodViewPage) > 24) continue;  // scrolled away meanwhile
+                    synchronized (lodLock) {
+                        LodPage have = lodCache.get(key);
+                        if (have != null && have.fp == fp[page]) continue;
+                    }
+                    long perf = Perf.begin("canvas.lodPage");
+                    float sc = LOD_LEVELS[level] / Math.max(pw, ph);
+                    int bw = Math.max(1, Math.round(pw * sc));
+                    int bh = Math.max(1, Math.round(ph * sc));
+                    Bitmap out;
+                    try {
+                        out = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+                        Canvas c = new Canvas(out);
+                        c.drawColor(bg);
+                        RectF pageRect = new RectF(0, page * stride, pw, page * stride + ph);
+                        Matrix m = new Matrix();
+                        m.setScale(sc, sc);
+                        m.postTranslate(-pageRect.left * sc, -pageRect.top * sc);
+                        shareSceneKit(kit, snap);
+                        kit.offscreenPx = sc;
+                        c.clipRect(0, 0, bw, bh);
+                        drawSceneWorld(c, false, false, m, sc, pageRect, kit);
+                        out.setHasAlpha(false);
+                    } catch (Throwable t) {
+                        continue;
+                    }
+                    Perf.end("canvas.lodPage", perf, "p" + page + " " + LOD_LEVELS[level]);
+                    synchronized (lodLock) {
+                        if (epoch != lodEpoch) return;
+                        LodPage old = lodCache.put(key, new LodPage(out, fp[page], level));
+                        if (old != null) lodCacheBytes -= old.bmp.getAllocationByteCount();
+                        lodCacheBytes += out.getAllocationByteCount();
+                        trimLodCacheLocked();
+                    }
+                    final int landed = page;
+                    post(() -> {
+                        if (epoch != lodEpoch || !document.isOpen()) return;
+                        document.addLandedPage(landed);
+                        onDocumentPageReady();
+                    });
+                }
+            });
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /** Over budget: drop images farthest from the view (never recycled: a draw may hold one). */
+    private void trimLodCacheLocked() {
+        int nLevels = LOD_LEVELS.length;
+        while (lodCacheBytes > LOD_BUDGET_BYTES && lodCache.size() > 1) {
+            // Far and big goes first: the small images of the whole document stay longest.
+            long far = -1;
+            long farD = -1;
+            for (java.util.Map.Entry<Long, LodPage> e : lodCache.entrySet()) {
+                long d = (Math.abs((int) (e.getKey() / nLevels) - lodViewPage) + 1L)
+                        * e.getValue().bmp.getAllocationByteCount();
+                if (d > farD) {
+                    farD = d;
+                    far = e.getKey();
+                }
+            }
+            LodPage gone = lodCache.remove(far);
+            if (gone != null) lodCacheBytes -= gone.bmp.getAllocationByteCount();
+        }
+    }
+
+    /** Another document, or memory is short: forget every page image. */
+    private void clearLodCache() {
+        synchronized (lodLock) {
+            lodEpoch++;
+            lodCache.clear();
+            lodCacheBytes = 0;
+        }
+        lodWanted.clear();
+        lodFp = null;
+    }
+
+    private static long bmpBytes(Bitmap b) {
+        if (b == null || b.isRecycled()) return 0;
+        try {
+            return b.getAllocationByteCount();
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** What the canvas holds in bitmaps, in MB per kind, for the InksidePerf log (UI thread). */
+    String memReport() {
+        java.util.IdentityHashMap<Bitmap, Boolean> seen = new java.util.IdentityHashMap<>();
+        StringBuilder sb = new StringBuilder();
+        java.util.function.BiConsumer<String, Bitmap> one = (name, b) -> {
+            if (b == null || b.isRecycled() || seen.put(b, Boolean.TRUE) != null) return;
+            sb.append(name).append('=').append(b.getWidth()).append('x').append(b.getHeight())
+                    .append(b.getConfig() == Bitmap.Config.HARDWARE ? "hw" : "")
+                    .append(' ').append(bmpBytes(b) >> 20).append("MB ");
+        };
+        one.accept("backdrop", sceneBackdrop);
+        one.accept("back", sceneBackdropBack);
+        one.accept("backdropHw", sceneBackdropHw);
+        one.accept("navSource", navRebuildSource);
+        one.accept("navBuild", navBuildBitmap);
+        one.accept("selDrag", selDragBitmap);
+        long bandB = 0;
+        int bandN = 0;
+        for (Band b : bands.values()) {
+            if (b.bmp != null && seen.put(b.bmp, Boolean.TRUE) == null) {
+                bandB += bmpBytes(b.bmp);
+                bandN++;
+            }
+        }
+        synchronized (bandScratch) {
+            for (Bitmap b : bandScratch) {
+                if (seen.put(b, Boolean.TRUE) == null) bandB += bmpBytes(b);
+            }
+        }
+        sb.append("bands=").append(bandN).append(' ').append(bandB >> 20).append("MB ");
+        long imgB = 0;
+        for (CanvasImage im : images) {
+            if (im.bitmap != null && seen.put(im.bitmap, Boolean.TRUE) == null) imgB += bmpBytes(im.bitmap);
+        }
+        sb.append("images=").append(images.size()).append(' ').append(imgB >> 20).append("MB ");
+        synchronized (lodLock) {
+            sb.append("lod=").append(lodCache.size()).append(' ').append(lodCacheBytes >> 20).append("MB ");
+        }
+        sb.append(document.memReport());
+        return sb.toString();
+    }
 
     private void resetBands() {
         bandGen++;
@@ -11007,7 +13680,8 @@ public class CodeCanvasView extends View {
      * document, width) no longer holds.
      */
     private boolean prepareBands() {
-        if (!document.isOpen() || pinchScaling) return false;
+        // Bands are GPU-only copies; a software draw takes the live path instead.
+        if (!document.isOpen() || pinchScaling || softwareDraw) return false;
         int w = getWidth();
         if (w <= 0) return false;
         viewMatrix.getValues(bandVals);
@@ -11356,9 +14030,29 @@ public class CodeCanvasView extends View {
         // earlier would match it again after the swap and show its old pixels — a
         // moved selection sat at its old spot after deselecting until a scroll.
         releaseBackdropHw();
-        back.eraseColor(sceneBgColor);
-        sceneBackdropCanvas.setBitmap(back);
-        drawSceneOverscan(sceneBackdropCanvas, skipSelected);
+        long perf = Perf.begin("canvas.rebuildSync");
+        // Spread over the band threads, as the background redraw does, when it is not using them:
+        // on one core a page of handwriting took 0.6s, the freeze before a document first showed.
+        boolean drawn = false;
+        if (!navRebuildBusy && !navRebuildInFlight) {
+            try {
+                snapshotSceneInto(navKit, skipSelected);
+                for (int i = 1; i < NAV_BANDS; i++) shareSceneKit(navBandKits[i], navKit);
+                List<RectF> all = new ArrayList<>();
+                all.add(new RectF(0, 0, bw, bh));
+                drawRegionsParallel(back, all, sceneBgColor, new Matrix(viewMatrix), viewScale(),
+                        overscanX, overscanY);
+                drawn = true;
+            } catch (Exception e) {
+                android.util.Log.w("CodeCanvasView", "parallel redraw failed, drawing on this thread", e);
+            }
+        }
+        if (!drawn) {
+            back.eraseColor(sceneBgColor);
+            sceneBackdropCanvas.setBitmap(back);
+            drawSceneOverscan(sceneBackdropCanvas, skipSelected);
+        }
+        Perf.end("canvas.rebuildSync", perf, perfSceneSize() + (drawn ? " · parallel" : ""));
         Bitmap old = sceneBackdrop;
         sceneBackdrop = back;
         sceneBackdropBack = old;
@@ -11367,6 +14061,10 @@ public class CodeCanvasView extends View {
         sceneBackdropDirty = false;
         sceneBackdropReady = true;
         sceneBackdropOmitsSelection = skipSelected;
+        // All of it was just drawn: the next background redraw only has to add what changes from
+        // here (pages landing). Left set, a document's first frame was followed by a second whole
+        // redraw of the same (0.4s of ink, for nothing).
+        navFreezeFullDirty = false;
         clearDeselectedPending();
     }
 
@@ -11400,7 +14098,7 @@ public class CodeCanvasView extends View {
 
     /** The bitmap to blit for the current backdrop: its GPU copy when that is current. */
     private Bitmap displayBackdrop() {
-        if (sceneBackdropHw != null && sceneBackdropHwFor == sceneBackdrop
+        if (!softwareDraw && sceneBackdropHw != null && sceneBackdropHwFor == sceneBackdrop
                 && !sceneBackdropHw.isRecycled()) {
             return sceneBackdropHw;
         }
@@ -11541,7 +14239,8 @@ public class CodeCanvasView extends View {
     /** Draw grid + text fields + ink + images (+ selection chrome) in world space. */
     /** The images of one layer: under the text and ink ({@code behind}) or over them. */
     private void drawSceneImages(Canvas canvas, List<CanvasImage> imgs, Set<CanvasImage> skipImages,
-                                 RectF cull, RectF itemBounds, Paint imgInk, boolean behind) {
+                                 RectF cull, RectF itemBounds, Paint imgInk, boolean behind,
+                                 LodPage[] lodCovered) {
         for (int i = 0; i < imgs.size(); i++) {
             CanvasImage img = imgs.get(i);
             if (img.behindInk != behind) continue;
@@ -11549,6 +14248,7 @@ public class CodeCanvasView extends View {
             synchronized (sharedItemDrawLock) {
                 itemBounds.set(img.bounds());
                 if (!RectF.intersects(cull, itemBounds)) continue;
+                if (lodCovered != null && lodCovers(lodCovered, itemBounds)) continue;
                 if (img.isLive()) {
                     // Live content is an overlay above this view; the page holds the slot,
                     // so the space is reserved and scrolls with the document.
@@ -11628,11 +14328,30 @@ public class CodeCanvasView extends View {
                     ? new HashSet<>(selectedImages) : null;
         }
 
+        // Zoomed out: pages with a ready image of themselves (PDF + everything on them) are
+        // drawn from it; their paper, PDF, strokes, text and images are all skipped below.
+        LodPage[] lodCovered = null;
+        // (Not while a sync conflict shows a second column of pages: those mirror page images.)
+        if (document.isOpen() && !pagesOnly && editing == null
+                && document.contentRight() <= document.pageWidth
+                && (kit == null ? android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                        : !kit.skipDocument && kit.offscreenPx <= 0f)
+                && (skipStrokes == null || skipStrokes.isEmpty())
+                && (skipTexts == null || skipTexts.isEmpty())
+                && (skipImages == null || skipImages.isEmpty())
+                && (kit != null || selectedTextFields.isEmpty())) {
+            long[] fp = kit != null ? kit.lodFp : currentLodFp();
+            if (fp != null) lodCovered = lodPagesFor(cull, scale, fp);
+        }
+
         float grid = scale < 0.35f ? 256f : (scale < 0.7f ? 128f : 64f);
         if (kit != null && kit.skipDocument) {
             // Annotations only; the caller draws (or keeps) the page underneath.
+        } else if (document.isOpen() && kit != null && kit.offscreenPx > 0f) {
+            document.drawOffscreen(canvas, cull, paper, pagePaperColor, kit.offscreenPx);
         } else if (document.isOpen()) {
-            document.draw(canvas, cull, paper, pagePaperColor, kit == null && liveStripLowRes);
+            document.draw(canvas, cull, paper, pagePaperColor, kit == null && liveStripLowRes, lodCovered);
+            if (lodCovered != null) drawLodImages(canvas, cull, lodCovered);
         } else if (scale >= 0.2f) {
             float x0 = (float) (Math.floor(cull.left / grid) * grid);
             float y0 = (float) (Math.floor(cull.top / grid) * grid);
@@ -11646,7 +14365,8 @@ public class CodeCanvasView extends View {
 
         titleInk.setTextSize(22f / Math.max(scale, 0.5f));
 
-        drawSceneImages(canvas, imgs, skipImages, cull, itemBounds, imgInk, true);
+
+        drawSceneImages(canvas, imgs, skipImages, cull, itemBounds, imgInk, true, lodCovered);
 
         // Highlighter on the page, under everything written on it.
         for (int i = 0; i < strokes.size(); i++) {
@@ -11654,7 +14374,8 @@ public class CodeCanvasView extends View {
             if (s.brush != BRUSH_HIGHLIGHTER) continue;
             if (skipStrokes != null && skipStrokes.contains(s)) continue;
             if (!s.bounds.isEmpty() && !RectF.intersects(cull, s.bounds)) continue;
-            drawStroke(canvas, s, inkPaint, inkPath);
+            if (lodCovered != null && lodCovers(lodCovered, s.bounds)) continue;
+            drawStroke(canvas, s, inkPaint, inkPath, scale);
         }
 
         for (int i = 0; i < texts.size(); i++) {
@@ -11672,6 +14393,7 @@ public class CodeCanvasView extends View {
             synchronized (sharedItemDrawLock) {
                 itemBounds.set(tf.bounds());
                 if (!RectF.intersects(cull, itemBounds)) continue;
+                if (lodCovered != null && lodCovers(lodCovered, itemBounds)) continue;
                 tf.draw(canvas, kit == null && selectedTextFields.contains(tf));
             }
         }
@@ -11686,10 +14408,11 @@ public class CodeCanvasView extends View {
             if (s.brush == BRUSH_HIGHLIGHTER) continue;  // drawn above, under the writing
             if (skipStrokes != null && skipStrokes.contains(s)) continue;
             if (!s.bounds.isEmpty() && !RectF.intersects(cull, s.bounds)) continue;
-            drawStroke(canvas, s, inkPaint, inkPath);
+            if (lodCovered != null && lodCovers(lodCovered, s.bounds)) continue;
+            drawStroke(canvas, s, inkPaint, inkPath, scale);
         }
 
-        drawSceneImages(canvas, imgs, skipImages, cull, itemBounds, imgInk, false);
+        drawSceneImages(canvas, imgs, skipImages, cull, itemBounds, imgInk, false, lodCovered);
 
         // Tape goes over everything it covers, images included.
         if (anyTape) {
@@ -11698,7 +14421,8 @@ public class CodeCanvasView extends View {
                 if (s.brush != BRUSH_TAPE) continue;
                 if (skipStrokes != null && skipStrokes.contains(s)) continue;
                 if (!s.bounds.isEmpty() && !RectF.intersects(cull, s.bounds)) continue;
-                drawStroke(canvas, s, inkPaint, inkPath);
+                if (lodCovered != null && lodCovers(lodCovered, s.bounds)) continue;
+                drawStroke(canvas, s, inkPaint, inkPath, scale);
             }
         }
 

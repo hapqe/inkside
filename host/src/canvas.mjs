@@ -17,7 +17,7 @@ import { createFileExclusive, realpathLoose, writeFileAtomic } from "./confine.m
 /** A command file is a few hundred bytes; anything big is not one. */
 const MAX_COMMAND_BYTES = 64 * 1024;
 
-/** Ops that used to place or edit canvas annotations — permanently disabled. */
+/** Legacy ops that used to place or edit canvas annotations — permanently disabled (use text.* instead). */
 const DISABLED_ELEMENT_OPS = new Set([
   "note.create",
   "note.update",
@@ -25,6 +25,11 @@ const DISABLED_ELEMENT_OPS = new Set([
   "image.add",
   "view.focus",
 ]);
+
+/** Paper colours an agent may name; anything else must be #RRGGBB or #AARRGGBB. */
+export const PAPER_NAMES = new Set(["theme", "default", "white", "black"]);
+export const PAGE_STYLES = new Set(["blank", "dots", "grid", "lines"]);
+const MAX_NEW_PAGES = 200;
 
 /**
  * Command schema. Each entry lists required and optional fields; anything else
@@ -36,7 +41,20 @@ const COMMANDS = {
   // Legacy alias — scripts no longer live on the canvas; opens the editor panel.
   "script.add": { required: ["path"], optional: ["x", "y", "anchor"] },
   "pdf.open": { required: ["path"], optional: [] },
-  "pdf.create": { required: [], optional: ["path"] },
+  // A document the way Inkside's own "New PDF" makes it: uniform A4, paper and ruling drawn by the app.
+  "pdf.create": { required: [], optional: ["path", "pages", "paper", "style", "ruleScale"] },
+  // Page operations through the app's own page rewrite: ink, text boxes and page looks move with their pages.
+  // Pages are 1-based. "after" 0 = before the first page.
+  "page.insert": { required: [], optional: ["after", "count"] },
+  "page.delete": { required: ["pages"], optional: [] },
+  "page.move": { required: ["from", "to"], optional: [] },
+  // The whole new order: entry j = the old page (1-based) that becomes page j+1, 0 = a new blank page.
+  "page.order": { required: ["order"], optional: [] },
+  // Text boxes. x, y are the box's top-left in points on the page (A4 = 595 x 842), page is 1-based.
+  "text.add": { required: ["page", "text"], optional: ["x", "y", "size", "width"] },
+  "text.update": { required: ["id", "text"], optional: [] },
+  "text.move": { required: ["id"], optional: ["page", "x", "y"] },
+  "text.delete": { required: ["id"], optional: [] },
   // Legacy alias — opens the PDF document (no longer places a card on a canvas).
   "pdf.add": { required: ["path"], optional: ["x", "y", "anchor"] },
 };
@@ -53,7 +71,8 @@ export function validateCommand(cmd) {
   if (DISABLED_ELEMENT_OPS.has(op)) {
     return `op "${op}" is disabled — agents cannot add or edit canvas elements`;
   }
-  const spec = COMMANDS[op];
+  // Own keys only: "constructor" or "toString" must not find Object.prototype's.
+  const spec = Object.hasOwn(COMMANDS, op) ? COMMANDS[op] : null;
   if (!spec) return `unknown op "${op}" (known: ${COMMAND_NAMES.join(", ")})`;
 
   for (const key of spec.required) {
@@ -65,10 +84,50 @@ export function validateCommand(cmd) {
   for (const key of Object.keys(cmd)) {
     if (!allowed.has(key)) return `op "${op}" does not accept "${key}"`;
   }
-  for (const key of ["x", "y", "width", "height", "textSize", "scale"]) {
+  for (const key of [
+    "x", "y", "width", "height", "textSize", "scale",
+    "pages", "after", "count", "from", "to", "page", "size", "ruleScale",
+  ]) {
+    if (key === "pages" && Array.isArray(cmd.pages)) continue; // page.delete takes a list
     if (cmd[key] !== undefined && !Number.isFinite(Number(cmd[key]))) {
       return `"${key}" must be a number`;
     }
+  }
+  const whole = (v) => Number.isInteger(Number(v));
+  if (op === "pdf.create") {
+    if (cmd.pages !== undefined && !(whole(cmd.pages) && cmd.pages >= 1 && cmd.pages <= MAX_NEW_PAGES)) {
+      return `"pages" must be a whole number from 1 to ${MAX_NEW_PAGES}`;
+    }
+    if (cmd.paper !== undefined && !(PAPER_NAMES.has(cmd.paper) || /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(cmd.paper))) {
+      return `"paper" must be one of ${[...PAPER_NAMES].join(", ")} or a #RRGGBB colour`;
+    }
+    if (cmd.style !== undefined && !PAGE_STYLES.has(cmd.style)) {
+      return `"style" must be one of ${[...PAGE_STYLES].join(", ")}`;
+    }
+  }
+  if (op === "page.insert") {
+    if (cmd.after !== undefined && !(whole(cmd.after) && cmd.after >= 0)) return '"after" must be a whole number >= 0';
+    if (cmd.count !== undefined && !(whole(cmd.count) && cmd.count >= 1 && cmd.count <= MAX_NEW_PAGES)) {
+      return `"count" must be a whole number from 1 to ${MAX_NEW_PAGES}`;
+    }
+  }
+  if (op === "page.delete") {
+    const list = Array.isArray(cmd.pages) ? cmd.pages : [cmd.pages];
+    if (!list.length || !list.every((n) => whole(n) && n >= 1)) return '"pages" must be page numbers >= 1';
+  }
+  if (op === "page.move") {
+    if (!(whole(cmd.from) && cmd.from >= 1 && whole(cmd.to) && cmd.to >= 1)) return '"from" and "to" must be page numbers >= 1';
+  }
+  if (op === "page.order") {
+    if (!Array.isArray(cmd.order) || !cmd.order.length || !cmd.order.every((n) => whole(n) && n >= 0)) {
+      return '"order" must be a non-empty list of whole numbers >= 0';
+    }
+  }
+  if (op.startsWith("text.")) {
+    if (cmd.page !== undefined && !(whole(cmd.page) && cmd.page >= 1)) return '"page" must be a page number >= 1';
+    if (cmd.text !== undefined && typeof cmd.text !== "string") return '"text" must be a string';
+    if (cmd.id !== undefined && typeof cmd.id !== "string") return '"id" must be a string';
+    if (cmd.size !== undefined && !(Number(cmd.size) >= 4 && Number(cmd.size) <= 200)) return '"size" must be between 4 and 200';
   }
   if (cmd.anchor !== undefined) {
     const a = cmd.anchor;
@@ -345,8 +404,15 @@ export function formatCanvasState(state, limit = 60) {
   push("");
   push("[Document]");
   push("The tablet edits one PDF document at a time (page stack).");
-  push("Annotations (ink, images, notes) are the user's — do not place or edit them.");
-  push("Allowed ops (via .canvas/pending/): pdf.open, pdf.create, file.open.");
+  push("The user's ink and images are theirs: never place or edit them. Text boxes and pages you may change when asked.");
+  push(
+    "Ops (JSON in .canvas/pending/, one object or an array run in order): pdf.open, pdf.create," +
+      " page.insert, page.delete, page.move, page.order, text.add, text.update, text.move, text.delete, file.open."
+  );
+  push(
+    "Make documents with pdf.create (paper: theme|white|black|#RRGGBB, style: blank|dots|grid|lines, pages) —" +
+      " never with a PDF library: only app-made documents can be styled, and their pages move with their ink."
+  );
   if (webBlocks.length) {
     push("");
     push("[Legacy interactive overlays still on the document]");
@@ -368,8 +434,19 @@ export function formatCanvasState(state, limit = 60) {
   if (editorPath) {
     push(`- editor open: ${editorPath}`);
   }
+  // Text boxes: page and page-local top-left (points), so text.move / text.add can be written directly.
+  const pageH = Number(state.pageHeight);
+  const stride = pageH + (Number(state.pageGap) || 0);
+  const pageW = Number(state.pageWidth);
   for (const t of notes.slice(0, limit)) {
-    push(`- note id=${t.id} at (${n(t.cx)},${n(t.cy)}): "${clip(t.text)}"`);
+    if (Number.isFinite(stride) && stride > 0 && Number.isFinite(pageW)) {
+      const page = Math.min(Math.max(1, pageCount || 1), Math.max(1, Math.floor(Number(t.cy) / stride) + 1));
+      const left = Number(t.cx) - (Number(t.width) || 0) / 2;
+      const top = Number(t.cy) - (Number(t.height) || 0) / 2 - (page - 1) * stride;
+      push(`- text id=${t.id} page ${page} at (${n(left)},${n(top)}) of ${n(pageW)}x${n(pageH)}: "${clip(t.text)}"`);
+    } else {
+      push(`- text id=${t.id} at (${n(t.cx)},${n(t.cy)}): "${clip(t.text)}"`);
+    }
   }
   for (const img of images.slice(0, limit)) {
     const label = img.vizPath || img.sourcePath;
@@ -388,10 +465,12 @@ export function formatCanvasState(state, limit = 60) {
 export function canvasInstructions(workspaceRelDir = ".canvas/pending") {
   return [
     "",
-    "Canvas (read-only for annotations):",
-    "- Do NOT write notes, images, or other elements onto the user's canvas.",
-    `- Do NOT write note.create / note.update / note.delete / image.add / view.focus into ${workspaceRelDir}/ — those ops are rejected.`,
-    `- Allowed only: open the editor or a PDF, e.g. {"op":"file.open","path":"rel/path.py"} or {"op":"pdf.open","path":"…"}.`,
-    "- Answer in chat; keep ink, images, and notes for the user to place themselves.",
+    "Canvas (the user's ink and images are theirs):",
+    "- Do NOT draw ink or place images; note.create / image.add / view.focus are rejected.",
+    `- Write command files into ${workspaceRelDir}/ (one JSON object or an array, applied in order):`,
+    `  {"op":"pdf.create","path":"dir/doc.pdf","pages":3,"paper":"black","style":"dots"}`,
+    `  {"op":"page.insert","after":2,"count":1}  {"op":"page.delete","pages":[4]}  {"op":"page.move","from":5,"to":2}`,
+    `  {"op":"text.add","page":1,"x":60,"y":40,"text":"…","size":18}  {"op":"text.move","id":"…","page":1,"x":60,"y":40}`,
+    "- Use these instead of a PDF library: the app makes the pages, so styles and ink stay consistent.",
   ].join("\n");
 }

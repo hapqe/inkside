@@ -56,6 +56,7 @@ final class ZenMode {
 
         // A selection made before entering keeps its actions.
         act.refreshSelectionActions(act.canvas != null && act.canvas.hasActiveSelection());
+        act.professor.onZenChanged();
         if (Build.VERSION.SDK_INT >= 33) {
             zenBackCallback = this::exitZenMode;
             act.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -84,13 +85,15 @@ final class ZenMode {
         }
         zenSavedOutline = null;
         act.refreshSelectionActions(act.canvas != null && act.canvas.hasActiveSelection());
+        act.professor.onZenChanged();
         act.updateToolPillPosition();
     }
 
     /** Canvas chrome stays under the canvas; the canvas and what it hosts go over. */
     private void zenLiftPaneChild(View child) {
         if (child == null) return;
-        if (child == act.navPill || child == act.toolScroll) {
+        if (child == act.navPill || child == act.toolScroll
+                || (act.phoneToolMenu != null && child == act.phoneToolMenu.fab())) {
             return;
         }
         float lift = act.dp(MainActivity.ZEN_LIFT_DP);

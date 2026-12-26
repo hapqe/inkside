@@ -74,7 +74,7 @@ Needs Android 11 or newer. Start writing right away; the agent is optional (step
 
 ## For developers
 
-[App](app/README.md) · [Host](host/README.md) · [Protocol](docs/protocol.md) ·
+[App](app/README.md) · [Host](host/README.md) · [Protocol](docs/protocol.md) · [Testing](docs/testing.md) ·
 [Security](SECURITY.md) · [Releasing](RELEASING.md)
 
 ## License

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Move: arrows in four directions -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="960"
+    android:viewportHeight="960"
+    android:tint="#FFFFFFFF">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M450,180h60v600h-60Z M180,450h600v60h-600Z M480,80L620,220L340,220Z M480,880L340,740L620,740Z M80,480L220,340L220,620Z M880,480L740,620L740,340Z"/>
+</vector>

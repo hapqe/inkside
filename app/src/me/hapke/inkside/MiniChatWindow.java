@@ -49,10 +49,47 @@ final class MiniChatWindow extends LinearLayout {
 
         /** Throw the running dictation away. */
         default void onMiniDiscard() {}
+
+        /** Transcribe the last dictation that was stopped early (the button next to the mic). */
+        default void onMiniRetry() {}
+
+        /** Long press on that button: its menu (throw the kept recording away). */
+        default void onMiniRetryMenu(View anchor) {}
+
+        /** "New chat" in the header; only shown when {@link #showNewChat} is on. */
+        default void onMiniNewChat() {}
+
+        /** Stop the reply under way; the button stands where Send was (see {@link #setBusy}). */
+        default void onMiniStop() {}
+
+        /** The computer this chat talks to (voice mode warms its speech model), or null. */
+        default BridgeClient miniBridge() {
+            return null;
+        }
+
+        /**
+         * True for the Quick chat popup: its voice button is the Quick chat's own voice mode;
+         * otherwise (the instant chat, a mirror of the app's chat) the chat's.
+         */
+        default boolean miniQuickVoice() {
+            return false;
+        }
+
+        /** True for the Quick chat popup: it has the Dump mode switch ({@link DumpMode}). */
+        default boolean miniDump() {
+            return false;
+        }
     }
 
     private final Host host;
     private final TextView title;
+    private final LinearLayout header;
+    private final ImageView newChatBtn;
+    private final ImageView voiceBtn;
+    /** Short answers (ShortAnswers), next to voice mode and lit the same way while on. */
+    private final ImageView shortBtn;
+    /** Dump mode (DumpMode, Quick chat only): sent messages go to Dump.md, not the chat. */
+    private final ImageView dumpBtn;
     private final ImageView expandBtn;
     private final ImageView closeBtn;
     private final WebView web;
@@ -60,23 +97,30 @@ final class MiniChatWindow extends LinearLayout {
     private final ImageView mic;
     private final android.widget.ProgressBar micSpinner;
     private final ImageView discard;
+    /** Next to the mic while a stopped dictation can still be transcribed. */
+    private final ImageView retry;
     private final VoiceWaveView wave;
     private final ImageView send;
+    private final ImageView stop;
     private final LinearLayout inputRow;
+    /** The input pill: its background, with the voice wave across it behind the row. */
+    private final android.widget.FrameLayout inputShell;
     private final GradientDrawable cardBg = new GradientDrawable();
     private boolean webReady;
     private boolean listening;
     private boolean transcribing;
+    private boolean busy;
     private String idleHint = "Speak or type…";
 
-    private int surface = 0xFF26252E;
-    private int surfaceHighest = 0xFF31303A;
-    private int onSurface = 0xFFE6E1E9;
-    private int onSurfaceVariant = 0xFFCAC4D0;
-    private int primary = 0xFFBAC3FF;
-    private int primaryContainer = 0xFF3F51B5;
-    private int onPrimaryContainer = 0xFFE8EAF6;
-    private int outlineVariant = 0xFF49454F;
+    // The current theme until setColors says otherwise.
+    private int surface = ThemeConfig.current().surfaceContainerHigh | 0xFF000000;
+    private int surfaceHighest = ThemeConfig.current().surfaceContainerHighest | 0xFF000000;
+    private int onSurface = ThemeConfig.current().onSurface;
+    private int onSurfaceVariant = ThemeConfig.current().onSurfaceVariant;
+    private int primary = ThemeConfig.current().primary;
+    private int primaryContainer = ThemeConfig.current().primaryContainer;
+    private int onPrimaryContainer = ThemeConfig.current().onPrimaryContainer;
+    private int outlineVariant = ThemeConfig.current().outlineVariant;
 
     private float downRawX, downRawY, startTx, startTy;
     /** Where the user dragged it (translation), and how far the keyboard reaches up. */
@@ -102,7 +146,7 @@ final class MiniChatWindow extends LinearLayout {
         });
 
         // Header: title + expand + close. Dragging it moves the window.
-        LinearLayout header = new LinearLayout(ctx);
+        header = new LinearLayout(ctx);
         header.setOrientation(HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(16), dp(6), dp(6), dp(2));
@@ -111,7 +155,39 @@ final class MiniChatWindow extends LinearLayout {
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // "New chat" (Quick chat only) leads the header. It is the main chat's New chat
+        // button (ChatView's chatNewFab): a 44dp selected icon button with its shadow.
+        newChatBtn = headerIcon(ctx, R.drawable.ic_chat_add, "New chat", host::onMiniNewChat);
+        newChatBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        int iconPad = dp(MainActivity.ICON_PAD);
+        newChatBtn.setPadding(iconPad, iconPad, iconPad, iconPad);
+        newChatBtn.setOutlineProvider(android.view.ViewOutlineProvider.BACKGROUND);
+        newChatBtn.setClipToOutline(true);
+        newChatBtn.setTranslationZ(dp(2));
+        newChatBtn.setVisibility(GONE);
+        header.setClipChildren(false);
+        header.setClipToPadding(false);
+        LayoutParams nlp = new LayoutParams(dp(44), dp(44));
+        nlp.rightMargin = dp(8);
+        header.addView(newChatBtn, nlp);
         header.addView(title, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Voice mode (VoiceMode), lit while on: the Quick chat's own switch, or the chat's.
+        voiceBtn = headerIcon(ctx, R.drawable.ic_volume_up, "Voice mode",
+                () -> VoiceMode.get(ctx).toggle(host.miniQuickVoice(), host.miniBridge()));
+        voiceBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        int vPad = dp(9);
+        voiceBtn.setPadding(vPad, vPad, vPad, vPad);
+        header.addView(voiceBtn, new LayoutParams(dp(40), dp(40)));
+        shortBtn = headerIcon(ctx, R.drawable.ic_short_text, "Short answers",
+                () -> ShortAnswers.toggle(ctx));
+        shortBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        shortBtn.setPadding(vPad, vPad, vPad, vPad);
+        header.addView(shortBtn, new LayoutParams(dp(40), dp(40)));
+        dumpBtn = headerIcon(ctx, R.drawable.ic_dump, "Dump mode", () -> DumpMode.toggle(ctx));
+        dumpBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        dumpBtn.setPadding(vPad, vPad, vPad, vPad);
+        dumpBtn.setVisibility(host.miniDump() ? VISIBLE : GONE);
+        header.addView(dumpBtn, new LayoutParams(dp(40), dp(40)));
         expandBtn = headerIcon(ctx, R.drawable.ic_open, "Open in chat", host::onMiniExpand);
         header.addView(expandBtn, new LayoutParams(dp(40), dp(40)));
         closeBtn = headerIcon(ctx, R.drawable.ic_close, "Close", host::onMiniClose);
@@ -139,6 +215,16 @@ final class MiniChatWindow extends LinearLayout {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         }
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                return WebRendererGone.handle(view, detail);
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+                return ChatView.leaveChatPage(view, request);
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 webReady = true;
@@ -169,16 +255,27 @@ final class MiniChatWindow extends LinearLayout {
         input.setImeOptions(EditorInfo.IME_ACTION_SEND);
         input.setHint(idleHint);
         inputRow.addView(input, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        // Listening: live voice bars + discard, same as the main chat composer.
+        // Listening: the voice wave between the pill's buttons + discard, as in the main chat composer.
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                if (sendReady != null) syncSendLook();
+            }
+        });
         wave = new VoiceWaveView(ctx);
+        wave.setSpan(input);
         wave.setVisibility(GONE);
-        LayoutParams wlp2 = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        wlp2.rightMargin = dp(6);
-        inputRow.addView(wave, wlp2);
         discard = roundIcon(ctx, R.drawable.ic_delete, "Discard dictation", host::onMiniDiscard);
         discard.setVisibility(GONE);
         inputRow.addView(discard, new LayoutParams(dp(40), dp(40)));
+        retry = roundIcon(ctx, R.drawable.ic_replay, "Transcribe the stopped dictation", host::onMiniRetry);
+        retry.setOnLongClickListener(v -> {
+            host.onMiniRetryMenu(v);
+            return true;
+        });
+        retry.setVisibility(GONE);
+        inputRow.addView(retry, new LayoutParams(dp(40), dp(40)));
         mic = roundIcon(ctx, R.drawable.ic_mic, "Dictate", host::onMiniMic);
         inputRow.addView(mic, new LayoutParams(dp(40), dp(40)));
         micSpinner = new android.widget.ProgressBar(ctx);
@@ -191,10 +288,22 @@ final class MiniChatWindow extends LinearLayout {
         LayoutParams slp = new LayoutParams(dp(40), dp(40));
         slp.leftMargin = dp(4);
         inputRow.addView(send, slp);
+        // While the chat answers, Stop stands where Send was, as in the main chat.
+        stop = roundIcon(ctx, R.drawable.ic_stop, "Stop", host::onMiniStop);
+        stop.setVisibility(GONE);
+        LayoutParams stlp = new LayoutParams(dp(40), dp(40));
+        stlp.leftMargin = dp(4);
+        inputRow.addView(stop, stlp);
         LayoutParams ilp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         ilp.setMargins(dp(10), dp(6), dp(10), dp(10));
-        addView(inputRow, ilp);
+        inputShell = new android.widget.FrameLayout(ctx);
+        inputShell.setClipToOutline(true);
+        inputShell.addView(wave, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        inputShell.addView(inputRow, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        addView(inputShell, ilp);
 
         applyColors();
     }
@@ -219,6 +328,17 @@ final class MiniChatWindow extends LinearLayout {
         title.setText(t == null || t.isEmpty() ? "Chat" : t);
     }
 
+    void showNewChat(boolean on) {
+        newChatBtn.setVisibility(on ? VISIBLE : GONE);
+        // The button sits near the corner, like the close button on the other side.
+        header.setPadding(on ? dp(10) : dp(16), dp(6), dp(6), dp(2));
+    }
+
+    /** No title: the header keeps only its buttons (and is still the handle to drag). */
+    void clearTitle() {
+        title.setText("");
+    }
+
     /** Runs a chat-view update here too (mirrors the main chat view). */
     void evalJs(String script) {
         if (!webReady || destroyed) return;
@@ -240,11 +360,25 @@ final class MiniChatWindow extends LinearLayout {
 
     void setListening(boolean on) {
         listening = on;
-        input.setHint(on ? "Listening…" : transcribing ? "Transcribing…" : idleHint);
+        input.setHint(on ? "" : transcribing ? "Transcribing…" : idleHint);
         input.setCursorVisible(!on);
         wave.setRunning(on);
         discard.setVisibility(on ? VISIBLE : GONE);
         styleMic();
+        syncSendLook();
+    }
+
+    /** Shows the button that transcribes a dictation stopped before its words came. */
+    void setRetry(boolean on) {
+        retry.setVisibility(on ? VISIBLE : GONE);
+    }
+
+    /** A reply is under way: Stop instead of Send. */
+    void setBusy(boolean on) {
+        if (busy == on) return;
+        busy = on;
+        send.setVisibility(on ? GONE : VISIBLE);
+        stop.setVisibility(on ? VISIBLE : GONE);
     }
 
     void setVoiceLevel(float level) {
@@ -253,10 +387,10 @@ final class MiniChatWindow extends LinearLayout {
 
     void setTranscribing(boolean on) {
         transcribing = on;
-        input.setHint(on ? "Transcribing…" : listening ? "Listening…" : idleHint);
+        input.setHint(on ? "Transcribing…" : listening ? "" : idleHint);
         mic.setAlpha(1f);
         mic.setVisibility(on ? GONE : VISIBLE);
-        micSpinner.setIndeterminateTintList(ColorStateList.valueOf(primary));
+        MainActivity.tintSpinner(micSpinner, primary);
         micSpinner.setVisibility(on ? VISIBLE : GONE);
     }
 
@@ -282,6 +416,26 @@ final class MiniChatWindow extends LinearLayout {
         applyColors();
     }
 
+    /** Whether Send is lit; null: to be painted again (new colours). */
+    private Boolean sendReady;
+
+    /** As in the main chat: Send lights up once there is something to send. */
+    private void syncSendLook() {
+        boolean ready = listening || input.getText().toString().trim().length() > 0;
+        if (Boolean.valueOf(ready).equals(sendReady)) return;
+        boolean first = sendReady == null;
+        sendReady = ready;
+        SketchStyle.flatten(send);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(ready ? primaryContainer : 0x00000000);
+        send.setBackground(new RippleDrawable(ColorStateList.valueOf(
+                ((ready ? onPrimaryContainer : onSurfaceVariant) & 0x00FFFFFF) | 0x29000000), bg, ready ? null : bg));
+        if (ready) SketchStyle.outline(send, 2);
+        tint(send, ready ? onPrimaryContainer : onSurfaceVariant);
+        if (!first && ready) Motion.pop(send);
+    }
+
     private void applyColors() {
         cardBg.setCornerRadius(dp(24));
         cardBg.setColor(surface);
@@ -289,26 +443,99 @@ final class MiniChatWindow extends LinearLayout {
         setBackground(cardBg);
         SketchStyle.elevate(this, 12);
         title.setTextColor(onSurface);
+        // As the main chat's header buttons (ChatView#styleChatHeaderButton).
+        GradientDrawable newBg = new GradientDrawable();
+        newBg.setShape(GradientDrawable.OVAL);
+        newBg.setColor(surfaceHighest);
+        GradientDrawable newMask = new GradientDrawable();
+        newMask.setShape(GradientDrawable.OVAL);
+        newMask.setColor(0xFFFFFFFF);
+        newChatBtn.setBackground(new RippleDrawable(
+                ColorStateList.valueOf((onSurface & 0x00FFFFFF) | 0x29000000), newBg, newMask));
+        tint(newChatBtn, onSurface);
+        SketchStyle.outline(newChatBtn, 4);
+        styleVoice();
         tint(expandBtn, onSurfaceVariant);
         tint(closeBtn, onSurfaceVariant);
         GradientDrawable pill = new GradientDrawable();
         pill.setCornerRadius(dp(24));
         pill.setColor(surfaceHighest);
-        inputRow.setBackground(pill);
-        SketchStyle.outline(inputRow, 4);
+        inputShell.setBackground(pill);
+        SketchStyle.outline(inputShell, 4);
         input.setTextColor(onSurface);
         input.setHintTextColor(onSurfaceVariant);
-        GradientDrawable sendBg = new GradientDrawable();
-        sendBg.setShape(GradientDrawable.OVAL);
-        sendBg.setColor(primaryContainer);
-        send.setBackground(new RippleDrawable(
-                ColorStateList.valueOf((onPrimaryContainer & 0x00FFFFFF) | 0x29000000), sendBg, null));
-        SketchStyle.outline(send, 2);
-        tint(send, onPrimaryContainer);
+        sendReady = null;
+        syncSendLook();
+        GradientDrawable stopBg = new GradientDrawable();
+        stopBg.setShape(GradientDrawable.OVAL);
+        stopBg.setColor(primaryContainer);
+        stop.setBackground(new RippleDrawable(
+                ColorStateList.valueOf((onPrimaryContainer & 0x00FFFFFF) | 0x29000000), stopBg, null));
+        SketchStyle.outline(stop, 2);
+        tint(stop, onPrimaryContainer);
         wave.setColor(primary);
+        MainActivity.tintSpinner(micSpinner, primary);
         discard.setBackground(hoverRipple(true));
         tint(discard, onSurfaceVariant);
+        retry.setBackground(hoverRipple(true));
+        tint(retry, onSurfaceVariant);
         styleMic();
+    }
+
+    private final Runnable voiceChanged = this::styleVoice;
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        VoiceMode.get(getContext()).addListener(voiceChanged);
+        ShortAnswers.addListener(voiceChanged);
+        DumpMode.addListener(voiceChanged);
+        styleVoice();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        VoiceMode.get(getContext()).removeListener(voiceChanged);
+        ShortAnswers.removeListener(voiceChanged);
+        DumpMode.removeListener(voiceChanged);
+        super.onDetachedFromWindow();
+    }
+
+    /** Voice mode and short answers: lit (primary container) while on, as in the main chat. */
+    private void styleVoice() {
+        boolean on = VoiceMode.get(getContext()).isOn(host.miniQuickVoice());
+        styleToggle(voiceBtn, on);
+        voiceBtn.setContentDescription(on ? "Voice mode on: replies are read aloud" : "Voice mode off");
+        boolean brief = ShortAnswers.isOn(getContext());
+        styleToggle(shortBtn, brief);
+        shortBtn.setContentDescription(brief ? "Short answers on" : "Short answers off");
+        if (host.miniDump()) {
+            boolean dump = DumpMode.isOn(getContext());
+            styleToggle(dumpBtn, dump);
+            dumpBtn.setContentDescription(dump ? "Dump mode on: messages go to Dump.md, not the chat"
+                    : "Dump mode off");
+            // The field says where the words go; voice and short answers mean nothing then.
+            String hint = dump ? "Dump to Dump.md…" : "Speak or type…";
+            if (!hint.equals(idleHint)) {
+                idleHint = hint;
+                if (!listening && !transcribing) input.setHint(idleHint);
+            }
+            voiceBtn.setAlpha(dump ? 0.38f : 1f);
+            shortBtn.setAlpha(dump ? 0.38f : 1f);
+        }
+    }
+
+    /** A header toggle: the selected icon button (primary container) while on. */
+    private void styleToggle(ImageView btn, boolean on) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(on ? primaryContainer : 0x00000000);
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.OVAL);
+        mask.setColor(0xFFFFFFFF);
+        btn.setBackground(new RippleDrawable(
+                ColorStateList.valueOf((onSurface & 0x00FFFFFF) | 0x29000000), d, mask));
+        tint(btn, on ? onPrimaryContainer : onSurfaceVariant);
     }
 
     /** Solid primary while listening, like the main chat's mic. */

@@ -40,12 +40,43 @@ final class CodeEditor {
     private GradientDrawable editorTextWrapBg;
     private GradientDrawable editorOutputBg;
     private TextView editorTitle;
+    /** The open file's tools, shown in the app's tool bar (built here, placed there). */
+    private LinearLayout fileTools;
+
+    /** The open file's tool row, for the app's tool bar; null until the editor is built. */
+    LinearLayout fileTools() {
+        return fileTools;
+    }
+
+    /** Source is shown (not a visualization, not rendered Markdown): it can be run or edited. */
+    boolean sourceShown() {
+        return act.editorVizArtifact == null && !(MarkdownViewer.isMarkdown(act.scriptEditorPath) && mdPreview)
+                && act.scriptEditorPath != null;
+    }
+
+    /** View only on or off (the More menu's row on a phone). */
+    void toggleViewOnly() {
+        toggleEditorViewOnly();
+    }
+
+    /** Runs the open file (the More menu's row on a phone). */
+    void runOpenFile() {
+        runEditorFile();
+    }
+
+    /** The open file's name, for the right end of the app's tool bar. */
+    TextView fileTitle() {
+        return editorTitle;
+    }
     private ImageView editorFindToggle;
     private ImageView editorViewOnlyToggle;
     private View editorFindBar;
     private ImageView editorUndoButton;
     private ImageView editorRedoButton;
     private ImageView editorRunButton;
+    /** Visualizations only: put this one on the page as a live element. */
+    /** This touch began on a visualization: its sliders get the drag, the panel does not slide. */
+    private boolean editorTouchInViz;
 
     private ProgressBar editorRunSpinner;
     private LinearLayout editorOutputWrap;
@@ -55,6 +86,14 @@ final class CodeEditor {
     private ScrollView editorOutputScroll;
 
     private WebView editorVizWeb;
+    /** Rendered view of a Markdown file, over the source; see {@link #mdPreview}. */
+    private MarkdownViewer editorMd;
+    private ImageView editorMdToggle;
+    /**
+     * A Markdown file shows rendered until the pencil switches to its source; every newly
+     * opened Markdown file starts rendered again.
+     */
+    private boolean mdPreview = true;
 
     /** Set while the buffer is replaced programmatically so the load is not seen as an edit. */
     private boolean editorLoading = false;
@@ -82,6 +121,16 @@ final class CodeEditor {
     private TextView findReplaceAll;
 
     private static final long EDITOR_AUTOSAVE_MS = 700L;
+    /**
+     * The open file as it was on disk when the editor last read or wrote it. A save checks the
+     * file is still that: sync or the agent may have changed it meanwhile, and that version
+     * must not simply be written over.
+     */
+    private String editorBaseText;
+    private String editorBasePath;
+    /** Open file too long for the editor: it shows the beginning, and never saves over the whole. */
+    private String editorClampedPath;
+    private String clampWarned;
 
     CodeEditor(MainActivity act) {
         this.act = act;
@@ -113,6 +162,13 @@ final class CodeEditor {
             openVizFile(path);
             return;
         }
+        // Apps, extensions and root modules are installed, not read as text.
+        if (PackageOpener.handles(path)) {
+            act.packageOpener.open(path);
+            return;
+        }
+        RecentFiles.note(act, path);
+        act.overflowMenu.noteRecentFile(path);
         ensureEditorPanel();
         if (path.equals(act.scriptEditorPath) && act.editorVizArtifact == null) {
             showEditorPanel();
@@ -132,12 +188,25 @@ final class CodeEditor {
         showEditorPanel();
     }
 
+    /** A tapped link in a rendered Markdown file to another workspace file. */
+    private void openMarkdownLink(String path) {
+        String lower = path.toLowerCase(java.util.Locale.US);
+        if (lower.endsWith(".pdf")) act.documents.openPdfDocument(path);
+        else if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".webp") || lower.endsWith(".gif")) {
+            act.canvasDrops.addAssetToCanvasCenter(path, false);
+        } else {
+            openScriptEditor(path);
+        }
+    }
+
     /**
      * Open a {@code .viz} pointer from the explorer. Never shows source — only the
      * rendered HTML under {@code .artifacts/}.
      */
     void openVizFile(String vizPath) {
         if (vizPath == null || vizPath.isEmpty()) return;
+        RecentFiles.note(act, vizPath);
         ensureEditorPanel();
         Runnable load = () -> {
             act.scriptEditorPath = vizPath;
@@ -170,6 +239,23 @@ final class CodeEditor {
         }
     }
 
+    /** The artifact HTML a .viz points at (read from the pointer, else by its stem). */
+    void resolveVizArtifact(String vizPath, java.util.function.Consumer<String> then) {
+        act.workspace.readFile(vizPath, new BridgeClient.Callback<BridgeClient.FileContent>() {
+            @Override
+            public void onSuccess(BridgeClient.FileContent file) {
+                if (act.isDead()) return;
+                then.accept(artifactNameFromViz(vizPath, file != null ? file.text : null));
+            }
+
+            @Override
+            public void onError(String message) {
+                if (act.isDead()) return;
+                then.accept(artifactNameFromViz(vizPath, null));
+            }
+        });
+    }
+
     /** First non-empty non-comment line, or {@code {stem}.html} from the .viz path. */
     private static String artifactNameFromViz(String vizPath, String text) {
         if (text != null) {
@@ -193,6 +279,7 @@ final class CodeEditor {
     }
 
     void showVizInEditor(String vizPath, String artifactHtml) {
+        act.overflowMenu.noteRecentFile(vizPath);
         ensureEditorPanel();
         enterVizEditorMode();
         act.editorVizArtifact = artifactHtml;
@@ -214,6 +301,8 @@ final class CodeEditor {
         ensureEditorPanel();
         if (act.scriptEditorInput != null) act.scriptEditorInput.setVisibility(View.GONE);
         if (editorVizWeb != null) editorVizWeb.setVisibility(View.VISIBLE);
+        if (editorMd != null) editorMd.setVisible(false);
+        if (editorMdToggle != null) editorMdToggle.setVisibility(View.GONE);
         if (editorFindBar != null) editorFindBar.setVisibility(View.GONE);
         if (editorOutputWrap != null) editorOutputWrap.setVisibility(View.GONE);
         setEditorChromeForViz(true);
@@ -221,6 +310,7 @@ final class CodeEditor {
 
     private void enterCodeEditorMode() {
         act.editorVizArtifact = null;
+        if (vizControls != null) vizControls.clear();
         if (editorVizWeb != null) {
             editorVizWeb.stopLoading();
             editorVizWeb.loadUrl("about:blank");
@@ -233,11 +323,30 @@ final class CodeEditor {
     private void setEditorChromeForViz(boolean viz) {
         int gone = View.GONE;
         int visible = View.VISIBLE;
+        syncEditorPaper();
+        // The tool bar changes over smoothly when the file's kind of tools changes.
+        if (editorUndoButton != null && (editorUndoButton.getVisibility() == visible) == viz) {
+            act.animateToolbarChange();
+        }
         if (editorUndoButton != null) editorUndoButton.setVisibility(viz ? gone : visible);
         if (editorRedoButton != null) editorRedoButton.setVisibility(viz ? gone : visible);
         if (editorFindToggle != null) editorFindToggle.setVisibility(viz ? gone : visible);
-        if (editorViewOnlyToggle != null) editorViewOnlyToggle.setVisibility(viz ? gone : visible);
-        if (editorRunButton != null) editorRunButton.setVisibility(viz ? gone : visible);
+        // On a phone the bar has room for the file's main tools only; View only and Run are in
+        // its More menu there (OverflowMenu), so the bar stays one centred pill.
+        boolean roomy = !act.compactScreen();
+        if (editorViewOnlyToggle != null) editorViewOnlyToggle.setVisibility(viz || !roomy ? gone : visible);
+        if (editorRunButton != null) editorRunButton.setVisibility(viz || !roomy ? gone : visible);
+        act.refreshFileDivider();
+    }
+
+    /** Whether the touch {@code ev} (in raw coordinates) is on {@code v}, shown. */
+    private static boolean touchInView(View v, MotionEvent ev) {
+        if (v == null || !v.isShown()) return false;
+        int[] at = new int[2];
+        v.getLocationOnScreen(at);
+        float x = ev.getRawX();
+        float y = ev.getRawY();
+        return x >= at[0] && x < at[0] + v.getWidth() && y >= at[1] && y < at[1] + v.getHeight();
     }
 
     /**
@@ -311,10 +420,13 @@ final class CodeEditor {
             refreshEditorHeader();
             return;
         }
+        if (!path.equals(act.scriptEditorPath)) mdPreview = true;
         act.scriptEditorPath = path;
         act.openFile = path;
+        act.rememberLastEditorFile(path);
         setEditorText("");
         act.scriptEditorInput.setHint("Loading…");
+        syncMarkdownView();
         clearEditorOutput();
         refreshEditorHeader();
         act.workspace.readFile(path, new BridgeClient.Callback<BridgeClient.FileContent>() {
@@ -329,12 +441,18 @@ final class CodeEditor {
                 if (refusal != null) {
                     setEditorText("");
                     act.scriptEditorInput.setHint(refusal);
+                    syncMarkdownView();
                     setEditorDirty(false);
                     return;
                 }
                 act.scriptEditorInput.setHint(null);
+                // A new, empty note opens ready to write in, not as an empty page.
+                if (text == null || text.trim().isEmpty()) mdPreview = false;
+                editorClampedPath = text != null && text.length() > MainActivity.MAX_EDITOR_BUFFER_CHARS ? path : null;
                 setEditorText(clampEditorText(text));
                 setEditorDirty(restored != null && !restored.equals(file.text));
+                editorBasePath = path;
+                editorBaseText = file.text != null ? file.text : "";
                 refreshFindCount();
             }
 
@@ -349,6 +467,7 @@ final class CodeEditor {
                     if (refusal != null) {
                         setEditorText("");
                         act.scriptEditorInput.setHint(refusal);
+                        syncMarkdownView();
                         return;
                     }
                     act.scriptEditorInput.setHint(null);
@@ -357,6 +476,7 @@ final class CodeEditor {
                     return;
                 }
                 act.scriptEditorInput.setHint("Failed to load: " + message);
+                syncMarkdownView();
             }
         });
     }
@@ -367,6 +487,80 @@ final class CodeEditor {
         act.scriptEditorInput.setInitialText(text);
         editorLoading = false;
         setEditorDirty(false);
+        syncMarkdownView();
+    }
+
+    private boolean markdownOpen() {
+        return act.editorVizArtifact == null && MarkdownViewer.isMarkdown(act.scriptEditorPath);
+    }
+
+    /**
+     * Shows the rendered view over the source while a Markdown file is open in preview, with
+     * the buffer's current text (unsaved edits included); hides it otherwise.
+     */
+    private void syncMarkdownView() {
+        if (editorMd == null) return;
+        boolean show = markdownOpen() && mdPreview;
+        if (show) {
+            CharSequence t = act.scriptEditorInput != null ? act.scriptEditorInput.getText() : null;
+            CharSequence hint = act.scriptEditorInput != null ? act.scriptEditorInput.getHint() : null;
+            // While loading (or refused), the source pane's hint says why: show that, not "empty".
+            boolean waiting = (t == null || t.length() == 0) && hint != null && hint.length() > 0;
+            if (act.scriptEditorInput != null) {
+                act.scriptEditorInput.setVisibility(waiting ? View.VISIBLE : View.GONE);
+            }
+            editorMd.setVisible(!waiting);
+            if (!waiting) {
+                editorMd.show(act.scriptEditorPath, t == null ? "" : t.toString());
+                act.hideSoftKeyboard();
+            }
+        } else {
+            editorMd.setVisible(false);
+            if (act.scriptEditorInput != null && act.editorVizArtifact == null) {
+                act.scriptEditorInput.setVisibility(View.VISIBLE);
+            }
+        }
+        syncEditorChrome();
+    }
+
+    /** Back: a Markdown file shown as source goes back to its rendered view. */
+    boolean backFromMarkdownSource() {
+        if (act.editorCollapsed || !markdownOpen() || mdPreview || editorMd == null) return false;
+        if (act.scriptEditorInput != null) act.scriptEditorInput.clearFocus();
+        toggleMarkdownPreview();
+        return true;
+    }
+
+    private void toggleMarkdownPreview() {
+        if (!markdownOpen()) return;
+        mdPreview = !mdPreview;
+        syncMarkdownView();
+        if (!mdPreview && act.scriptEditorInput != null && !act.editorViewOnly) {
+            act.scriptEditorInput.requestFocus();
+        }
+    }
+
+    /** Header icons for what is open: a viz, a rendered Markdown file, or source. */
+    private void syncEditorChrome() {
+        boolean viz = act.editorVizArtifact != null;
+        boolean md = !viz && MarkdownViewer.isMarkdown(act.scriptEditorPath);
+        boolean rendered = md && mdPreview;
+        setEditorChromeForViz(viz || rendered);
+        if (rendered && editorFindBar != null && editorFindBar.getVisibility() == View.VISIBLE) {
+            editorFindBar.setVisibility(View.GONE);
+            refreshEditorFindToggleLook();
+        }
+        if (editorMdToggle != null) {
+            if ((editorMdToggle.getVisibility() == View.VISIBLE) != md) act.animateToolbarChange();
+            editorMdToggle.setVisibility(md ? View.VISIBLE : View.GONE);
+            act.refreshFileDivider();
+            // Runs on every keystroke (via the header): only touch the icon when it changes.
+            if (!Boolean.valueOf(rendered).equals(editorMdToggle.getTag())) {
+                editorMdToggle.setTag(rendered);
+                editorMdToggle.setImageResource(rendered ? R.drawable.ic_edit : R.drawable.ic_description);
+                editorMdToggle.setContentDescription(rendered ? "Edit source" : "Show rendered");
+            }
+        }
     }
 
     private void setEditorDirty(boolean dirty) {
@@ -387,6 +581,8 @@ final class CodeEditor {
     }
 
     private void refreshEditorHeader() {
+        if (act.folderExplorer != null) act.folderExplorer.syncCurrent();
+        syncEditorPaper();
         if (editorTitle == null) return;
         String name = act.scriptEditorPath == null ? "No file open" : baseName(act.scriptEditorPath);
         if (act.editorVizArtifact != null) {
@@ -394,6 +590,7 @@ final class CodeEditor {
             setEditorChromeForViz(true);
             return;
         }
+        syncEditorChrome();
         editorTitle.setText(act.editorDirty && !act.editorViewOnly ? name + "  •" : name);
         if (editorRunButton != null) {
             editorRunButton.setAlpha(act.scriptEditorPath == null || editorRunning ? 0.4f : 1f);
@@ -439,8 +636,7 @@ final class CodeEditor {
 
     private void refreshEditorViewOnlyToggleLook() {
         if (editorViewOnlyToggle == null) return;
-        editorViewOnlyToggle.setColorFilter(
-                act.editorViewOnly ? act.M3_PRIMARY : act.M3_ON_SURFACE_VARIANT);
+        act.applyIconSelected(editorViewOnlyToggle, act.editorViewOnly);
     }
 
     private void toggleEditorFindBar() {
@@ -459,7 +655,7 @@ final class CodeEditor {
     private void refreshEditorFindToggleLook() {
         if (editorFindToggle == null) return;
         boolean on = editorFindBar != null && editorFindBar.getVisibility() == View.VISIBLE;
-        editorFindToggle.setColorFilter(on ? act.M3_PRIMARY : act.M3_ON_SURFACE_VARIANT);
+        act.applyIconSelected(editorFindToggle, on);
     }
 
     // ---- run ----
@@ -601,23 +797,12 @@ final class CodeEditor {
 
         if (act.editorPanelLp == null) {
             act.editorPanelLp = new FrameLayout.LayoutParams(
-                    editorPanelWidth(), ViewGroup.LayoutParams.MATCH_PARENT);
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         }
-        act.editorPanelLp.width = editorPanelWidth();
+        act.editorPanelLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
         act.editorPanelLp.height = ViewGroup.LayoutParams.MATCH_PARENT;
-        act.editorPanelLp.gravity = act.explorerOnLeft ? Gravity.START : Gravity.END;
-
-        if (act.editorPanel.getParent() != act.rootLayout) {
-            if (act.editorPanel.getParent() instanceof ViewGroup) {
-                ((ViewGroup) act.editorPanel.getParent()).removeView(act.editorPanel);
-            }
-            act.rootLayout.addView(act.editorPanel, act.editorPanelLp);
-        } else {
-            act.editorPanel.setLayoutParams(act.editorPanelLp);
-        }
-        // addView stacks on top — put the explorer back above the editor.
-        if (act.explorerPanel != null) act.explorerPanel.bringToFront();
-        if (act.explorerEdgeDrag != null) act.explorerEdgeDrag.bringToFront();
+        // Over the page, under the tool bar: an open file is shown as the document is.
+        act.placeUnderTopBar(act.editorPanel, act.editorPanelLp);
         refreshEditorPanelBackground();
         refreshEditorChrome();
         refreshEditorCodeStyle();
@@ -630,36 +815,14 @@ final class CodeEditor {
         // Horizontal swipe anywhere in the panel slides it closed (same as explorer).
         act.editorPanel = new FrameLayout(act) {
             @Override
-            public boolean onInterceptTouchEvent(MotionEvent ev) {
-                if (act.editorCollapsed || editorPanelDragging) return false;
-                final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
-                switch (ev.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        editorDragStartRawX = ev.getRawX();
-                        editorDragStartRawY = ev.getRawY();
-                        editorSlideStartRawX = ev.getRawX();
-                        editorSlideStartTx = getTranslationX();
-                        return false;
-                    case MotionEvent.ACTION_MOVE: {
-                        float dx = ev.getRawX() - editorDragStartRawX;
-                        float dy = ev.getRawY() - editorDragStartRawY;
-                        if (Math.abs(dx) < slop && Math.abs(dy) < slop) return false;
-                        if (Math.abs(dx) <= Math.abs(dy) * 1.15f) return false;
-                        boolean towardClose = act.explorerOnLeft ? dx < 0f : dx > 0f;
-                        if (!towardClose) return false;
-                        editorPanelDragging = true;
-                        setEditorResizeHandleVisible(false);
-                        if (act.editorSlideAnim != null) act.editorSlideAnim.cancel();
-                            if (editorVelocityTracker != null) editorVelocityTracker.recycle();
-                        editorVelocityTracker = VelocityTracker.obtain();
-                        editorVelocityTracker.addMovement(ev);
-                        return true;
-                    }
-                    default:
-                        return editorPanelDragging;
-                }
+            public void setTranslationX(float x) {
+                // Hidden while out of view (MainActivity.settleOffscreenPanels): moving back in
+                // has to show it, or the slide would never draw.
+                act.revealPanel(this, x);
+                super.setTranslationX(x);
             }
 
+            // An open file is the page, not a panel: no sideways swipe slides it away.
             @Override
             public boolean onTouchEvent(MotionEvent ev) {
                 if (!editorPanelDragging) return super.onTouchEvent(ev);
@@ -707,17 +870,21 @@ final class CodeEditor {
         act.editorPanel.addView(editorShell, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // The open file's tools live in the app's tool bar (MainActivity#syncFileToolbar), which
+        // shows them in place of the pen tools while a file is open: the file is the page then.
         LinearLayout header = new LinearLayout(act);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        fileTools = header;
 
         editorTitle = new TextView(act);
-        editorTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        editorTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        editorTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        editorTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         editorTitle.setMaxLines(1);
         editorTitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        header.addView(editorTitle, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        editorTitle.setMaxWidth(act.dp(act.compactScreen() ? 140 : 240));
+        editorTitle.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        editorTitle.setPadding(act.dp(MainActivity.SPACE_MD), 0, act.dp(MainActivity.SPACE_MD), 0);
 
         editorUndoButton = editorIcon(R.drawable.ic_undo, "Undo",
                 v -> {
@@ -738,7 +905,9 @@ final class CodeEditor {
         header.addView(editorViewOnlyToggle);
         editorRunButton = editorIcon(R.drawable.ic_play, "Run file", v -> runEditorFile());
         header.addView(editorRunButton);
-        editorShell.addView(header, MainActivity.matchWrap());
+        editorMdToggle = editorIcon(R.drawable.ic_edit, "Edit source", v -> toggleMarkdownPreview());
+        editorMdToggle.setVisibility(View.GONE);
+        header.addView(editorMdToggle);
 
         editorFindBar = buildFindBar();
         editorFindBar.setVisibility(View.GONE);
@@ -746,9 +915,7 @@ final class CodeEditor {
 
         editorTextWrap = new FrameLayout(act);
         editorTextWrapBg = new GradientDrawable();
-        editorTextWrapBg.setCornerRadii(act.sidePanelCornerRadii(
-                act.explorerOnLeft, true, false,
-                Math.max(0, act.dp(MainActivity.CHAT_BG_CORNER) - act.dp(MainActivity.CHAT_CONTENT_INSET))));
+        editorTextWrapBg.setCornerRadius(0f);
         editorTextWrapBg.setColor(ThemeConfig.codeStyleById(act.codeStyleId).paper);
         editorTextWrap.setBackground(editorTextWrapBg);
         editorTextWrap.setClipToOutline(true);
@@ -782,21 +949,45 @@ final class CodeEditor {
         editorVizWeb = new WebView(act);
         editorVizWeb.getSettings().setJavaScriptEnabled(true);
         editorVizWeb.getSettings().setDomStorageEnabled(true);
-        editorVizWeb.getSettings().setUseWideViewPort(true);
-        editorVizWeb.getSettings().setLoadWithOverviewMode(true);
-        editorVizWeb.setBackgroundColor(0xFFFFFFFF);
+        // Laid out at the view's own width, never as a 980px desktop page shrunk to fit.
+        editorVizWeb.getSettings().setUseWideViewPort(false);
+        editorVizWeb.getSettings().setLoadWithOverviewMode(false);
+        editorVizWeb.getSettings().setSupportZoom(false);
+        ThemeGuard.bind(editorVizWeb, theme -> editorVizWeb.setBackgroundColor(theme.surface));
         editorVizWeb.setVisibility(View.GONE);
         editorVizWeb.setVerticalScrollBarEnabled(true);
         editorVizWeb.setHorizontalScrollBarEnabled(false);
         editorVizWeb.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
-        editorVizWeb.setWebViewClient(new WebViewClient());
+        // The page's controls are drawn natively under it (VizControls); it only hears values.
+        editorVizWeb.addJavascriptInterface(new VizBridge(), "InkNative");
+        editorVizWeb.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                // A (re)loaded page starts from its own defaults; it declares its controls again.
+                if (vizControls != null) vizControls.clear();
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                return WebRendererGone.handle(view, detail);
+            }
+        });
         editorTextWrap.addView(editorVizWeb, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        editorMd = new MarkdownViewer(act, this::openMarkdownLink);
+        editorTextWrap.addView(editorMd.web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        inputLp.topMargin = act.dp(MainActivity.SPACE_MD);
         editorShell.addView(editorTextWrap, inputLp);
+
+        vizControls = new VizControls(act, (id, value) -> sendToViz(vizSetMessage(id, value)));
+        LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vcLp.gravity = Gravity.CENTER_HORIZONTAL;
+        editorShell.addView(vizControls.view, vcLp);
 
         editorOutputWrap = new LinearLayout(act);
         editorOutputWrap.setOrientation(LinearLayout.VERTICAL);
@@ -842,43 +1033,48 @@ final class CodeEditor {
         editorOutputWrap.addView(editorOutputScroll, outLp);
 
         LinearLayout.LayoutParams outWrapLp = MainActivity.matchWrap();
-        outWrapLp.topMargin = act.dp(MainActivity.SPACE_MD);
+        outWrapLp.setMargins(act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD),
+                act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_MD));
         editorShell.addView(editorOutputWrap, outWrapLp);
+    }
+
+    private GradientDrawable editorScrimBg;
+    private int editorScrimColor;
+
+    /** What the open file is drawn on: the code style's paper, or the app's surface for a page. */
+    private int editorPaperColor() {
+        boolean page = act.editorVizArtifact != null
+                || (MarkdownViewer.isMarkdown(act.scriptEditorPath) && mdPreview);
+        return page ? act.M3_SURFACE : ThemeConfig.codeStyleById(act.codeStyleId).paper;
+    }
+
+    /** The strip under the tool bar takes the file's colour, so there is no seam. */
+    private void syncEditorPaper() {
+        if (editorScrimBg == null) return;
+        int c = editorPaperColor();
+        if (c == editorScrimColor) return;
+        editorScrimColor = c;
+        editorScrimBg.setColor(c);
     }
 
     void refreshEditorPanelBackground() {
         if (editorScrim == null) return;
-        // Square on the screen edge; rounded on the canvas-facing edge.
-        float[] radii = act.sidePanelCornerRadii(
-                act.explorerOnLeft,
-                /* roundCanvasEdge */ true,
-                /* roundScreenEdge */ false);
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(act.M3_SURFACE_CONTAINER);
-        g.setCornerRadii(radii);
-        if (!act.compactScreen()) SketchStyle.border(g, act.getResources().getDisplayMetrics().density);
-        editorScrim.setBackground(g);
+        // Full screen like a page: square, no border; under the tool bar in the file's own colour.
+        editorScrimBg = new GradientDrawable();
+        editorScrimColor = editorPaperColor();
+        editorScrimBg.setColor(editorScrimColor);
+        editorScrim.setBackground(editorScrimBg);
         if (act.editorPanel != null) {
             act.editorPanel.setBackgroundColor(0x00000000);
             applyEditorPanelClip();
         }
         if (editorTextWrapBg != null) {
-            // Match panel: round only the canvas-facing corners of the code well.
-            float inner = Math.max(0, act.dp(MainActivity.CHAT_BG_CORNER) - act.dp(MainActivity.CHAT_CONTENT_INSET));
-            editorTextWrapBg.setCornerRadii(act.sidePanelCornerRadii(
-                    act.explorerOnLeft, true, false, inner));
+            editorTextWrapBg.setCornerRadius(0f);
             if (editorTextWrap != null) editorTextWrap.setBackground(editorTextWrapBg);
         }
-        // Screen-edge padding stays 0 so that side reads as the screen end.
+        // Edge to edge; the top leaves the tool bar its room.
         if (editorShell != null) {
-            int side = act.dp(MainActivity.SPACE_LG);
-            int top = act.statusBarHeight() + act.dp(MainActivity.SPACE_MD);
-            int bottom = act.dp(MainActivity.SPACE_LG);
-            if (act.explorerOnLeft) {
-                editorShell.setPadding(0, top, side, bottom);
-            } else {
-                editorShell.setPadding(side, top, 0, bottom);
-            }
+            editorShell.setPadding(0, act.topBarBottomPx() + act.dp(MainActivity.SPACE_SM), 0, 0);
         }
     }
 
@@ -895,13 +1091,10 @@ final class CodeEditor {
         if (editorTitle != null) editorTitle.setTextColor(act.M3_ON_SURFACE);
         ImageView[] icons = {
                 editorUndoButton, editorRedoButton, editorRunButton,
-                editorFindToggle, editorViewOnlyToggle
+                editorFindToggle, editorViewOnlyToggle, editorMdToggle
         };
         for (ImageView v : icons) {
-            if (v == null) continue;
-            v.setColorFilter(act.M3_ON_SURFACE_VARIANT);
-            v.setBackground(null);
-            if (Build.VERSION.SDK_INT >= 23) v.setForeground(null);
+            if (v != null) act.applyIconSelected(v, false);
         }
         refreshEditorFindToggleLook();
         refreshEditorViewOnlyToggleLook();
@@ -942,6 +1135,7 @@ final class CodeEditor {
         act.editorCollapsed = collapsed;
         // Budgets depend on which panels are open.
         act.rebudgetPanelWidths(act.editorPanel);
+        if (act.folderExplorer != null) act.folderExplorer.syncCurrent();
         if (act.editorSlideAnim != null) act.editorSlideAnim.cancel();
         ensureEditorPanel();
         if (act.editorPanel != null) {
@@ -951,15 +1145,22 @@ final class CodeEditor {
         }
         if (act.editorToggleButton != null) act.applyIconSelected(act.editorToggleButton, !collapsed);
         if (act.centerPane != null) act.centerPane.setTranslationX(0f);
+        if (!collapsed && editorVizStale && act.editorPanel != null) act.editorPanel.post(this::reloadEditorViz);
+        if (act.editorPanel != null) {
+            act.editorPanel.animate().cancel();
+            act.editorPanel.setAlpha(1f);
+            act.editorPanel.setTranslationY(0f);
+        }
+        act.syncFileToolbar(false);
         syncEditorResizeHandleVisibility();
         act.updateCenterPaneInsets();
         act.updateToolPillPosition();
     }
 
     /** Open position sits just inboard of the explorer so neither panel covers the other. */
+    /** The editor covers the whole screen; the explorer slides over it, not beside it. */
     private float editorOpenTranslation() {
-        int off = act.explorer.explorerOpenOffsetPx();
-        return act.explorerOnLeft ? off : -off;
+        return 0f;
     }
 
     float editorClosedTranslation() {
@@ -988,9 +1189,9 @@ final class CodeEditor {
         return Math.max(0, visible);
     }
 
+    /** A file is always shown full screen, on the tablet as on the phone. */
     int editorPanelWidth() {
-        if (act.editorPanelWidthPx <= 0) act.editorPanelWidthPx = act.dp(MainActivity.EDITOR_PANEL_W);
-        return act.clampSidePanelWidth(act.editorPanelWidthPx, act.dp(MainActivity.EDITOR_PANEL_MIN_W));
+        return act.screenWidthPx();
     }
 
     private void applyEditorPanelWidth(int widthPx) {
@@ -1088,7 +1289,8 @@ final class CodeEditor {
      * matching the chat panel.
      */
     void syncEditorResizeHandleVisibility() {
-        boolean show = !act.compactScreen() && (act.editorResizing || isEditorFullyExpanded());
+        // Full screen: nothing to resize.
+        boolean show = false;
         setEditorResizeHandleVisible(show);
         if (show) positionEditorResizeHandle();
     }
@@ -1152,37 +1354,56 @@ final class CodeEditor {
         }
     }
 
+    /**
+     * Opens or closes the file in place, as switching documents does: it fades in rising a
+     * little, and fades out; the tool bar changes over with it. No slide from the side.
+     */
     private void animateEditorSlide(boolean collapsedEnd) {
         if (act.editorPanel == null) return;
         if (act.editorSlideAnim != null) act.editorSlideAnim.cancel();
-        int oldLeft = act.centerPane != null ? act.centerPane.getPaddingLeft() : 0;
-        int oldRight = act.centerPane != null ? act.centerPane.getPaddingRight() : 0;
+        boolean was = act.editorCollapsed;
         act.editorCollapsed = collapsedEnd;
-        // Budgets depend on which panels are open.
-        act.rebudgetPanelWidths(act.editorPanel);
-        final float target = collapsedEnd ? editorClosedTranslation() : editorOpenTranslation();
-        act.editorSlideAnim = act.slidePanelTo(
-                act.editorPanel, target,
-                () -> {
-                    syncEditorResizeHandleVisibility();
-                    // Re-apply in case the explorer moved while we were sliding.
-                    if (!act.editorCollapsed && act.editorPanel != null
-                            && (act.editorSlideAnim == null || !act.editorSlideAnim.isRunning())) {
-                        act.editorPanel.setTranslationX(editorOpenTranslation());
-                    }
-                    positionEditorResizeHandle();
-                });
+        if (act.folderExplorer != null) act.folderExplorer.syncCurrent();
+        final View p = act.editorPanel;
+        p.animate().cancel();
+        if (!collapsedEnd) {
+            p.setTranslationX(editorOpenTranslation());
+            p.setVisibility(View.VISIBLE);
+            if (was) {
+                p.setAlpha(0f);
+                p.setTranslationY(act.dp(12));
+                p.animate().alpha(1f).translationY(0f)
+                        .setDuration(Motion.ENTER_MS)
+                        .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+                        .start();
+            } else {
+                p.setAlpha(1f);
+                p.setTranslationY(0f);
+            }
+        } else if (!was) {
+            p.animate().alpha(0f).translationY(act.dp(8))
+                    .setDuration(Motion.EXIT_MS)
+                    .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+                    .withEndAction(() -> {
+                        if (!act.editorCollapsed) return;
+                        p.setTranslationX(editorClosedTranslation());
+                        p.setTranslationY(0f);
+                        p.setAlpha(1f);
+                    })
+                    .start();
+        }
+        if (collapsedEnd) {
+            if (act.scriptEditorInput != null && act.scriptEditorInput.hasFocus()) {
+                act.scriptEditorInput.clearFocus();
+                act.hideSoftKeyboard();
+            }
+        }
         if (act.editorToggleButton != null) {
             act.applyIconSelected(act.editorToggleButton, !collapsedEnd);
         }
-        if (collapsedEnd) {
-            setEditorResizeHandleVisible(false);
-        } else {
-            syncEditorResizeHandleVisibility();
-        }
-        act.explorer.syncExplorerResizeHandleVisibility();
+        setEditorResizeHandleVisible(false);
+        act.syncFileToolbar(true);
         refreshEditorPanelBackground();
-        act.explorer.refreshExplorerPanelBackground();
         act.updateCenterPaneInsets();
         act.persistence.scheduleSave();
     }
@@ -1212,31 +1433,16 @@ final class CodeEditor {
         float progress = Math.abs(span) < 1f
                 ? (act.editorCollapsed ? 1f : 0f)
                 : (tx - open) / span;
-        boolean close;
         float fling = act.explorerOnLeft ? -velocityX : velocityX;
-        if (Math.abs(fling) > 800f) {
-            close = fling > 0f;
-        } else {
-            close = progress > 0.45f;
-        }
-        animateEditorSlide(close);
+        animateEditorSlide(act.panelSnapsClosed(progress, fling, act.editorCollapsed));
     }
 
+    /** A tool bar button, as the pen tools' (they sit in the same pill). */
     private ImageView editorIcon(int iconRes, String description, View.OnClickListener onClick) {
-        ImageView v = new ImageView(act);
-        v.setImageResource(iconRes);
-        v.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        v.setColorFilter(act.M3_ON_SURFACE_VARIANT);
-        v.setContentDescription(description);
-        v.setBackground(null);
-        if (Build.VERSION.SDK_INT >= 23) v.setForeground(null);
-        v.setPadding(act.dp(6), act.dp(6), act.dp(6), act.dp(6));
-        v.setClickable(true);
-        v.setFocusable(true);
+        ImageView v = act.iconBtn(iconRes, () -> {});
         v.setOnClickListener(onClick);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(act.dp(MainActivity.ICON_SIZE), act.dp(MainActivity.ICON_SIZE));
-        lp.gravity = Gravity.CENTER_VERTICAL;
-        v.setLayoutParams(lp);
+        v.setContentDescription(description);
+        v.setLayoutParams(act.iconLp());
         return v;
     }
 
@@ -1245,7 +1451,7 @@ final class CodeEditor {
         LinearLayout bar = new LinearLayout(act);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(0, act.dp(MainActivity.SPACE_MD), 0, 0);
+        bar.setPadding(act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_SM));
 
         findInput = editorField("Find");
         LinearLayout.LayoutParams findLp =
@@ -1387,13 +1593,102 @@ final class CodeEditor {
             return;
         }
         final String path = act.scriptEditorPath;
+        if (path.equals(editorClampedPath)) {
+            // Only the beginning is in the editor: saving it would cut the file short. The
+            // edits stay in the editor; the file stays whole.
+            act.saveHandler.removeCallbacks(editorAutoSaveRunnable);
+            if (announce || !path.equals(clampWarned)) {
+                clampWarned = path;
+                act.conversations.appendChat("warn", path + " is too long to edit here, so changes to it are not saved"
+                        + " (only its first " + MainActivity.MAX_EDITOR_BUFFER_CHARS + " characters are shown).");
+            }
+            if (after != null) after.run();
+            return;
+        }
         final String text = act.scriptEditorInput.getText() != null
                 ? act.scriptEditorInput.getText().toString() : "";
+        final String base = path.equals(editorBasePath) ? editorBaseText : null;
+        if (base == null) {
+            writeEditorFile(path, text, after, announce);
+            return;
+        }
+        // Still the file the editor read? If something else changed it meanwhile (sync brought
+        // another device's edit, the agent rewrote it), that version is kept beside this one.
+        act.workspace.readFile(path, new BridgeClient.Callback<BridgeClient.FileContent>() {
+            @Override
+            public void onSuccess(BridgeClient.FileContent disk) {
+                if (act.isDead()) return;
+                String now = disk != null && disk.text != null ? disk.text : "";
+                if (!now.equals(base) && !now.equals(text)) {
+                    keepOtherVersion(path, now);
+                }
+                writeEditorFile(path, text, after, announce);
+            }
+
+            @Override
+            public void onError(String message) {
+                if (act.isDead()) return;
+                // Gone or unreadable: nothing there to keep.
+                writeEditorFile(path, text, after, announce);
+            }
+        });
+    }
+
+    /** Saves the version found on disk under a conflict name, and says where it went. */
+    private void keepOtherVersion(String path, String other) {
+        String copy = conflictCopyName(path);
+        act.workspace.writeFile(copy, other, new BridgeClient.Callback<BridgeClient.FileContent>() {
+            @Override
+            public void onSuccess(BridgeClient.FileContent file) {
+                if (act.isDead()) return;
+                act.conversations.appendChat("warn", path + " was changed elsewhere while you edited it. "
+                        + "Your version is saved; the other one is kept as " + copy + ".");
+                act.refreshFileViews();
+            }
+
+            @Override
+            public void onError(String message) {
+                if (act.isDead()) return;
+                act.conversations.appendChat("warn", "could not keep the other version of " + path + ": " + message);
+            }
+        });
+    }
+
+    /** "name (conflict).ext", or (conflict 2), … when that is taken here. */
+    private String conflictCopyName(String path) {
+        int slash = path.lastIndexOf('/');
+        String dir = slash >= 0 ? path.substring(0, slash + 1) : "";
+        String name = slash >= 0 ? path.substring(slash + 1) : path;
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int n = 1; n < 1000; n++) {
+            String candidate = dir + stem + (n == 1 ? " (conflict)" : " (conflict " + n + ")") + ext;
+            try {
+                if (act.localWorkspace == null || act.workspace != act.localWorkspace
+                        || !act.localWorkspace.resolve(candidate).exists()) {
+                    return candidate;
+                }
+            } catch (Exception e) {
+                return candidate;
+            }
+        }
+        return dir + stem + " (conflict " + System.currentTimeMillis() + ")" + ext;
+    }
+
+    private void writeEditorFile(final String path, final String text, final Runnable after, boolean announce) {
         act.workspace.writeFile(path, text, new BridgeClient.Callback<BridgeClient.FileContent>() {
             @Override
             public void onSuccess(BridgeClient.FileContent file) {
                 if (act.isDead()) return;
-                if (path.equals(act.scriptEditorPath)) setEditorDirty(false);
+                editorBasePath = path;
+                editorBaseText = text;
+                if (path.equals(act.scriptEditorPath)) {
+                    String current = act.scriptEditorInput != null && act.scriptEditorInput.getText() != null
+                            ? act.scriptEditorInput.getText().toString() : "";
+                    // Typed on while the save was under way: still unsaved.
+                    setEditorDirty(!current.equals(text));
+                }
                 act.persistence.scheduleSave();
                 if (announce) act.conversations.appendChat("system", "saved " + path);
                 if (after != null) after.run();
@@ -1408,8 +1703,61 @@ final class CodeEditor {
         });
     }
 
+    /** A reload asked for while the editor was out of sight; done when it opens. */
+    private boolean editorVizStale;
+
+    // ---- The open visualization's controls, drawn natively ---------------------------------
+
+    private VizControls vizControls;
+
+    /** What the page (artifact.js) tells the app: its controls, and values it set itself. */
+    private final class VizBridge {
+        @android.webkit.JavascriptInterface
+        public void post(String json) {
+            act.runOnUiThread(() -> onVizMessage(json));
+        }
+    }
+
+    private void onVizMessage(String json) {
+        if (act.isDead() || vizControls == null || act.editorVizArtifact == null) return;
+        try {
+            JSONObject m = new JSONObject(json);
+            String type = m.optString("type");
+            if ("controls".equals(type)) {
+                org.json.JSONArray arr = m.optJSONArray("controls");
+                vizControls.setSpec(arr != null ? arr.toString() : "[]");
+            } else if ("value".equals(type)) {
+                vizControls.setValue(m.optString("id"), m.opt("value"));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    static String vizSetMessage(String id, Object value) {
+        try {
+            JSONObject m = new JSONObject();
+            m.put("type", "set");
+            m.put("id", id);
+            m.put("value", value);
+            return m.toString();
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    private void sendToViz(String json) {
+        if (editorVizWeb == null) return;
+        editorVizWeb.evaluateJavascript("window.Ink&&Ink._receive(" + JSONObject.quote(json) + ")", null);
+    }
+
     void reloadEditorViz() {
         if (act.editorVizArtifact == null || editorVizWeb == null) return;
+        // Every sync pass that changed files reloaded this page, panel open or not.
+        if (act.editorCollapsed || !editorVizWeb.isShown()) {
+            editorVizStale = true;
+            return;
+        }
+        editorVizStale = false;
         String url = act.artifactUrl(act.editorVizArtifact);
         editorVizWeb.loadUrl(url + (url.indexOf('?') >= 0 ? '&' : '?') + "t=" + System.currentTimeMillis());
     }
@@ -1473,7 +1821,14 @@ final class CodeEditor {
             public void onSuccess(BridgeClient.FileContent file) {
                 if (act.isDead()) return;
                 if (!path.equals(act.scriptEditorPath) || act.editorDirty || act.editorVizArtifact != null) return;
-                setEditorText(file.text != null ? file.text : "");
+                String fresh = file.text != null ? file.text : "";
+                editorBasePath = path;
+                editorBaseText = fresh;
+                String shown = act.scriptEditorInput != null && act.scriptEditorInput.getText() != null
+                        ? act.scriptEditorInput.getText().toString() : null;
+                if (fresh.equals(shown)) return;  // nothing new: keep the cursor where it is
+                editorClampedPath = fresh.length() > MainActivity.MAX_EDITOR_BUFFER_CHARS ? path : null;
+                setEditorText(clampEditorText(fresh));
                 setEditorDirty(false);
                 refreshEditorChrome();
             }

@@ -34,7 +34,7 @@ setting: [host/README.md](../host/README.md).
 Documents are **always stored on the device**. A connected computer keeps a **copy** of the
 workspace (so the agent and scripts can work on the same files); the app syncs the two in
 the background (live: within seconds; or switch **Live sync** off and tap **Sync now**). One computer
-at a time; **Settings → Remote** connects and disconnects. Without a computer the agent, scripts and
+at a time; **Settings → Computers** connects and disconnects. Without a computer the agent, scripts and
 dictation are unavailable and everything else works the same. Ink and chats sync with the documents;
 undo history stays on each device.
 

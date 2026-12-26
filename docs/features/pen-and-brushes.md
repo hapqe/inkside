@@ -14,6 +14,7 @@ Writing that feels natural, with a few fun extras.
 
 - Pen colours and three quick sizes.
 - Effect brushes: rainbow, glow, sparkle, calligraphy and spray.
+- One clipboard: handwriting you copy, a screenshot, or text and pictures copied in another app. Paste brings whatever you copied last, on the page as handwriting and in the chat or another app as a picture.
 - Stylus settings: palm rejection, snap, pen outline and pen buttons.
 - Pick any of 40+ colour themes, light or dark.
 

@@ -16,8 +16,10 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * The stopwatch tool's options panel: elapsed time, a tonal Reset button and a filled
- * Start / Pause / Resume button, sized to sit in the tool pill's option row.
+ * The stopwatch tool's options panel: elapsed time, a tonal Reset button, a filled
+ * Start / Pause / Resume button and the Auto switch (see {@link AutoTracker}), sized to
+ * sit in the tool pill's option row. With Auto on, the manual controls go away: the time
+ * shown is today's tracked time, next to what is being tracked.
  *
  * <p>The host calls {@link #pauseForLeaving()} from onPause so time spent outside the
  * app never counts.
@@ -36,6 +38,13 @@ final class StopwatchPanel extends LinearLayout {
     private final int buttonHeight;
     private final ImageView weekButton;
     private Runnable onWeek;
+    private final TextView autoStatus;
+    private final LinearLayout autoToggle;
+    private final TextView autoLabel;
+    private final Material3Switch autoSwitch;
+    private java.util.function.Consumer<Boolean> onAutoChanged;
+    private java.util.function.LongSupplier todayTrackedMs;
+    private AutoTracker auto;
 
     private long accumulatedMs;
     private long runningSinceMs = -1L;
@@ -45,6 +54,7 @@ final class StopwatchPanel extends LinearLayout {
     private int primaryContainer = 0xFF3F51B5;
     private int onPrimaryContainer = 0xFFE8EAF6;
     private int secondaryContainer = 0xFF47464F;
+    private int primary = 0xFFD0BCFF;
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -89,6 +99,13 @@ final class StopwatchPanel extends LinearLayout {
         slp.leftMargin = dp(8);
         addView(startButton, slp);
 
+        // With Auto on: what is being tracked right now, in place of the buttons.
+        autoStatus = new TextView(ctx);
+        autoStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        autoStatus.setSingleLine(true);
+        autoStatus.setVisibility(GONE);
+        addView(autoStatus, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+
         // The study schedule: what the stopwatch has recorded, week by week.
         weekButton = new ImageView(ctx);
         weekButton.setImageResource(R.drawable.ic_calendar);
@@ -104,6 +121,29 @@ final class StopwatchPanel extends LinearLayout {
         wlp.leftMargin = dp(8);
         addView(weekButton, wlp);
 
+        // Auto: the stopwatch follows the work on the open document by itself.
+        autoToggle = new LinearLayout(ctx);
+        autoToggle.setOrientation(HORIZONTAL);
+        autoToggle.setGravity(Gravity.CENTER_VERTICAL);
+        autoToggle.setPadding(dp(12), 0, dp(4), 0);
+        autoLabel = pillLabel(ctx, "Auto");
+        autoLabel.setPadding(0, 0, dp(8), 0);
+        autoToggle.addView(autoLabel);
+        autoSwitch = new Material3Switch(ctx);
+        autoSwitch.setContentDescription("Track time automatically");
+        autoSwitch.setOnCheckedChangeListener((v, on) -> {
+            if (onAutoChanged != null) onAutoChanged.accept(on);
+        });
+        autoToggle.addView(autoSwitch, new LayoutParams(dp(52), dp(32)));
+        // The label toggles too: the switch alone is a small target.
+        autoToggle.setOnClickListener(v -> {
+            autoSwitch.setChecked(!autoSwitch.isChecked(), true);
+            if (onAutoChanged != null) onAutoChanged.accept(autoSwitch.isChecked());
+        });
+        LayoutParams aulp = new LayoutParams(LayoutParams.WRAP_CONTENT, buttonHeightPx);
+        aulp.leftMargin = dp(12);
+        addView(autoToggle, aulp);
+
         render();
     }
 
@@ -115,8 +155,33 @@ final class StopwatchPanel extends LinearLayout {
         onWeek = r;
     }
 
-    void setColors(int onSurface, int primaryContainer, int onPrimaryContainer,
+    void setOnAutoChanged(java.util.function.Consumer<Boolean> r) {
+        onAutoChanged = r;
+    }
+
+    void setAutoTracker(AutoTracker tracker, java.util.function.LongSupplier todayMs) {
+        auto = tracker;
+        todayTrackedMs = todayMs;
+        render();
+    }
+
+    private boolean autoOn() {
+        return auto != null && auto.isEnabled();
+    }
+
+    /** Auto tracking switched on or off. */
+    void setAuto(boolean on) {
+        render();
+    }
+
+    /** What auto tracking saw the user doing changed. */
+    void refreshAutoStatus() {
+        renderAuto();
+    }
+
+    void setColors(int primary, int onSurface, int primaryContainer, int onPrimaryContainer,
                    int secondaryContainer) {
+        this.primary = primary;
         this.onSurface = onSurface;
         this.primaryContainer = primaryContainer;
         this.onPrimaryContainer = onPrimaryContainer;
@@ -150,6 +215,20 @@ final class StopwatchPanel extends LinearLayout {
     void pause() {
         if (!isRunning()) return;
         accumulatedMs += SystemClock.elapsedRealtime() - runningSinceMs;
+        runningSinceMs = -1L;
+        removeCallbacks(tick);
+        render();
+        changed();
+    }
+
+    /**
+     * Stops the clock as of {@code atElapsedRealtime}, which may lie in the past: auto
+     * tracking leaves out the idle minutes it waited through before stopping.
+     */
+    void pauseAt(long atElapsedRealtime) {
+        if (!isRunning()) return;
+        long end = Math.min(SystemClock.elapsedRealtime(), Math.max(runningSinceMs, atElapsedRealtime));
+        accumulatedMs += end - runningSinceMs;
         runningSinceMs = -1L;
         removeCallbacks(tick);
         render();
@@ -200,7 +279,7 @@ final class StopwatchPanel extends LinearLayout {
     }
 
     private void renderTime() {
-        long ms = elapsedMs();
+        long ms = autoOn() && todayTrackedMs != null ? todayTrackedMs.getAsLong() : elapsedMs();
         long h = ms / 3_600_000L;
         long m = (ms / 60_000L) % 60L;
         long s = (ms / 1000L) % 60L;
@@ -228,6 +307,34 @@ final class StopwatchPanel extends LinearLayout {
         startLabel.setTextColor(onPrimaryContainer);
         weekButton.setBackground(pillBg(secondaryContainer, onSurface));
         weekButton.setColorFilter(new PorterDuffColorFilter(onSurface, PorterDuff.Mode.SRC_IN));
+        renderAuto();
+    }
+
+    /** Auto on: only the time, what is being tracked and the switch. Off: the stopwatch. */
+    private void renderAuto() {
+        boolean on = autoOn();
+        int manual = on ? GONE : VISIBLE;
+        resetButton.setVisibility(manual);
+        startButton.setVisibility(manual);
+        weekButton.setVisibility(manual);
+        autoStatus.setVisibility(on ? VISIBLE : GONE);
+        if (on) {
+            String status = "Paused";
+            if (isRunning()) {
+                switch (auto.lastKind()) {
+                    case WRITING: status = "Writing"; break;
+                    case NAVIGATING: status = "Browsing"; break;
+                    case CHATTING: status = "Chatting"; break;
+                    case TYPING: status = "Typing"; break;
+                }
+            }
+            autoStatus.setText(status);
+            autoStatus.setTextColor(isRunning() ? primary : (onSurface & 0x00FFFFFF) | 0x99000000);
+        }
+        if (autoSwitch.isChecked() != on) autoSwitch.setChecked(on);
+        autoSwitch.applyColors(primary, primaryContainer, secondaryContainer, onSurface, onSurface);
+        autoLabel.setTextColor(onSurface);
+        autoToggle.setBackground(pillBg(0x00000000, onSurface));
     }
 
     private LinearLayout pillButton(Context ctx) {

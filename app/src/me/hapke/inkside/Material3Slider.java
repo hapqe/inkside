@@ -24,8 +24,8 @@ final class Material3Slider extends SeekBar {
     private final RectF rect = new RectF();
     private final float density;
 
-    private int colorActive = 0xFFBAC3FF;
-    private int colorInactive = 0xFF31303A;
+    private int colorActive = ThemeConfig.current().primary;
+    private int colorInactive = ThemeConfig.current().surfaceContainerHighest;
 
     /** Where the handle is drawn (0..1); glides toward the real progress. */
     private float shown = -1f;

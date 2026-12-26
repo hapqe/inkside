@@ -18,6 +18,7 @@ import android.graphics.drawable.LayerDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -25,6 +26,7 @@ import android.view.VelocityTracker;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.Window;
@@ -41,6 +43,8 @@ import android.webkit.WebView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -50,6 +54,16 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     // ---- capture them in method references and lambdas.
     final PenTools penTools = new PenTools(this);
     final TextTools textTools = new TextTools(this);
+    /** Intent action that brings up the assistant's chat (the assist gesture, the "Quick chat" shortcut). */
+    /** From the Quick chat popup's "Open in chat": that chat ({@link #EXTRA_CHAT_ID}) in the panel. */
+    static final String ACTION_OPEN_QUICK_CHAT = "me.hapke.inkside.action.OPEN_QUICK_CHAT";
+    static final String EXTRA_CHAT_ID = "me.hapke.inkside.CHAT_ID";
+    static final String EXTRA_DRAFT = "me.hapke.inkside.DRAFT";
+    /** Extra: open the assistant without starting to listen. */
+    static final String EXTRA_NO_VOICE = "me.hapke.inkside.assist.NO_VOICE";
+    /** The Quick chat popup's "Open in chat": the chat to open on resume, and its draft. */
+    private String quickChatToOpen;
+    private String quickChatDraft;
     final ChatView chatView = new ChatView(this);
     final Conversations conversations = new Conversations(this);
     final OverflowMenu overflowMenu = new OverflowMenu(this);
@@ -58,12 +72,16 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     final ZenMode zen = new ZenMode(this);
     final Presentation slideshow = new Presentation(this);
     final Favorites favorites = new Favorites(this);
+    final GestureActions gestureActions = new GestureActions(this);
     final ColorPanels colorPanels = new ColorPanels(this);
     final BridgeStatus bridgeStatus = new BridgeStatus(this);
     final CanvasDrops canvasDrops = new CanvasDrops(this);
     final CanvasAgent canvasAgent = new CanvasAgent(this);
     final PdfExport pdfExport = new PdfExport(this);
     final FileTransfers transfers = new FileTransfers(this);
+    final PhotoPicker photos = new PhotoPicker(this);
+    final Downloads downloads = new Downloads(this);
+    final PackageOpener packageOpener = new PackageOpener(this);
     final Documents documents = new Documents(this);
     final PageOrganizerDialog pageOrganizer = new PageOrganizerDialog(this);
     final PdfSearchDialog pdfSearch = new PdfSearchDialog(this);
@@ -75,11 +93,18 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     final Stickers stickers = new Stickers(this);
     final ArtifactOverlays artifacts = new ArtifactOverlays(this);
     final Dictation dictation = new Dictation(this);
+    /** Professor mode: the agent explains at the canvas, speaking, writing and pointing. */
+    final ProfessorMode professor = new ProfessorMode(this);
+    final Extensions extensions = new Extensions(this);
+    /** The Neo smartpen: documents printed for it, its writing put on their pages. */
+    final NeoPen neoPen = new NeoPen(this);
     final InstantChat instantChat = new InstantChat(this);
     final UndoScrubber undoScrubber = new UndoScrubber(this);
     final CanvasPaste canvasPaste = new CanvasPaste(this);
     final VizImages vizImages = new VizImages(this);
     final SessionPersistence persistence = new SessionPersistence(this);
+    /** Model + effort per chat and this device's default; set in onCreate (needs prefs). */
+    ModelChoice modelChoice;
     final RefreshRate refreshRate = new RefreshRate(this);
     final Computers computers = new Computers(this);
 
@@ -116,6 +141,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     ImageView chatAttachButton;
     /** Dictation: tap to record, tap again to transcribe on the Mac into the chat input. */
     ImageView chatMicButton;
+    /** Composer chip: this chat's model and effort; tap to change them. */
     /** Shown only while listening: throws the recording away untranscribed. */
     ImageView chatMicDiscardButton;
     /** Kept as a field so theme changes re-tint it like its neighbours. */
@@ -125,13 +151,18 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     /** Mic + spinner in the text style bar: dictation into a text box. */
     ImageView inlineMicButton;
     android.widget.ProgressBar inlineMicSpinner;
-    android.media.MediaRecorder voiceRecorder;
+    /** The running dictation's recording (this device's microphone or a lent one); null when idle. */
+    Dictation.Recording voiceRecorder;
     boolean voiceTranscribing = false;
     /** Live voice bars in the composer while dictating (same view as the instant chat). */
     VoiceWaveView chatVoiceWave;
+    /** Next to the mic: transcribe the last chat dictation that was stopped before its words came. */
+    ImageView chatMicRetryButton;
     /** Send was pressed mid-dictation: send once the transcript is in. */
     boolean sendAfterDictation;
     static final int REQ_RECORD_AUDIO = 4107;
+    /** Microphone access asked for lending this microphone (LentMic). */
+    static final int REQ_LEND_MIC = 4108;
     LinearLayout attachRow;
     HorizontalScrollView attachScroll;
     String openFile = null;
@@ -144,6 +175,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     ImageView projectsBackButton;
     static final String PREFS_NAME = "codingcanvas";
     final List<PendingAttachment> pendingAttachments = new ArrayList<>();
+    /** The last picture copied in the app (a screenshot or handwriting), offered to the chat. */
+    byte[] offeredClipImage;
+    String offeredClipName = "screenshot.png";
+    /** Set while the upload picker is open: "reference"/"goal" to attach what is uploaded to the chat. */
+    String pendingUploadRole;
     ImageView sendButton;
     ImageView stopButton;
     View chatComposerShell;
@@ -153,9 +189,6 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     ProgressBar chatRunBannerSpinner;
     final List<ChatSession> chats = new ArrayList<>();
     String activeChatId;
-    /** Providers the Mac's `claude-provider` switches between, and how to show them. */
-    static final String[] PROVIDER_NAMES = {"claude", "deepseek"};
-    static final String[] PROVIDER_LABELS = {"Claude", "DeepSeek"};
 
     /**
      * PDFs this app created. A blank PDF made from the library is written straight to
@@ -167,9 +200,13 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
 
     /** Documents opened in this workspace, most recent first. */
     final java.util.ArrayList<String> recentDocs = new java.util.ArrayList<>();
+    /** Files shared to Inkside from other apps (see {@link IntentInbox}). */
+    final ShareImport shareImport = new ShareImport(this);
+    /** The launcher's long-press menu: Quick chat and the last documents. */
+    final AppShortcuts shortcuts = new AppShortcuts(this);
     /** Document the saved session had open; startup reopens its project over the library. */
     String restoredDocumentPath = null;
-    static final int RECENT_DOCS_MAX = 8;
+    static final int RECENT_DOCS_MAX = 12;
     ImageView quickSwitchButton;
     /** Left-hand pill: leaving the document (library) and moving between documents. */
     LinearLayout navPill;
@@ -203,13 +240,35 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     boolean restoring = false;
     /** Serializes session writes so two saves cannot interleave on the same file. */
     final java.util.concurrent.ExecutorService saveExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "cc-save");
-                t.setDaemon(true);
-                return t;
-            });
+            Pools.create("cc-save", 1);
     final List<View> colorButtons = new ArrayList<>();
     ImageView pencilButton;
+    /** Top left: finger mode on or off ({@link CodeCanvasView#setFingerMode}). */
+    ImageView fingerModeButton;
+    /** Top left: search the PDFs. */
+    ImageView pdfSearchButton;
+    /** On a phone: the floating tools button and its tiles, instead of the top bar. */
+    PhoneToolMenu phoneToolMenu;
+
+    void setFingerMode(boolean on) {
+        if (canvas == null) return;
+        boolean was = canvas.isFingerMode();
+        canvas.setFingerMode(on);
+        syncFingerModeButton();
+        // No snackbar: the button's own highlight is the answer, and it always shows the state.
+        if (was != on) persistence.scheduleSave();
+    }
+
+    /**
+     * The finger mode button shows the canvas's real state. Anything that restyles the left
+     * pill's icons (a theme change, which also happens on coming back to the app when the
+     * theme follows the system) used to paint it "off" while finger mode stayed on, so it took
+     * two taps to turn off. Call after every such restyle.
+     */
+    void syncFingerModeButton() {
+        if (fingerModeButton != null) applyIconSelected(fingerModeButton, canvas != null && canvas.isFingerMode());
+        if (phoneToolMenu != null) phoneToolMenu.refreshIfOpen();
+    }
     ImageView highlighterButton;
     ImageView tapeButton;
     ImageView shapesButton;
@@ -254,10 +313,17 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     UndoScrubView undoScrub;
     FrameLayout undoScrubHost;
     ImageView openFileButton;
+    /** Opens the text or code file last open in the editor; hidden until there is one. */
+    ImageView lastFileButton;
+    /** The workspace path of that file. */
+    String lastEditorFile;
     ImageView settingsButton;
     ImageView chipInk;
     ImageView chipImg;
     private ImageView deleteSelButton;
+    /** Does the obvious thing with the selected handwriting ({@link InkMagic}). */
+    private ImageView magicSelButton;
+    InkMagic inkMagic;
     private ImageView copySelButton;
     private ImageView editSelButton;
     View pencilOptions;
@@ -267,6 +333,8 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     boolean toolOptionsExpanded;
     LinearLayout selectionActions;
     private GradientDrawable selectionActionsBg;
+    SyncConflictBar syncConflictBar;
+    SearchResultsBar searchResultsBar;
     private FrameLayout.LayoutParams selectionActionsLp;
     FrameLayout editorPanel;
     FrameLayout.LayoutParams editorPanelLp;
@@ -293,11 +361,12 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     InlineTextEditor inlineEditor;
     TextView fontCycleChip;
     FrameLayout chatPanel;
-    private LinearLayout chatDragHeader;
-    private TextView chatDragHeaderTitle;
+    /** The open chat's name at the top of the chat panel. */
+    TextView chatTitle;
     ImageView chatMoreFab;
     ImageView chatCanvasFab;
     ImageView chatNewFab;
+    ImageView chatCloseFab;
     LinearLayout chatTabsDrawer;
     boolean chatResizing = false;
     /** 0 = unknown, 1 = no h-scroll under finger, 2 = horizontally scrollable under finger. */
@@ -309,6 +378,22 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     boolean lassoSelected = false;
     boolean textSelected = false;
     // Compact spacing scale (dp): 2 / 4 / 6 / 8 / 12
+    /**
+     * Colours an indeterminate spinner. Tint alone is not enough: the DeviceDefault
+     * spinner on some ROMs ignores it and keeps the system accent, so the (own copy of
+     * the) drawable also gets a colour filter.
+     */
+    static void tintSpinner(android.widget.ProgressBar spinner, int color) {
+        if (spinner == null) return;
+        spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(color));
+        android.graphics.drawable.Drawable d = spinner.getIndeterminateDrawable();
+        if (d != null) {
+            d = d.mutate();
+            d.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
+            spinner.setIndeterminateDrawable(d);
+        }
+    }
+
     static final int SPACE_XS = 2;
     static final int SPACE_SM = 4;
     static final int SPACE_MD = 6;
@@ -339,7 +424,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     /** Inset around chat content; bottom and side must match so the composer sits evenly. */
     static final int CHAT_CONTENT_INSET = 6;
     /** Composer pill radius (~half of min height) + inset → concentric with the shell. */
-    static final int CHAT_COMPOSER_MIN_H = 48;
+    static final int CHAT_COMPOSER_MIN_H = 52;
     /**
      * Half the empty composer height — same idea as {@link #TOOL_PILL_RADIUS}. A radius
      * of 999 made multi-line drafts look like a circle/stadium instead of a rounded rect.
@@ -413,18 +498,19 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     int shapeBorder = 0xFF4C8DFF;
     float shapeBorderWidth = 3f;
 
-    // App chrome colors (mutable via options)
-    int M3_SURFACE = 0xFF13131A;
-    int M3_SURFACE_CONTAINER = 0xFF1C1B22;
-    int M3_SURFACE_CONTAINER_HIGH = 0xE626252E;
-    int M3_SURFACE_CONTAINER_HIGHEST = 0xFF31303A;
-    int M3_ON_SURFACE = 0xFFE6E1E9;
-    int M3_ON_SURFACE_VARIANT = 0xFFCAC4D0;
-    int M3_PRIMARY = 0xFFBAC3FF;
-    int M3_PRIMARY_CONTAINER = 0xFF3F51B5;
-    int M3_ON_PRIMARY_CONTAINER = 0xFFE8EAF6;
-    int M3_SECONDARY_CONTAINER = 0xFF47464F;
-    int M3_OUTLINE_VARIANT = 0xFF49454F;
+    // App chrome colours: the current theme's (ThemeConfig.current()), never placeholders.
+    // useThemeColors sets them from the saved theme before onCreate builds any view.
+    int M3_SURFACE = ThemeConfig.current().surface;
+    int M3_SURFACE_CONTAINER = ThemeConfig.current().surfaceContainer;
+    int M3_SURFACE_CONTAINER_HIGH = ThemeConfig.current().surfaceContainerHigh;
+    int M3_SURFACE_CONTAINER_HIGHEST = ThemeConfig.current().surfaceContainerHighest;
+    int M3_ON_SURFACE = ThemeConfig.current().onSurface;
+    int M3_ON_SURFACE_VARIANT = ThemeConfig.current().onSurfaceVariant;
+    int M3_PRIMARY = ThemeConfig.current().primary;
+    int M3_PRIMARY_CONTAINER = ThemeConfig.current().primaryContainer;
+    int M3_ON_PRIMARY_CONTAINER = ThemeConfig.current().onPrimaryContainer;
+    int M3_SECONDARY_CONTAINER = ThemeConfig.current().secondaryContainer;
+    int M3_OUTLINE_VARIANT = ThemeConfig.current().outlineVariant;
 
     FrameLayout rootLayout;
     View centerPane;
@@ -452,19 +538,24 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     private boolean penKeyAHeld;
     private boolean penKeyBHeld;
     static final int TOOL_SHADOW_PAD = 14;
+    /** Fixed space between the canvas's two top pills (nav pill, tool pill), side by side or merged. */
+    static final int TOP_PILL_GAP = SPACE_LG;
     static final int TOOL_SHADOW_TOP = 6;
     HorizontalScrollView toolScroll;
     private FrameLayout.LayoutParams toolScrollLp;
-    private LinearLayout toolPill;
+    LinearLayout toolPill;
     /** What toolScroll scrolls: the tool pill, and the nav pill too when the two do not fit side by side. */
     private LinearLayout scrollRow;
-    private FrameLayout toolFrame;
+    FrameLayout toolFrame;
     private FrameLayout.LayoutParams navFrameLp;
     private GradientDrawable toolPillBg;
-    String appThemeId = ThemeConfig.APP_THEMES[0].id;
+    String appThemeId = ThemeConfig.current().id;
     String codeStyleId = "material";
     boolean chatOnLeft = true;
     ImageView textToolButton;
+    ImageView textSettingsButton;
+    /** What a freshly drawn text box does: {@link TextTools#OPENS_KEYBOARD} and friends. */
+    int textBoxOpens = TextTools.OPENS_KEYBOARD;
     View textStyleFloatingBar;
     private GradientDrawable textStyleBarBg;
     LinearLayout textStyleInner;
@@ -481,6 +572,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Started by the assist gesture (cold): the assistant opens once the app is up.
+        if (savedInstanceState == null) noteAssistIntent(getIntent());
+        modelChoice = new ModelChoice(this);
+        modelChoice.migrateProfessorEffort();
+        canvasPaste.start();
         if (Build.VERSION.SDK_INT >= 33) {
             // Apps targeting Android 16 no longer get onBackPressed(): without this, back closed the app.
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -492,8 +588,37 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         // First: a crash anywhere after this point is kept and sent on the next launch.
         CrashReporter.install(this);
 
+        // The saved theme, before a single view exists: everything below is built in its
+        // colours. (It used to be applied only when the session was restored, after the UI was
+        // built in placeholder colours, and whatever applyAppTheme's list missed kept them.)
+        useThemeColors(ThemeConfig.loadSaved(this));
+
         aiEnabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_AI_FEATURES, true);
         studyLog = new StudyLog(this);
+        autoTracker = new AutoTracker(this);
+        screenshots = new Screenshots(this);
+        twoTaps = new TwoFingerTaps(android.view.ViewConfiguration.get(this).getScaledTouchSlop() * 1.5f,
+                new TwoFingerTaps.Host() {
+                    @Override
+                    public boolean ready() {
+                        return professor.isActive();
+                    }
+
+                    @Override
+                    public void tap() {
+                        professor.twoFingerTap();
+                    }
+
+                    @Override
+                    public void pending(boolean held) {
+                        professor.twoFingerPending(held);
+                    }
+
+                    @Override
+                    public void doubleTap() {
+                        professor.twoFingerDoubleTap();
+                    }
+                });
         // The workspace this run shows, and the computer behind it (if any). Applied
         // before anything can read a document or talk to a host.
         profile = Profiles.active(this);
@@ -509,6 +634,16 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         localWorkspace = new LocalWorkspace(Profiles.localWorkspaceRoot(this), new LocalPdf(this));
         workspace = localWorkspace;
         localWorkspace.seedIfEmpty();
+        // Quick chat (Dump mode, append, count) and Quick note write files without this screen:
+        // the explorer and an open file show them at once, as after a sync.
+        localWorkspace.onChangedOutside = () -> {
+            if (isDead()) return;
+            refreshFileViews();
+            codeEditor.refreshOpenFiles();
+        };
+        // The study week sums time by project, wherever in it the document lies.
+        final LocalWorkspace studyWs = localWorkspace;
+        StudyWeekView.setProjectResolver(studyWs::projectOfNow);
         learningMode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_LEARNING_MODE, false);
         bridge.setLearningMode(learningMode);
         bridge.setStudyLog(studyLog);
@@ -518,11 +653,19 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         chatsDir = new java.io.File(profileDir, "chats");
         stateStore = new AppStateStore(profileDir);
         docStore = new DocumentStateStore(profileDir);
+        // The big files the restore below needs are parsed meanwhile, off this thread.
+        if (stateStore.hasState()) {
+            ReadAhead.open();
+            docStore.readOpenDocumentAhead(stateStore.sessionFile(), CodeCanvasView::prepareImport);
+            stateStore.readChatsAhead();
+        }
         undoHistory = new UndoHistoryStore(profileDir);
         handwriting = new HandwritingIndex(profileDir);
         handwriting.setOnReady(documents::scheduleInkIndex);
         if (pairedHost != null) {
             remoteSync = new RemoteSync(localWorkspace, bridge, profileDir, docStore, chatsDir);
+            final RemoteSync pdfSource = remoteSync;
+            docStore.setPdfs(pdfSource::pdfOf);
             remoteSync.setLive(PairedHosts.liveSync(this));
             remoteSync.setListener(new RemoteSync.Listener() {
                 @Override
@@ -533,6 +676,18 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                 @Override
                 public void onSyncProgress(int done, int total, boolean busy) {
                     computers.onSyncProgress(done, total, busy);
+                }
+
+                @Override
+                public void onFilesMoved(java.util.Map<String, String> moves) {
+                    if (isDead() || canvasAgent == null || docStore == null) return;
+                    String open = canvas != null ? canvas.getDocumentPath() : null;
+                    for (java.util.Map.Entry<String, String> m : moves.entrySet()) {
+                        // Only what has something to carry: ink, a recents entry or the open page.
+                        String from = m.getKey();
+                        if (!docStore.has(from) && !recentDocs.contains(from) && !from.equals(open)) continue;
+                        canvasAgent.onWorkspacePathChanged(from, m.getValue());
+                    }
                 }
 
                 @Override
@@ -551,8 +706,8 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                         else if (p.startsWith(RemoteSync.STATE_PREFIX)) docGone.add(p.substring(RemoteSync.STATE_PREFIX.length()));
                     }
                     if (!docPulled.isEmpty() || !docGone.isEmpty()) {
-                        java.util.List<String> changed = docStore.reloadFromFiles(docPulled, docGone);
                         String open = canvas != null ? canvas.getDocumentPath() : null;
+                        java.util.List<String> changed = docStore.reloadFromFiles(docPulled, docGone, open);
                         if (open != null && changed.contains(open)) documents.reloadOpenInkFromStore();
                     }
                     if (!chatPulled.isEmpty() || !chatGone.isEmpty()) conversations.adoptChatFiles(chatPulled, chatGone);
@@ -564,6 +719,10 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                     refreshFileViews();
                     documents.reloadOpenPdfIfChanged();
                     artifacts.reloadArtifactOverlays();
+                    codeEditor.reloadEditorViz();
+                    // A file open in the editor that sync just brought shows as it now is
+                    // (unless it has unsaved edits: the save keeps both versions then).
+                    codeEditor.refreshOpenFiles();
                 }
             });
             remoteSync.start();
@@ -607,7 +766,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         rootLayout.setClipChildren(false);
         rootLayout.setClipToPadding(false);
         setContentView(rootLayout);
-        SketchStyle.watch(getWindow().getDecorView());
+        ThemeGuard.watch(getWindow().getDecorView());
         rootLayout.getViewTreeObserver().addOnGlobalLayoutListener(this::scheduleHoverSweep);
         // Every window that opens over the app (settings, menus, pickers, dialogs built
         // in-app) fades in with its card rising into place.
@@ -621,6 +780,13 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             public void onChildViewRemoved(View parent, View child) {}
         });
         KeyboardInsets.follow(rootLayout, this::onKeyboardOverlap);
+        // The status bar comes out with the keyboard (see ImeStatusBar); the app moves down
+        // under it, on its own surface colour, and back up when the keyboard goes.
+        imeStatusBar = ImeStatusBar.follow(getWindow(), (shown, top) -> {
+            if (rootLayout != null) rootLayout.setPadding(0, top, 0, 0);
+            if (!shown) hideSystemBars();
+        });
+        rootLayout.getViewTreeObserver().addOnPreDrawListener(this::settleOffscreenPanels);
         latexRenderer = new LatexRenderer(this);
         latexRenderer.init(rootLayout);
         refreshRate.startRefreshRateKeepalive();
@@ -648,7 +814,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             });
         });
         projects.ensureAllProjectsView();
+        long perfRestore = Perf.begin("create.restore");
         persistence.restoreSession();
+        computers.sayNotice();
+        ReadAhead.close();
+        Perf.end("create.restore", perfRestore, null);
         if (activeProjectPath != null && !activeProjectPath.isEmpty()) {
             lastProjectPath = activeProjectPath;
         }
@@ -661,7 +831,9 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         } else {
             projects.showAllProjects();
         }
+        extensions.start();
         if (computers.hasHost()) canvasAgent.startCanvasEvents();
+        extensions.register();
         // Set up before connecting by address existed: its documents are on a
         // computer this tablet has not been told about yet.
     }
@@ -728,17 +900,144 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         recreate();
     }
 
+    /** Side panels this class made INVISIBLE because they had slid entirely out of view. */
+    private final java.util.Set<View> panelsHiddenOffscreen =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+
+    /**
+     * Before each frame: the chat, explorer and editor close by sliding out of view, and used to
+     * stay VISIBLE there, so every frame (each frame of a scroll too) the render thread walked
+     * their whole trees, and the chat's WebView kept rendering as if on screen. Fully outside
+     * now: INVISIBLE. Any part back in view: VISIBLE again, this same frame (the draw is redone).
+     */
+    private boolean settleOffscreenPanels() {
+        boolean shown = settleOffscreen(chatPanel);
+        shown |= settleOffscreen(explorerPanel);
+        shown |= settleOffscreen(editorPanel);
+        return !shown;
+    }
+
+    /** A panel this class hid while out of view moves to {@code translationX}: back in view, show it. */
+    void revealPanel(View p, float translationX) {
+        if (p != null && p.getVisibility() == View.INVISIBLE && panelsHiddenOffscreen.contains(p)
+                && !outOfParent(p, translationX)) {
+            panelsHiddenOffscreen.remove(p);
+            p.setVisibility(View.VISIBLE);
+        }
+    }
+
+    /** Whether {@code p}, moved to {@code translationX}, lies entirely outside its parent. */
+    private static boolean outOfParent(View p, float translationX) {
+        if (!(p.getParent() instanceof View)) return false;
+        View parent = (View) p.getParent();
+        float left = p.getLeft() + translationX;
+        float top = p.getTop() + p.getTranslationY();
+        return left + p.getWidth() <= 0.5f || left >= parent.getWidth() - 0.5f
+                || top + p.getHeight() <= 0.5f || top >= parent.getHeight() - 0.5f;
+    }
+
+    /** True when {@code p} was just made visible again. */
+    private boolean settleOffscreen(View p) {
+        if (p == null || !(p.getParent() instanceof View)) return false;
+        int vis = p.getVisibility();
+        if (vis == View.VISIBLE) panelsHiddenOffscreen.remove(p);
+        if (vis == View.GONE || p.getWidth() <= 0 || p.getHeight() <= 0) return false;
+        boolean off = outOfParent(p, p.getTranslationX());
+        if (off && vis == View.VISIBLE) {
+            p.setVisibility(View.INVISIBLE);
+            panelsHiddenOffscreen.add(p);
+            return false;
+        }
+        if (!off && vis == View.INVISIBLE && panelsHiddenOffscreen.remove(p)) {
+            p.setVisibility(View.VISIBLE);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Test hook for performance runs over adb:
+     * {@code am start -n me.hapke.inkside/.MainActivity --es inkside.open <workspace path>}.
+     * Only opens a document of this workspace, so another app starting it gains nothing.
+     */
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        noteAssistIntent(intent);
+        // A notification of an extension that waits for a sign-in or a permission: Extensions reads it in onResume.
+        if (intent != null && (intent.hasExtra(SignInRequests.EXTRA) || intent.hasExtra(ExtensionPermissions.EXTRA))) setIntent(intent);
+        String open = intent == null ? null : intent.getStringExtra("inkside.open");
+        if (open != null && !open.isEmpty() && open.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")
+                && !open.contains("..") && documents != null) {
+            documents.openPdfDocument(open);
+        }
+        float zoom = intent == null ? 0f : intent.getFloatExtra("inkside.zoom", 0f);
+        if (zoom > 0f && canvas != null) canvas.debugZoom(zoom);
+        if (intent != null && intent.getBooleanExtra("inkside.mem", false) && canvas != null) {
+            android.util.Log.i("InksidePerf", "mem " + canvas.memReport()
+                    + " javaHeap=" + ((Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) >> 20)
+                    + "MB native=" + (android.os.Debug.getNativeHeapAllocatedSize() >> 20) + "MB");
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        professor.onAppResumed();
+        // A dictation stopped by leaving (or from before a restart) offers its retry button.
+        dictation.refreshRetry();
         hideSystemBars();
+        syncFingerModeButton();
         refreshRate.startRefreshRateKeepalive();
         conversations.syncChatRunState();
-        conversations.resumeRunningSessions();
+        conversations.resumeRunningSessions(true);
         canvasAgent.startCanvasEvents();
+        autoTracker.onResume();
         if (canvas != null) canvas.cancelFavoritesRadial();
         documents.reloadOpenPdfIfChanged();
         if (computers.hasHost()) bridgeStatus.startBridgeHealthWatch();
+        // Shared from another app or a launcher shortcut tapped while away (IntentInbox).
+        shareImport.importPending();
+        shortcuts.openPending();
+        // Chats made in the Quick chat popup become chats of the workspace.
+        final String openQuick = quickChatToOpen;
+        final String quickDraft = quickChatDraft;
+        quickChatToOpen = null;
+        quickChatDraft = null;
+        getWindow().getDecorView().post(() -> conversations.importQuickChats(openQuick, quickDraft));
+        shortcuts.scheduleUpdate();
+        // This device lends its microphone: lend again after a restart or an update.
+        LentMic.resumeIfWanted(this);
+        // An extension's sign-in that waits for the user (the chat's action goes on after it).
+        extensions.onResume();
+        // What the pen wrote on NeoPen printouts while the app was away.
+        neoPen.onResume();
+    }
+
+    /** The Quick chat popup's "Open in chat": its chat opens when the app is resumed. */
+    private void noteAssistIntent(android.content.Intent intent) {
+        if (intent == null || !ACTION_OPEN_QUICK_CHAT.equals(intent.getAction())) return;
+        // "" = no chat of its own (it was empty): the chat panel opens all the same.
+        String id = intent.getStringExtra(EXTRA_CHAT_ID);
+        quickChatToOpen = id != null ? id : "";
+        quickChatDraft = intent.getStringExtra(EXTRA_DRAFT);
+        // Handled once: a recreated activity must not open it again.
+        intent.setAction(android.content.Intent.ACTION_MAIN);
+    }
+
+    /**
+     * Split screen or a floating window: Inkside stays resumed while another app is the
+     * one in use, so onPause never comes. That counts as leaving for the study timer.
+     */
+    @Override
+    public void onTopResumedActivityChanged(boolean isTopResumedActivity) {
+        super.onTopResumedActivityChanged(isTopResumedActivity);
+        if (isTopResumedActivity) {
+            autoTracker.onResume();
+        } else {
+            autoTracker.onPause();
+            if (stopwatch != null) stopwatch.pauseForLeaving();
+        }
     }
 
     @Override
@@ -753,11 +1052,14 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
 
     @Override
     protected void onPause() {
+        extensions.onPause();
         refreshRate.stopRefreshRateKeepalive();
         bridgeStatus.stopBridgeHealthWatch();
         // Time spent outside the app does not count.
+        autoTracker.onPause();
         if (stopwatch != null) stopwatch.pauseForLeaving();
-        // Never keep the mic open in the background.
+        // Never keep the mic open in the background (Professor mode pauses and drops its question).
+        professor.onAppPaused();
         dictation.stopVoiceRecording(false);
         persistence.saveSessionNow(true);
         super.onPause();
@@ -766,7 +1068,22 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     @Override
     protected void onStop() {
         persistence.saveSessionNow(true);
+        // Whatever the big-file throttle held back goes now, after this save lands.
+        if (remoteSync != null) remoteSync.flushSoon();
         super.onStop();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // Since Android 14 only UI_HIDDEN and the background levels arrive; older
+        // versions also send RUNNING_* while in front. Either way: let go of caches;
+        // the scene backdrop itself only once we are out of sight and on the LRU list.
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            if (canvas != null) canvas.trimMemory(level >= TRIM_MEMORY_BACKGROUND);
+            if (level >= TRIM_MEMORY_BACKGROUND && docStore != null) docStore.pin(null);
+            PageOrganizerDialog.dropThumbs();
+        }
     }
 
     @Override
@@ -774,6 +1091,9 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         // Flush any pending debounced save before tearing down callbacks.
         saveHandler.removeCallbacks(saveRunnable);
         FavoritesStore.get(this).setOnAdded(null);
+        chatView.stopWatchingVoice();
+        extensions.destroy();
+        packageOpener.destroy();
         slideshow.stopPresentation(null);
         if (miniChat != null) {
             miniChat.destroy();
@@ -813,14 +1133,24 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         if (remoteSync != null) remoteSync.stop();
         if (localWorkspace != null) localWorkspace.shutdown();
         saveExecutor.shutdown();
+        canvasPaste.stop();
         super.onDestroy();
     }
+
+    /** Shows the status bar while the soft keyboard is up; null where that isn't needed. */
+    private ImeStatusBar imeStatusBar;
 
     /** Sticky immersive: hide status + nav bars; re-hide if the system shows them. */
     private void hideSystemBars() {
         Window window = getWindow();
         if (window == null) return;
         View decor = window.getDecorView();
+        if (imeStatusBar != null && imeStatusBar.isShown()) {
+            // The keyboard is up and the status bar is out on purpose: only the nav bar goes.
+            WindowInsetsController c = window.getInsetsController();
+            if (c != null) c.hide(WindowInsets.Type.navigationBars());
+            return;
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams lp = window.getAttributes();
@@ -855,8 +1185,9 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
         decor.setSystemUiVisibility(flags);
         decor.setOnSystemUiVisibilityChangeListener(visibility -> {
+            boolean statusOutForKeyboard = imeStatusBar != null && imeStatusBar.isShown();
             if ((visibility & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0
-                    || (visibility & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0) {
+                    || ((visibility & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0 && !statusOutForKeyboard)) {
                 decor.post(this::hideSystemBars);
             }
         });
@@ -881,6 +1212,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         // Panels leave the list when they are detached.
         for (View[] p : new java.util.ArrayList<>(keyboardPanels)) fitPanelAboveKeyboard(p[0], p[1]);
         if (miniChat != null) miniChat.setKeyboardOverlap(px);
+        professor.onKeyboardOverlap(px);
     }
 
     /** A centred panel card moves up and, when it must, gets shorter to clear the keyboard. */
@@ -888,7 +1220,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         overlay.setPadding(0, 0, 0, keyboardOverlapPx);
         Object base = card.getTag(R.id.panel_base_height);
         if (!(base instanceof Integer) || !(card.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
-        int room = rootLayout.getHeight() - keyboardOverlapPx - dp(SPACE_LG) * 2;
+        int room = rootLayout.getHeight() - rootLayout.getPaddingTop() - keyboardOverlapPx - dp(SPACE_LG) * 2;
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
         int h = keyboardOverlapPx > 0 ? Math.min((Integer) base, Math.max(dp(160), room)) : (Integer) base;
         if (lp.height != h) {
@@ -897,9 +1229,210 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         }
     }
 
+    // ---- An open file is the page: the tool bar shows its tools ------------------------------
+
+    /** What file mode hid in the tool bar, and how each was, to put back as it was. */
+    private final java.util.Map<View, Integer> fileModeHidden = new java.util.IdentityHashMap<>();
+    private boolean fileToolbarOn;
+    /** The page organizer's button in the left pill: pages mean nothing to an open file. */
+    ImageView pagesButton;
+
+    /**
+     * Puts {@code v} over the page but under the top bar, filling the screen: where an open file
+     * is shown, so the tool bar floats over it as over a document.
+     */
+    void placeUnderTopBar(View v, FrameLayout.LayoutParams lp) {
+        if (toolFrame == null || v == null) return;
+        View bar = navPill != null && navPill.getParent() == toolFrame ? navPill : toolScroll;
+        int barAt = bar != null ? toolFrame.indexOfChild(bar) : -1;
+        int at = toolFrame.indexOfChild(v);
+        if (v.getParent() == toolFrame && (barAt < 0 || at < barAt)) {
+            v.setLayoutParams(lp);
+            return;
+        }
+        if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
+        barAt = bar != null ? toolFrame.indexOfChild(bar) : -1;
+        if (barAt >= 0) toolFrame.addView(v, barAt, lp);
+        else toolFrame.addView(v, lp);
+    }
+
+    /** Where the top bar ends, from the top of the screen: an open file's content starts below. */
+    int topBarBottomPx() {
+        return statusBarHeight() + dp(SPACE_MD) + dp(TOOL_SHADOW_TOP) + dp(ICON_SIZE) + 2 * dp(SPACE_XS);
+    }
+
+    /**
+     * The next change to the top bar's buttons animates: the pills move and resize to their new
+     * places, buttons that stay slide there, new ones fade in, those that go fade out
+     * ({@link TopBarMorph}). Call it before showing or hiding the buttons.
+     */
+    void animateToolbarChange() {
+        if (barMorph != null) barMorph.begin();
+    }
+
+    /** Plays the top bar's changes; built with the bar. */
+    private TopBarMorph barMorph;
+
+    /**
+     * While a file is open the tool bar is the file's: a back chevron in the left pill, and in
+     * the tool pill the file's own tools (by kind: code, Markdown, visualization), the explorer,
+     * More, and the file's name on the right. The pen tools come back as they were on closing.
+     */
+    void syncFileToolbar(boolean animated) {
+        if (toolRowMain == null || navPill == null || codeEditor == null) return;
+        LinearLayout tools = codeEditor.fileTools();
+        TextView title = codeEditor.fileTitle();
+        if (tools == null || title == null) return;
+        if (tools.getParent() != toolRowMain) {
+            if (tools.getParent() instanceof ViewGroup) ((ViewGroup) tools.getParent()).removeView(tools);
+            tools.setVisibility(View.GONE);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.CENTER_VERTICAL;
+            toolRowMain.addView(tools, 0, lp);
+        }
+        if (barMorph != null) barMorph.expandChildrenOf(tools);
+        if (title.getParent() != toolRowMain) {
+            if (title.getParent() instanceof ViewGroup) ((ViewGroup) title.getParent()).removeView(title);
+            title.setVisibility(View.GONE);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.CENTER_VERTICAL;
+            toolRowMain.addView(title, lp);
+        }
+        boolean on = !editorCollapsed && editorPanel != null;
+        if (on == fileToolbarOn) return;
+        fileToolbarOn = on;
+        if (animated) animateToolbarChange();
+        int folderAt = openFileButton != null ? toolRowMain.indexOfChild(openFileButton) : -1;
+        View folderDivider = folderAt > 0 ? toolRowMain.getChildAt(folderAt - 1) : null;
+        if (on) {
+            fileModeHidden.clear();
+            // An option row caught opening or closing would come back at a frame's height.
+            penTools.settleToolOptionsRow();
+            for (int i = 0; i < toolRowMain.getChildCount(); i++) {
+                View c = toolRowMain.getChildAt(i);
+                if (c == tools || c == title || c == openFileButton || c == settingsButton || c == folderDivider) continue;
+                hideForFile(c);
+            }
+            // The left pill stays the document's: back to the library, the recent documents and
+            // search, as over a PDF. Only what is about pages and ink goes.
+            hideForFile(pagesButton);
+            hideForFile(fingerModeButton);
+            hideForFile(toolRowOptions);
+            tools.setVisibility(View.VISIBLE);
+            // A phone has no room for the name beside the tools; its More menu names the file.
+            title.setVisibility(compactScreen() ? View.GONE : View.VISIBLE);
+            refreshFileDivider();
+        } else {
+            tools.setVisibility(View.GONE);
+            title.setVisibility(View.GONE);
+            if (folderDivider != null) folderDivider.setVisibility(View.VISIBLE);
+            for (java.util.Map.Entry<View, Integer> e : fileModeHidden.entrySet()) {
+                e.getKey().setVisibility(e.getValue());
+            }
+            fileModeHidden.clear();
+        }
+        // The document on screen changed: whether there is somewhere else to switch to, too.
+        if (overflowMenu != null) overflowMenu.syncQuickSwitchButton();
+        updateToolPillPosition();
+    }
+
+    /** The tool bar is an open file's (its tools instead of the pen tools). */
+    boolean fileToolbarOn() {
+        return fileToolbarOn;
+    }
+
+    /**
+     * Before every frame while a file is open: nothing of the pen tools shows in its bar. Code
+     * that sets a pen tool's visibility directly (a tool picked with the pen's button, a theme
+     * change, the stopwatch) used to bring it back into the file's bar, which then grew taller,
+     * wider than the room (so it scrolled) and off-centre. Whatever came back is hidden again,
+     * and the visibility it was given is the one it gets when the file closes. False when
+     * something had to be hidden: that frame is skipped and drawn again as it should look.
+     */
+    private boolean keepFileToolbarClean() {
+        if (!fileToolbarOn || toolRowMain == null || codeEditor == null) return true;
+        boolean changed = false;
+        for (java.util.Map.Entry<View, Integer> e : fileModeHidden.entrySet()) {
+            View v = e.getKey();
+            if (v.getVisibility() != View.GONE) {
+                e.setValue(v.getVisibility());
+                v.setVisibility(View.GONE);
+                changed = true;
+            }
+        }
+        LinearLayout tools = codeEditor.fileTools();
+        TextView title = codeEditor.fileTitle();
+        int folderAt = openFileButton != null ? toolRowMain.indexOfChild(openFileButton) : -1;
+        View folderDivider = folderAt > 0 ? toolRowMain.getChildAt(folderAt - 1) : null;
+        for (int i = 0; i < toolRowMain.getChildCount(); i++) {
+            View c = toolRowMain.getChildAt(i);
+            if (c == tools || c == title || c == openFileButton || c == settingsButton || c == folderDivider) continue;
+            if (fileModeHidden.containsKey(c) || c.getVisibility() == View.GONE) continue;
+            hideForFile(c);
+            changed = true;
+        }
+        if (changed) toolScroll.post(this::updateToolPillPosition);
+        // Never two frames in a row: something that keeps showing a view every frame must not
+        // stop the screen from drawing at all.
+        boolean skip = changed && !fileBarSkippedLast;
+        fileBarSkippedLast = skip;
+        return !skip;
+    }
+
+    private boolean fileBarSkippedLast;
+
+    /** Sets a page tool's visibility; while a file is open it takes effect when the file closes. */
+    void setToolVisibility(View v, int vis) {
+        if (v == null) return;
+        if (fileModeHidden.containsKey(v)) fileModeHidden.put(v, vis);
+        else v.setVisibility(vis);
+    }
+
+    /** The divider after the file's tools only when it has any (a visualization has none). */
+    void refreshFileDivider() {
+        if (!fileToolbarOn || toolRowMain == null || openFileButton == null || codeEditor == null) return;
+        LinearLayout tools = codeEditor.fileTools();
+        int folderAt = toolRowMain.indexOfChild(openFileButton);
+        if (tools == null || folderAt <= 0) return;
+        boolean any = false;
+        for (int i = 0; i < tools.getChildCount(); i++) {
+            if (tools.getChildAt(i).getVisibility() == View.VISIBLE) any = true;
+        }
+        View divider = toolRowMain.getChildAt(folderAt - 1);
+        int vis = any ? View.VISIBLE : View.GONE;
+        if (divider.getVisibility() != vis) divider.setVisibility(vis);
+    }
+
+    private void hideForFile(View v) {
+        if (v == null) return;
+        fileModeHidden.put(v, v.getVisibility());
+        v.setVisibility(View.GONE);
+    }
+
     int statusBarHeight() {
-        // Bars are hidden in immersive mode — keep a tiny inset only.
-        return dp(SPACE_SM);
+        // Bars are hidden in immersive mode — keep a tiny inset only, but stay clear of a camera
+        // cutout (the window draws into it, LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES): the top
+        // bar sat right over a phone's punch-hole camera.
+        return dp(SPACE_SM) + cutoutInsets()[1];
+    }
+
+    /**
+     * The display cutout's safe insets (left, top, right, bottom) in px; zeros on a screen
+     * without one, or before the window is attached.
+     */
+    int[] cutoutInsets() {
+        int[] out = new int[4];
+        if (Build.VERSION.SDK_INT < 28 || getWindow() == null) return out;
+        WindowInsets wi = getWindow().getDecorView().getRootWindowInsets();
+        android.view.DisplayCutout c = wi != null ? wi.getDisplayCutout() : null;
+        if (c == null) return out;
+        out[0] = c.getSafeInsetLeft();
+        out[1] = c.getSafeInsetTop();
+        out[2] = c.getSafeInsetRight();
+        out[3] = c.getSafeInsetBottom();
+        return out;
     }
 
     private View buildCenter() {
@@ -963,6 +1496,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             }
 
             @Override
+            public void onUndoSwipe(int dir, boolean scrubbing) {
+                undoScrubber.undoSwipe(dir, scrubbing);
+            }
+
+            @Override
             public void onDocSwitchStart(float x, float y, boolean up) {
                 beginDocSwitch(x, y, up);
             }
@@ -975,6 +1513,32 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             @Override
             public void onDocSwitchEnd() {
                 endDocSwitch();
+            }
+
+            @Override
+            public void onDocSwipe() {
+                swipeToLastDocument();
+            }
+
+            @Override
+            public void onClipboardGesture(boolean done, boolean cut) {
+                if (done && cut) persistence.scheduleSave();
+            }
+
+            @Override
+            public void onPasteGesture(float wx, float wy) {
+                // Whatever was copied last — handwriting, a screenshot, text from another app.
+                if (canvasPaste.pasteAt(wx, wy)) persistence.scheduleSave();
+            }
+
+            @Override
+            public void onFourFingerAction(String action) {
+                gestureActions.run(action);
+            }
+
+            @Override
+            public void onCanvasCopied() {
+                canvasPaste.publishCanvasCopy();
             }
 
             @Override
@@ -1051,8 +1615,16 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             }
 
             @Override
+            public boolean onSelectionShaken() {
+                if (inkMagic == null || !inkMagic.available()) return false;
+                inkMagic.run();
+                return true;
+            }
+
+            @Override
             public void onTextFieldRectCreated() {
                 penTools.restoreToolAfterText(false);
+                textTools.onTextBoxDrawn();
             }
 
             @Override
@@ -1104,8 +1676,20 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         frame.addView(pdfTextSelection, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // After a search: previous and next result. Below the conflict card, which needs an answer.
+        searchResultsBar = new SearchResultsBar(this);
+        frame.addView(searchResultsBar.view(), searchResultsBar.layoutParams());
+
+        // Professor mode: its control pill, the professor (drag it, hold it for its menu), its typing field.
+        professor.attach(frame);
+
+        // Pages both devices changed: the choice between the two versions.
+        syncConflictBar = new SyncConflictBar(this);
+        frame.addView(syncConflictBar.view(), syncConflictBar.layoutParams());
+        canvas.onSyncConflictsChanged = syncConflictBar::update;
+
         // Floating tool bar overlay.
-        toolScroll = new HorizontalScrollView(this);
+        toolScroll = new ToolScroll(this);
         toolScroll.setHorizontalScrollBarEnabled(false);
         toolScroll.setFillViewport(false);
         // Room around the pills for their shadows: a scroll view clips what it draws to its own
@@ -1166,10 +1750,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         projectsBackButton.setContentDescription("All Projects");
         quickSwitchButton = iconBtn(R.drawable.ic_menu, overflowMenu::showRecentDocsMenu);
         quickSwitchButton.setContentDescription("Recent documents");
-        ImageView pagesButton = iconBtn(R.drawable.ic_pages, pageOrganizer::showPageOrganizer);
+        pagesButton = iconBtn(R.drawable.ic_pages, pageOrganizer::showPageOrganizer);
         pagesButton.setContentDescription("Pages: reorder, duplicate, insert, delete");
         ImageView searchButton = iconBtn(R.drawable.ic_search, pdfSearch::showPdfSearch);
         searchButton.setContentDescription("Search PDFs");
+        pdfSearchButton = searchButton;
 
         navPill = new LinearLayout(this);
         navPill.setOrientation(LinearLayout.HORIZONTAL);
@@ -1185,7 +1770,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         navPill.addView(projectsBackButton, iconLp());
         navPill.addView(quickSwitchButton, iconLp());
         navPill.addView(pagesButton, iconLp());
-        navPill.addView(searchButton, iconLpLast());
+        navPill.addView(searchButton, iconLp());
+        fingerModeButton = iconBtn(R.drawable.ic_touch, () -> setFingerMode(canvas != null && !canvas.isFingerMode()));
+        fingerModeButton.setContentDescription("Finger mode: write with one finger, scroll with two");
+        navPill.addView(fingerModeButton, iconLpLast());
+        applyIconSelected(fingerModeButton, canvas != null && canvas.isFingerMode());
         FrameLayout.LayoutParams navLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         navLp.gravity = Gravity.TOP | Gravity.START;
@@ -1209,6 +1798,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         mainRow.addView(toolDivider());
 
         pencilButton = iconBtn(R.drawable.ic_pencil, penTools::selectPen);
+        pencilButton.setContentDescription("Pen");
         favorites.bindFavoriteLongPress(pencilButton, FavoritesStore.TOOL_PENCIL);
         highlighterButton = iconBtn(R.drawable.ic_highlighter, penTools::selectHighlighter);
         highlighterButton.setContentDescription("Highlighter");
@@ -1219,8 +1809,10 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         stickersButton = iconBtn(R.drawable.ic_sticker, this::toggleStickersPanel);
         stickersButton.setContentDescription("Stickers: drag one onto the page");
         eraserButton = iconBtn(R.drawable.ic_eraser, penTools::selectEraser);
+        eraserButton.setContentDescription("Eraser");
         favorites.bindFavoriteLongPress(eraserButton, FavoritesStore.TOOL_ERASER);
         lassoButton = iconBtn(R.drawable.ic_lasso, penTools::selectLasso);
+        lassoButton.setContentDescription("Lasso");
         favorites.bindFavoriteLongPress(lassoButton, FavoritesStore.TOOL_LASSO);
         textToolButton = iconBtn(R.drawable.ic_text, penTools::selectText);
         textToolButton.setContentDescription("Text — drag a rectangle on canvas");
@@ -1244,6 +1836,17 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         stopwatchButton = iconBtn(R.drawable.ic_timer, this::toggleStopwatchPanel);
         stopwatchButton.setContentDescription("Stopwatch");
         mainRow.addView(stopwatchButton, iconLp());
+        // Professor mode, one tap away (start / end), with the AI features on.
+        if (aiEnabled) {
+            professorButton = iconBtn(R.drawable.ic_professor, () -> {
+                if (professor.isActive()) professor.end();
+                else professor.start(); // says itself why not, when it can't
+            });
+            professorButton.setContentDescription("Professor mode");
+            mainRow.addView(professorButton, iconLp());
+            // Restyles of the bar paint it idle; it shows whether the mode is on after each.
+            ThemeGuard.bind(professorButton, t -> professorButton.post(this::syncProfessorButton));
+        }
 
         // Pencil-only: color swatches + thickness.
         LinearLayout pencilOpts = new LinearLayout(this);
@@ -1388,6 +1991,8 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         stopwatch = new StopwatchPanel(this, dp(ICON_SIZE));
         stopwatch.setOnChanged(this::onStopwatchChanged);
         stopwatch.setOnWeek(() -> new StudyWeekDialog(this).show());
+        stopwatch.setAutoTracker(autoTracker, studyLog::todayMs);
+        stopwatch.setOnAutoChanged(this::setAutoTracking);
         stopwatch.setVisibility(View.GONE);
         LinearLayout.LayoutParams stopwatchLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1403,6 +2008,8 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         openFileButton.setContentDescription("File explorer");
         favorites.bindFavoriteLongPress(openFileButton, FavoritesStore.TOOL_FOLDER);
         mainRow.addView(openFileButton, iconLp());
+        // No "last file" (code) button: an open file is a document like a PDF, and the recent
+        // documents (the quick switcher in the left pill) reopen it.
         // No editor-toggle button: the explorer opens files, which is the only way
         // anyone actually reached the editor. Every use of the field is null-guarded.
         settingsButton = iconBtn(R.drawable.ic_more, overflowMenu::showOverflowMenu);
@@ -1422,9 +2029,25 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         toolScrollLp.gravity = Gravity.TOP | Gravity.START;
         toolScrollLp.topMargin = statusBarHeight() + dp(SPACE_MD);
         frame.addView(toolScroll, toolScrollLp);
+        // Buttons sliding to new places while the bar changes over may be outside their row
+        // for a moment; the pills themselves clip.
+        scrollRow.setClipChildren(false);
+        barMorph = new TopBarMorph(frame, toolScroll, scrollRow, pill, navPill, this::updateToolPillPosition);
+        barMorph.expandChildrenOf(mainRow);
         frame.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateToolPillPosition());
         pill.addOnLayoutChangeListener(pillResized);
+        // A phone: a floating button at the bottom right opens every tool as tiles.
+        phoneToolMenu = new PhoneToolMenu(this);
+        phoneToolMenu.attach(frame);
         toolScroll.post(this::updateToolPillPosition);
+        // A file restored open before the bar existed: the bar is the file's from the start.
+        toolScroll.post(() -> syncFileToolbar(false));
+        // Before every frame: the two top pills keep their gap whatever moved them.
+        frame.getViewTreeObserver().addOnPreDrawListener(() -> {
+            boolean clean = keepFileToolbarClean();
+            keepTopPillGap();
+            return clean;
+        });
 
         // Floating selection actions — anchored above lasso / selection.
         selectionActions = new LinearLayout(this);
@@ -1457,6 +2080,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         deleteSelButton = iconBtn(R.drawable.ic_delete, () -> {
             if (canvas != null) canvas.deleteSelection();
         });
+        applyIconDestructive(deleteSelButton);
+        inkMagic = new InkMagic(this);
+        magicSelButton = iconBtn(R.drawable.ic_magic, inkMagic::run);
+        magicSelButton.setContentDescription("Magic: work out what the circled handwriting asks for");
+        selectionActions.addView(magicSelButton, iconLp());
         selectionActions.addView(editSelButton, iconLp());
         selectionActions.addView(addToChatButton, iconLp());
         selectionActions.addView(cutSelButton, iconLp());
@@ -1570,13 +2198,18 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         // Dictate into the text box (transcribed on the Mac, like the chat's mic).
         inlineMicButton = iconBtn(R.drawable.ic_mic, dictation::toggleTextBoxDictation);
         inlineMicButton.setContentDescription("Dictate into this text box");
+        // Long press: which microphone records (this device's, or one the phone lends).
+        inlineMicButton.setOnLongClickListener(v -> {
+            dictation.showMicMenu(v);
+            return true;
+        });
         if (!aiEnabled) inlineMicButton.setVisibility(View.GONE);
         LinearLayout.LayoutParams imLp = new LinearLayout.LayoutParams(dp(32), dp(32));
         imLp.gravity = Gravity.CENTER_VERTICAL;
         textStyleInner.addView(inlineMicButton, imLp);
         inlineMicSpinner = new android.widget.ProgressBar(this);
         inlineMicSpinner.setIndeterminate(true);
-        inlineMicSpinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(M3_PRIMARY));
+        tintSpinner(inlineMicSpinner, M3_PRIMARY);
         inlineMicSpinner.setPadding(dp(6), dp(6), dp(6), dp(6));
         inlineMicSpinner.setVisibility(View.GONE);
         textStyleInner.addView(inlineMicSpinner, new LinearLayout.LayoutParams(dp(32), dp(32)));
@@ -1603,6 +2236,26 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         return frame;
+    }
+
+    /** A file just opened in the editor: the last-file button now brings it back. */
+    void rememberLastEditorFile(String path) {
+        if (path == null || path.isEmpty()) return;
+        lastEditorFile = path;
+        refreshLastFileButton();
+    }
+
+    void refreshLastFileButton() {
+        if (lastFileButton == null) return;
+        boolean has = lastEditorFile != null && !lastEditorFile.isEmpty();
+        int vis = has ? View.VISIBLE : View.GONE;
+        // A file is open: the button is put away until it closes; it comes back like this.
+        if (fileModeHidden.containsKey(lastFileButton)) fileModeHidden.put(lastFileButton, vis);
+        else lastFileButton.setVisibility(vis);
+        if (has) {
+            String name = lastEditorFile.substring(lastEditorFile.lastIndexOf('/') + 1);
+            lastFileButton.setContentDescription("Open " + name + " (last file)");
+        }
     }
 
     void refreshSelectionActions(boolean hasSelection) {
@@ -1635,6 +2288,9 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         }
         if (addToChatButton != null) {
             addToChatButton.setVisibility(canRegion && aiEnabled ? View.VISIBLE : View.GONE);
+        }
+        if (magicSelButton != null) {
+            magicSelButton.setVisibility(hasSelection && inkMagic.available() ? View.VISIBLE : View.GONE);
         }
         if (editSelButton != null) {
             boolean canEdit = styleTf != null && (canvas == null || !canvas.isEditingTextField());
@@ -1738,7 +2394,17 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         int minY = statusBarHeight() + dp(SPACE_SM);
         int canvasW = canvas.getWidth();
         int refW = Math.max(bw, 1);
-        int maxX = Math.max(0, canvasW - refW - dp(SPACE_SM));
+        // The chat, explorer and editor are drawn over the canvas and over this bar: keep it
+        // in the part of the canvas they leave free, so it is never hidden behind one.
+        int[] cover = panelCover();
+        int freeL = cover[0] + dp(SPACE_SM);
+        int freeR = canvasW - cover[1] - dp(SPACE_SM);
+        if (freeR - freeL < Math.max(refW, dp(120))) {
+            // Hardly any canvas left (a phone with the chat open): the whole width it is.
+            freeL = dp(SPACE_SM);
+            freeR = canvasW - dp(SPACE_SM);
+        }
+        int maxX = Math.max(freeL, freeR - refW);
 
         int textStyleH = 0;
         int textStyleW = 0;
@@ -1761,19 +2427,19 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         int preferRight = Math.round(anchor[0] + clear);
         int preferLeft = Math.round(anchor[0] - clear - Math.max(bw, textStyleW));
         int x;
-        if (preferRight <= maxX) {
+        if (preferRight >= freeL && preferRight <= maxX) {
             x = preferRight;
-        } else if (preferLeft >= dp(SPACE_SM)) {
+        } else if (preferLeft >= freeL && preferLeft <= maxX) {
             x = preferLeft;
         } else {
-            x = Math.max(dp(SPACE_SM), Math.min(Math.round(anchor[0] - refW * 0.5f), maxX));
+            x = Math.max(freeL, Math.min(Math.round(anchor[0] - refW * 0.5f), maxX));
         }
 
         if (showTextStyle && textStyleBarLp != null) {
             int textX = showActions
                     ? x + (bw - textStyleW) / 2
                     : Math.round(anchor[0] - textStyleW / 2f);
-            textX = Math.max(dp(SPACE_SM), Math.min(textX, Math.max(0, canvasW - textStyleW - dp(SPACE_SM))));
+            textX = Math.max(freeL, Math.min(textX, Math.max(freeL, freeR - textStyleW)));
             textStyleBarLp.leftMargin = textX;
             textStyleBarLp.topMargin = y;
             textStyleFloatingBar.setLayoutParams(textStyleBarLp);
@@ -1782,7 +2448,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         }
 
         if (showActions) {
-            selectionActionsLp.leftMargin = Math.max(dp(SPACE_SM), Math.min(x, maxX));
+            selectionActionsLp.leftMargin = Math.max(freeL, Math.min(x, maxX));
             selectionActionsLp.topMargin = y;
             selectionActions.setLayoutParams(selectionActionsLp);
             selectionActions.bringToFront();
@@ -1807,6 +2473,66 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         chatWebTouchScrollXState = canScrollX ? 2 : 1;
     }
 
+    @Override
+    public void retryFailedSend() {
+        // Called on the web view's JS thread.
+        runOnUiThread(() -> {
+            if (!isDead()) conversations.retryFailedSend();
+        });
+    }
+
+    @Override
+    public void showMessageMenu(int after, float x, float y) {
+        // Called on the web view's JS thread.
+        runOnUiThread(() -> {
+            if (!isDead()) conversations.showMessageMenu(after, x, y);
+        });
+    }
+
+    @Override
+    public void showReadMenu(String webId, String who, int after, float x, float y) {
+        // Called on the web view's JS thread.
+        runOnUiThread(() -> {
+            if (!isDead()) conversations.showReadMenu(webId, who, after, x, y);
+        });
+    }
+
+    @Override
+    public void replyAction(String webId, String action, int after) {
+        runOnUiThread(() -> {
+            if (!isDead()) conversations.replyAction(action, after);
+        });
+    }
+
+    @Override
+    public void copyText(String text) {
+        runOnUiThread(() -> {
+            if (!isDead()) conversations.copyText(text);
+        });
+    }
+
+    @Override
+    public void fillComposer(String text) {
+        runOnUiThread(() -> {
+            if (!isDead()) chatView.fillComposer(text);
+        });
+    }
+
+    @Override
+    public void sendEditedMessage(int after, String text) {
+        runOnUiThread(() -> {
+            if (!isDead()) conversations.sendEditedMessage(after, text);
+        });
+    }
+
+    /** A message is open for editing in its bubble in the main chat: back closes that edit first. */
+    volatile boolean chatMessageEditing;
+
+    @Override
+    public void inlineEditChanged(boolean open) {
+        chatMessageEditing = open;
+    }
+
     /** Width the open panels may take together; the rest stays canvas. */
     private int panelBudget() {
         return getResources().getDisplayMetrics().widthPixels - dp(MIN_FREE_CANVAS_W);
@@ -1816,7 +2542,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         int used = 0;
         if (!chatCollapsed) used += chatView.chatPanelWidth();
         if (!explorerCollapsed) used += explorer.explorerPanelWidth();
-        if (!editorCollapsed) used += codeEditor.editorPanelWidth();
+        // The editor covers the whole screen, so it takes nothing from the others.
         return used;
     }
 
@@ -1910,16 +2636,15 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     }
 
 
-    void applyAppTheme(ThemeConfig.AppTheme theme) {
-        if (theme == null) theme = ThemeConfig.APP_THEMES[0];
+    /**
+     * Makes {@code theme} the one every colour comes from — {@link ThemeConfig#current()}, the
+     * M3_* fields, {@link M3Dialog}'s palette, {@link SketchStyle} — without touching any view.
+     */
+    private void useThemeColors(ThemeConfig.AppTheme theme) {
+        ThemeConfig.setCurrent(theme);
+        theme = ThemeConfig.current();
         appThemeId = theme.id;
         SketchStyle.setTheme(theme);
-        if (rootLayout != null) SketchStyle.shadowTree(getWindow().getDecorView());
-        try {
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit().putString("appThemeId", appThemeId).apply();
-        } catch (Exception ignored) {
-        }
         M3_SURFACE = theme.surface;
         M3_SURFACE_CONTAINER = theme.surfaceContainer;
         M3_SURFACE_CONTAINER_HIGH = theme.surfaceContainerHigh;
@@ -1934,8 +2659,23 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         M3Dialog.setPalette(M3_SURFACE_CONTAINER_HIGH, M3_ON_SURFACE, M3_ON_SURFACE_VARIANT,
                 M3_PRIMARY, M3_PRIMARY_CONTAINER, M3_ON_PRIMARY_CONTAINER,
                 M3_SURFACE_CONTAINER_HIGHEST, M3_OUTLINE_VARIANT);
+    }
+
+    void applyAppTheme(ThemeConfig.AppTheme theme) {
+        useThemeColors(theme);
+        theme = ThemeConfig.current();
+        try {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit().putString("appThemeId", appThemeId).apply();
+        } catch (Exception ignored) {
+        }
+        // Every watched window first (platform parts, ThemeGuard.bind-ings, soft shadows);
+        // the hand-kept list below then restyles what predates the guard.
+        ThemeGuard.themeChanged(theme);
 
         if (rootLayout != null) rootLayout.setBackgroundColor(M3_SURFACE);
+        // Nothing white behind the views, and status-bar icons that read on the surface.
+        ImeStatusBar.applyTheme(getWindow(), M3_SURFACE, theme.light);
         if (centerPane != null) centerPane.setBackgroundColor(M3_SURFACE);
         if (navPillBg != null) {
             navPillBg.setColor(M3_SURFACE_CONTAINER_HIGH | 0xFF000000);
@@ -1953,6 +2693,8 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                 SketchStyle.elevate(toolPill, 4);
             }
         }
+        if (syncConflictBar != null) syncConflictBar.applyTheme();
+        if (searchResultsBar != null) searchResultsBar.applyTheme();
         if (selectionActionsBg != null) {
             selectionActionsBg.setColor(M3_SURFACE_CONTAINER_HIGHEST);
             selectionActionsBg.setCornerRadius(dp(999));
@@ -1971,17 +2713,13 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         if (chatResizeHandle != null) chatView.refreshChatHandleLook();
         refreshSidePanelHandleLook(editorResizeHandle, editorResizeGrip);
         refreshSidePanelHandleLook(explorerResizeHandle, explorerResizeGrip);
-        if (chatTabsDrawer != null) chatTabsDrawer.setBackgroundColor(M3_SURFACE_CONTAINER_HIGHEST);
+        if (chatTabsDrawer != null) chatTabsDrawer.setBackgroundColor(M3_SURFACE_CONTAINER | 0xFF000000);
         if (chatTabsDrawerTitle != null) chatTabsDrawerTitle.setTextColor(M3_ON_SURFACE);
-        if (chatDragHeaderTitle != null) chatDragHeaderTitle.setTextColor(M3_ON_SURFACE);
-        if (chatNewFab != null) {
-            applyIconSelected(chatNewFab, true);
-            chatView.styleChatHeaderFabShadow(chatNewFab);
-        }
-        if (chatMoreFab != null) {
-            applyIconSelected(chatMoreFab, true);
-            chatView.styleChatHeaderFabShadow(chatMoreFab);
-        }
+        if (chatView != null) chatView.styleChatSearch();
+        chatView.styleChatTitle();
+        chatView.styleChatHeaderButton(chatNewFab);
+        chatView.styleChatHeaderButton(chatCloseFab);
+        chatView.styleChatHeaderButton(chatMoreFab);
         if (chatCanvasFab != null) {
             applyIconSelected(chatCanvasFab, true);
             SketchStyle.elevate(chatCanvasFab, 12, ChatView.CHAT_FAB_SHADOW_DP);
@@ -2002,6 +2740,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         projects.applyAllProjectsTheme();
         applyStopwatchTheme();
         instantChat.applyMiniChatTheme();
+        saveHandler.post(this::refreshArtifactTheme);
         if (canvas != null) {
             canvas.applyFavoritesRadialColors(
                     M3_SURFACE, M3_SURFACE_CONTAINER_HIGHEST, M3_PRIMARY,
@@ -2075,8 +2814,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         conversations.refreshChatTabs();
         chatView.applyChatWebTheme(theme);
         if (sendButton != null) {
-            applyIconSelected(sendButton, true);
-            SketchStyle.outline(sendButton, 2);
+            chatView.repaintSend();
         }
         if (stopButton != null) {
             applyIconSelected(stopButton, true);
@@ -2095,9 +2833,10 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         retintIdleIcons(navPill);
         retintIdleIcons(selectionActions);
         if (editSelButton != null) applyIconSelected(editSelButton, false);
-        if (deleteSelButton != null) applyIconSelected(deleteSelButton, false);
+        if (deleteSelButton != null) applyIconDestructive(deleteSelButton);
         if (openFileButton != null) applyIconSelected(openFileButton, !explorerCollapsed);
         if (editorToggleButton != null) applyIconSelected(editorToggleButton, !editorCollapsed);
+        if (lastFileButton != null) applyIconSelected(lastFileButton, false);
         if (settingsButton != null) applyIconSelected(settingsButton, false);
         // Walk the left pill rather than naming its buttons: this list is where an
         // icon gets forgotten, and the recents button was — it kept the placeholder
@@ -2108,6 +2847,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                 if (child instanceof ImageView) applyIconSelected((ImageView) child, false);
             }
         }
+        syncFingerModeButton();
         penTools.stylePenSettingsButton();
         penTools.styleToolExpandButton();
     }
@@ -2132,7 +2872,21 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     StopwatchPanel stopwatch;
     /** When the stopwatch ran, for the study schedule. */
     StudyLog studyLog;
-    private ImageView stopwatchButton;
+    /** Runs the stopwatch by itself while a document is being worked on. */
+    AutoTracker autoTracker;
+    Screenshots screenshots;
+    /** Two fingers tapped on the page while Professor mode is on: pause / go on, or ask. */
+    private TwoFingerTaps twoTaps;
+    ImageView stopwatchButton;
+    /** Starts or ends Professor mode; highlighted while it is on. Null with the AI features off. */
+    ImageView professorButton;
+
+    /** The Professor button shows whether Professor mode is on. */
+    void syncProfessorButton() {
+        if (professorButton == null) return;
+        applyIconSelected(professorButton, professor.isActive());
+        professorButton.setContentDescription(professor.isActive() ? "End Professor mode" : "Professor mode");
+    }
     /**
      * Showing the stopwatch panel in the option row. Not a canvas tool — the pen keeps
      * drawing with whichever tool was active, so notes can be taken while it runs.
@@ -2141,7 +2895,7 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
 
     private void applyStopwatchTheme() {
         if (stopwatch != null) {
-            stopwatch.setColors(M3_ON_SURFACE, M3_PRIMARY_CONTAINER,
+            stopwatch.setColors(M3_PRIMARY, M3_ON_SURFACE, M3_PRIMARY_CONTAINER,
                     M3_ON_PRIMARY_CONTAINER, M3_SECONDARY_CONTAINER);
         }
         refreshStopwatchButton();
@@ -2169,7 +2923,12 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         penTools.refreshToolSelection();
     }
 
-    /** Selected while its panel is up; tinted primary while it runs out of sight. */
+    private void setAutoTracking(boolean on) {
+        if (on == autoTracker.isEnabled()) return;
+        autoTracker.setEnabled(on);
+        if (on) statusToast("Auto: time counts while you work or read — pauses after 1 min without input, or when you leave the app");
+    }
+
     /** The stopwatch started or stopped: the study log follows it. */
     private void onStopwatchChanged() {
         refreshStopwatchButton();
@@ -2194,9 +2953,10 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         snackbar(message, true);
     }
 
-    private TextView snackbarView;
+    private static final int SNACKBAR_PHONE_BOTTOM = 104;
+    private LinearLayout snackbarView;
     private final Runnable snackbarHide = () -> {
-        TextView v = snackbarView;
+        View v = snackbarView;
         if (v == null) return;
         v.animate().alpha(0f).translationY(dp(16)).setDuration(Motion.EXIT_MS)
                 .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
@@ -2212,48 +2972,92 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
      * A new message while one shows replaces its text with a small pop.
      */
     void snackbar(String message, boolean longer) {
+        snackbar(message, longer, null, null);
+    }
+
+    /** With an action at its end ("Undo"): it stays longer, to be read and reached. */
+    void snackbar(String message, boolean longer, String action, Runnable onAction) {
         if (message == null || message.isEmpty()) return;
         if (rootLayout == null || isDead()) return;
         saveHandler.removeCallbacks(snackbarHide);
-        TextView v = snackbarView;
-        if (v != null && v.getParent() != null) {
-            v.animate().cancel();
-            v.setAlpha(1f);
-            v.setTranslationY(0f);
-            v.setText(message);
-            Motion.pop(v);
-        } else {
-            v = new TextView(this);
-            v.setText(message);
-            v.setTextColor(M3_SURFACE | 0xFF000000);
-            v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            v.setMaxLines(3);
+        LinearLayout v = snackbarView;
+        boolean fresh = v == null || v.getParent() == null;
+        if (fresh) {
+            v = new LinearLayout(this);
+            v.setOrientation(LinearLayout.HORIZONTAL);
             v.setGravity(Gravity.CENTER_VERTICAL);
-            v.setMinHeight(dp(48));
-            v.setPadding(dp(SPACE_LG + 4), dp(SPACE_MD), dp(SPACE_LG + 4), dp(SPACE_MD));
+            v.setMinimumHeight(dp(48));
+            v.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(dp(16));
             bg.setColor(M3_ON_SURFACE | 0xFF000000);
             v.setBackground(bg);
             SketchStyle.elevate(v, 6);
-            v.setMaxWidth(dp(560));
+        } else {
+            v.animate().cancel();
+            v.setAlpha(1f);
+            v.setTranslationY(0f);
+            v.removeAllViews();
+        }
+        final Runnable close = () -> {
+            saveHandler.removeCallbacks(snackbarHide);
+            snackbarHide.run();
+        };
+        boolean acts = action != null && onAction != null;
+        int widest = Math.min(dp(560), getResources().getDisplayMetrics().widthPixels - 2 * dp(SPACE_XL));
+        TextView text = new TextView(this);
+        text.setText(message);
+        text.setTextColor(M3_SURFACE | 0xFF000000);
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        text.setMaxLines(3);
+        text.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        text.setMaxWidth(widest - (acts ? dp(104) : 0));
+        text.setPadding(dp(SPACE_LG + 4), dp(SPACE_MD), dp(acts ? SPACE_SM : SPACE_LG + 4), dp(SPACE_MD));
+        v.addView(text);
+        if (acts) {
+            TextView b = new TextView(this);
+            b.setText(action);
+            // On the inverse surface the theme's container tint is the one that reads as an accent.
+            b.setTextColor(M3_PRIMARY_CONTAINER | 0xFF000000);
+            if (Math.abs(android.graphics.Color.luminance(M3_PRIMARY_CONTAINER | 0xFF000000)
+                    - android.graphics.Color.luminance(M3_ON_SURFACE | 0xFF000000)) < 0.35f) {
+                b.setTextColor(M3_SURFACE | 0xFF000000);
+            }
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            b.setGravity(Gravity.CENTER);
+            b.setMinHeight(dp(48));
+            b.setMinWidth(dp(64));
+            b.setPadding(dp(SPACE_LG), 0, dp(SPACE_LG + 4), 0);
+            GradientDrawable clear = new GradientDrawable();
+            clear.setCornerRadius(dp(16));
+            clear.setColor(0x00000000);
+            b.setBackground(withHoverRipple(clear, false));
+            b.setOnClickListener(x -> {
+                close.run();
+                onAction.run();
+            });
+            v.addView(b);
+        }
+        v.setOnClickListener(x -> close.run());
+        if (fresh) {
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            lp.bottomMargin = dp(SPACE_XL + 8);
-            lp.leftMargin = dp(SPACE_XL);
-            lp.rightMargin = dp(SPACE_XL);
+            // On a phone the New and Tools buttons and the message field have the bottom edge.
+            lp.bottomMargin = dp(compactScreen() ? SNACKBAR_PHONE_BOTTOM : SPACE_XL + 8);
             v.setTranslationZ(dp(zenMode ? ZEN_LIFT_DP + 80 : 80));
-            v.setClickable(true);
-            v.setOnClickListener(x -> {
-                saveHandler.removeCallbacks(snackbarHide);
-                snackbarHide.run();
-            });
             rootLayout.addView(v, lp);
             snackbarView = v;
-            final TextView shown = v;
+            final View shown = v;
             shown.setAlpha(0f);
             shown.post(() -> Motion.popIn(shown, shown.getWidth() / 2f, shown.getHeight(), 20f));
+        } else {
+            Motion.pop(v);
+        }
+        if (acts) {
+            saveHandler.postDelayed(snackbarHide, 6000L);
+            return;
         }
         saveHandler.postDelayed(snackbarHide, longer ? 4000L : 2500L);
     }
@@ -2292,23 +3096,15 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         });
     }
 
-    // ---- Two-finger swipe: the chat follows the fingers, anywhere on the screen -------
+    // ---- Touch helpers --------------------------------------------------------------
 
-    /** Settings → Gestures. */
-    boolean twoFingerChatSwipe = true;
-    private static final int TWO_IDLE = 0, TWO_ARMED = 1, TWO_SLIDE = 2, TWO_DONE = 3,
-            /** Not a swipe: everything passes through until the touch ends. */
-            TWO_DONE_PASS = 4;
-    /** Where and when the touch's first finger went down: a swipe must start with both. */
-    private float twoFirstX, twoFirstY;
-    private long twoFirstMs;
-    /** The second finger may follow the first by this much, before the first has moved. */
-    private static final long TWO_TOGETHER_MS = 220L;
-    private int twoState = TWO_IDLE;
-    private float twoStartX, twoStartY, twoOriginX;
-    private final android.util.SparseArray<Float> twoPointerStartX = new android.util.SparseArray<>();
-    private float twoLastX, twoVelX;
-    private long twoLastMs;
+    private static boolean allFingers(MotionEvent e) {
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            int tool = e.getToolType(i);
+            if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) return false;
+        }
+        return true;
+    }
 
     private static float meanX(MotionEvent e) {
         float s = 0f;
@@ -2324,113 +3120,132 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
-        if (twoFingerChatSwipe && handleTwoFingerChat(ev)) return true;
+        if (autoTracker != null) autoTracker.onTouch(ev);
+        if (screenshots != null) screenshots.onTouch(ev);
+        if (screenshots != null && screenshots.isActive()) {
+            return super.dispatchTouchEvent(ev);
+        }
+        if (twoTaps != null && professor.isActive()) {
+            twoTaps.onEvent(ev.getActionMasked(), ev.getPointerCount(), meanX(ev), meanY(ev),
+                    ev.getPointerCount() >= 2 ? (float) Math.hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1)) : 0f,
+                    ev.getEventTime(), fingersOnPage(ev));
+        }
+        if (panelThreeFingers(ev)) return true;
         return super.dispatchTouchEvent(ev);
     }
 
-    /**
-     * Two fingers swiping sideways anywhere on the screen pull the chat out (or push it
-     * away) by exactly as much as they move; let go and it settles open or closed. Both
-     * fingers have to travel the same way, so a pinch is never taken for a swipe. Once
-     * it takes hold the views underneath get a cancel and the rest of the touch is its.
-     */
-    private boolean handleTwoFingerChat(MotionEvent ev) {
-        int action = ev.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) {
-            twoState = TWO_IDLE;
-            twoFirstX = ev.getRawX();
-            twoFirstY = ev.getRawY();
-            twoFirstMs = ev.getEventTime();
+    /** Every pointer of {@code ev} is a finger (no pen) on the canvas, not over the chat. */
+    private boolean fingersOnPage(MotionEvent ev) {
+        if (canvas == null || !canvas.isShown() || overChat(ev)) return false;
+        int[] loc = new int[2];
+        canvas.getLocationOnScreen(loc);
+        for (int i = 0; i < ev.getPointerCount(); i++) {
+            if (ev.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) return false;
+            float x = ev.getRawX(i), y = ev.getRawY(i);
+            if (x < loc[0] || x >= loc[0] + canvas.getWidth() || y < loc[1] || y >= loc[1] + canvas.getHeight()) {
+                return false;
+            }
         }
-        // One finger already moving (a pan, a stroke): this touch is not a swipe.
-        if (twoState == TWO_IDLE && action == MotionEvent.ACTION_MOVE && ev.getPointerCount() == 1
-                && Math.hypot(ev.getRawX() - twoFirstX, ev.getRawY() - twoFirstY) > dp(8)) {
-            twoState = TWO_DONE_PASS;
+        return true;
+    }
+
+    // ---- Three fingers over the chat or an open file: the document switcher ----------------
+
+    /** Reads three fingers where the canvas cannot: over the chat and over an open file. */
+    private FingerSwipes panelSwipes;
+    private MotionEvent panelSwipeEvent;
+    /** The gesture began over the chat (on a phone the chat steps aside for the document picked). */
+    private boolean panelSwipeOverChat;
+
+    /** True when the event belongs to a three-finger swipe over the chat or an open file. */
+    private boolean panelThreeFingers(MotionEvent ev) {
+        if (canvas == null) return false;
+        if (panelSwipes == null) {
+            panelSwipes = new FingerSwipes(android.view.ViewConfiguration.get(this).getScaledTouchSlop(),
+                    getResources().getDisplayMetrics().density, panelSwipesHost());
+            // Only documents: sideways (undo) and four fingers mean the page, which is not here.
+            panelSwipes.undoOn = false;
+            panelSwipes.fourOn = false;
         }
-        if (twoState == TWO_DONE_PASS) {
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) twoState = TWO_IDLE;
+        panelSwipes.docsOn = canvas.isThreeFingerDocs();
+        panelSwipeEvent = ev;
+        return panelSwipes.onEvent(ev.getActionMasked(), ev.getPointerCount(), meanX(ev), meanY(ev),
+                ev.getEventTime());
+    }
+
+    /** Whether every finger of {@code ev} is on the open chat panel. */
+    private boolean overChat(MotionEvent ev) {
+        if (chatCollapsed || chatPanel == null || chatPanel.getVisibility() != View.VISIBLE
+                || !chatPanel.isShown()) {
             return false;
         }
-        if (twoState == TWO_DONE) {
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) twoState = TWO_IDLE;
-            return true;
-        }
-        if (twoState == TWO_SLIDE) {
-            float x = meanX(ev);
-            long now = ev.getEventTime();
-            if (action == MotionEvent.ACTION_MOVE) {
-                long dt = Math.max(1L, now - twoLastMs);
-                float v = (x - twoLastX) * 1000f / dt;
-                twoVelX = twoVelX * 0.6f + v * 0.4f;
-                twoLastX = x;
-                twoLastMs = now;
-                chatView.dragGestureSlide(x - twoOriginX);
-                return true;
-            }
-            if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP
-                    || action == MotionEvent.ACTION_CANCEL) {
-                chatView.endGestureSlide(twoVelX);
-                twoState = action == MotionEvent.ACTION_POINTER_UP ? TWO_DONE : TWO_IDLE;
-                return true;
-            }
-            return true;
-        }
-        if (action == MotionEvent.ACTION_POINTER_DOWN && ev.getPointerCount() == 2 && twoState == TWO_IDLE) {
-            if (chatPanel == null || !computers.hasHost() || !aiEnabled
-                    || ev.getEventTime() - twoFirstMs > TWO_TOGETHER_MS) {
-                twoState = TWO_DONE_PASS;
+        int[] loc = new int[2];
+        chatPanel.getLocationOnScreen(loc);
+        for (int i = 0; i < ev.getPointerCount(); i++) {
+            float x = ev.getRawX(i), y = ev.getRawY(i);
+            if (x < loc[0] || x >= loc[0] + chatPanel.getWidth() || y < loc[1] || y >= loc[1] + chatPanel.getHeight()) {
                 return false;
             }
-            twoState = TWO_ARMED;
-            twoStartX = meanX(ev);
-            twoStartY = meanY(ev);
-            twoPointerStartX.clear();
-            for (int i = 0; i < 2; i++) twoPointerStartX.put(ev.getPointerId(i), ev.getRawX(i));
-            return false;
         }
-        if (twoState != TWO_ARMED) return false;
-        if (action == MotionEvent.ACTION_MOVE && ev.getPointerCount() == 2) {
-            float dx = meanX(ev) - twoStartX, dy = meanY(ev) - twoStartY;
-            // The first real movement decides, once: it has to be a clean sideways swipe the
-            // right way from the very start. Anything else (a pan, a pinch, a diagonal) gives
-            // up on the swipe for the rest of this touch.
-            if (Math.hypot(dx, dy) < dp(14)) return false;
-            boolean sideways = Math.abs(dx) > Math.abs(dy) * 2f;
-            boolean together = true;
-            for (int i = 0; i < 2 && together; i++) {
-                Float sx = twoPointerStartX.get(ev.getPointerId(i));
-                float pdx = sx == null ? 0f : ev.getRawX(i) - sx;
-                together = sx != null && Math.signum(pdx) == Math.signum(dx) && Math.abs(pdx) >= dp(6);
+        return true;
+    }
+
+    private FingerSwipes.Host panelSwipesHost() {
+        return new FingerSwipes.Host() {
+            @Override
+            public boolean ready() {
+                MotionEvent ev = panelSwipeEvent;
+                if (ev == null || !allFingers(ev) || projects.libraryOpen()) return false;
+                if (docSwitcher != null && docSwitcher.isShowing()) return false;
+                panelSwipeOverChat = overChat(ev);
+                // Anywhere else on the page the canvas reads its own fingers (an open file covers it).
+                boolean fileOpen = !editorCollapsed && editorPanel != null && editorPanel.isShown();
+                return panelSwipeOverChat || fileOpen;
             }
-            // Only the way that makes sense: out when it is closed, away when it is open.
-            boolean towardEdge = chatOnLeft ? dx < 0 : dx > 0;
-            if (!sideways || !together || chatCollapsed == towardEdge) {
-                twoState = TWO_DONE_PASS;
-                return false;
+
+            @Override
+            public void landed() {
+                // Three fingers take the touch: the chat's scroll, a figure's drag end here.
+                MotionEvent cancel = MotionEvent.obtain(panelSwipeEvent);
+                cancel.setAction(MotionEvent.ACTION_CANCEL);
+                try {
+                    MainActivity.super.dispatchTouchEvent(cancel);
+                } finally {
+                    cancel.recycle();
+                }
             }
-            if (!chatView.beginGestureSlide()) {
-                twoState = TWO_IDLE;
-                return false;
+
+            @Override
+            public void docSwipe() {
+                if (swipeToLastDocument()) afterPanelDocPick();
             }
-            MotionEvent cancel = MotionEvent.obtain(ev);
-            cancel.setAction(MotionEvent.ACTION_CANCEL);
-            super.dispatchTouchEvent(cancel);
-            cancel.recycle();
-            twoState = TWO_SLIDE;
-            // The motion that armed it counts: the chat starts where the fingers are.
-            twoOriginX = twoStartX;
-            twoLastX = meanX(ev);
-            twoLastMs = ev.getEventTime();
-            twoVelX = 0f;
-            chatView.dragGestureSlide(twoLastX - twoOriginX);
-            return true;
-        }
-        if (action == MotionEvent.ACTION_POINTER_UP) {
-            twoState = TWO_DONE_PASS;  // a finger off before it became a swipe
-        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            twoState = TWO_IDLE;
-        }
-        return false;
+
+            @Override
+            public void docsStart(float x, float y, boolean up) {
+                if (rootLayout != null) rootLayout.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+                int[] w = new int[2];
+                getWindow().getDecorView().getLocationOnScreen(w);
+                if (canvas == null) return;
+                int[] a = new int[2];
+                canvas.getLocationInWindow(a);
+                beginDocSwitch(x - w[0] - a[0], y - w[1] - a[1], up, true);
+            }
+
+            @Override
+            public void docsDrag(float dy) {
+                if (docSwitcher != null) docSwitcher.drag(dy);
+            }
+
+            @Override
+            public void docsEnd() {
+                if (endDocSwitch()) afterPanelDocPick();
+            }
+        };
+    }
+
+    /** A document picked from over the chat: on a phone, where the chat covers it, the chat steps aside. */
+    private void afterPanelDocPick() {
+        if (panelSwipeOverChat && compactScreen() && !chatCollapsed) chatView.animateChatToCollapsed();
     }
 
     /** The three-finger document switcher, over everything like the undo scrubber. */
@@ -2438,42 +3253,138 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     private static final int DOC_SWITCH_MAX = 8;
 
     /** Opens the switcher with the recent documents, the open one first. */
+    /** As {@link #beginDocSwitch}, from window coordinates (the library's gesture). */
+    void beginDocSwitchInWindow(float x, float y, boolean up) {
+        if (canvas == null) return;
+        int[] a = new int[2];
+        canvas.getLocationInWindow(a);
+        beginDocSwitch(x - a[0], y - a[1], up, false);
+    }
+
+    /**
+     * The switcher lives over the canvas, under the library. With the library up it moves to
+     * the top of the window for the gesture, and back afterwards.
+     */
+    private void hostDocSwitcher(boolean overLibrary) {
+        ViewGroup want = overLibrary ? rootLayout : undoScrubHost;
+        if (docSwitcher == null || want == null || docSwitcher.getParent() == want) return;
+        if (docSwitcher.getParent() instanceof ViewGroup) ((ViewGroup) docSwitcher.getParent()).removeView(docSwitcher);
+        want.addView(docSwitcher, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        docSwitcher.setTranslationZ(overLibrary ? dp(PANEL_Z_DP + 40) : 0f);
+    }
+
     private void beginDocSwitch(float x, float y, boolean up) {
+        beginDocSwitch(x, y, up, false);
+    }
+
+    /** @param onTop over everything (the chat, an open file), not only over the canvas */
+    private void beginDocSwitch(float x, float y, boolean up, boolean onTop) {
         if (docSwitcher == null || canvas == null) return;
+        boolean overLibrary = projects.libraryOpen();
+        hostDocSwitcher(overLibrary || onTop);
         java.util.List<String> list = new java.util.ArrayList<>();
-        String open = canvas.getDocumentPath();
+        String open = currentDocumentPath();
         if (open != null && !open.isEmpty()) list.add(open);
         for (String d : recentDocs) {
             if (d == null || d.isEmpty() || list.contains(d)) continue;
-            if (!d.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")) continue;
+            // Files open like PDFs (code, Markdown, visualizations); the library only opens PDFs.
+            if (overLibrary && !d.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")) continue;
             list.add(d);
             if (list.size() >= DOC_SWITCH_MAX) break;
         }
-        if (list.size() < 2) {
-            snackbar("No other recent documents yet", false);
+        // In the library the open document is not on screen: it alone is already somewhere to go.
+        if (list.size() < (overLibrary ? 1 : 2)) {
+            snackbar(overLibrary ? "No recent documents yet" : "No other recent documents yet", false);
             return;
         }
         int[] a = new int[2];
         int[] b = new int[2];
         canvas.getLocationInWindow(a);
-        undoScrubHost.getLocationInWindow(b);
+        ((View) docSwitcher.getParent()).getLocationInWindow(b);
         docSwitcher.setColors(M3_SURFACE_CONTAINER_HIGHEST, M3_ON_SURFACE, M3_ON_SURFACE_VARIANT,
                 M3_PRIMARY, M3_PRIMARY_CONTAINER, M3_ON_PRIMARY_CONTAINER);
         docSwitcher.bringToFront();
-        docSwitcher.begin(x + a[0] - b[0], y + a[1] - b[1], list, 0, up);
+        // Over the library the first entry is the document it was opened from: letting go there
+        // goes back into it (it used to count as "no change" and nothing opened).
+        docSwitcher.begin(x + a[0] - b[0], y + a[1] - b[1], list, 0, up, overLibrary);
     }
 
-    private void endDocSwitch() {
-        if (docSwitcher == null || !docSwitcher.isShowing()) return;
+    /** A quick three-finger swipe up or down: the other of the last two documents. */
+    /** @return whether a document was opened */
+    boolean swipeToLastDocument() {
+        if (docSwitcher != null && docSwitcher.isShowing()) docSwitcher.end();
+        boolean inLibrary = projects.libraryOpen();
+        String last = null;
+        if (inLibrary) {
+            // The library hides the document still on the canvas: that is the last one, go back to it.
+            String behind = canvas != null ? canvas.getDocumentPath() : null;
+            if (behind != null && behind.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")) last = behind;
+        }
+        if (last == null) last = overflowMenu.lastDocument(inLibrary);
+        if (last == null) {
+            snackbar("No other document opened yet", false);
+            return false;
+        }
+        if (canvas != null) canvas.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+        if (inLibrary) projects.openFromLibrary(last);
+        else openRecent(last);
+        return true;
+    }
+
+    /** The document on screen: the file open in place, else the PDF. Empty when none. */
+    String currentDocumentPath() {
+        if (!editorCollapsed && editorPanel != null && scriptEditorPath != null && !scriptEditorPath.isEmpty()) {
+            return scriptEditorPath;
+        }
+        String p = canvas != null ? canvas.getDocumentPath() : null;
+        return p == null ? "" : p;
+    }
+
+    /**
+     * Opens a recent document of any kind: a PDF on the canvas (an open file closes; it was
+     * over the canvas), anything else in place, as a file.
+     */
+    void openRecent(String path) {
+        if (path == null || path.isEmpty()) return;
+        hideSoftKeyboard();
+        if (path.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")) {
+            String onCanvas = canvas != null ? canvas.getDocumentPath() : null;
+            if (path.equals(onCanvas)) {
+                if (!editorCollapsed) codeEditor.closeEditorPanel();
+                return;
+            }
+            documents.openPdfDocument(path, () -> projects.ensureProjectForDocument(path));
+            return;
+        }
+        codeEditor.openScriptEditor(path);
+    }
+
+    /** @return whether another document was opened */
+    boolean endDocSwitch() {
+        if (docSwitcher == null || !docSwitcher.isShowing()) return false;
         String pick = docSwitcher.selected();
         docSwitcher.end();
-        if (pick != null) {
-            documents.openPdfDocument(pick, () -> projects.ensureProjectForDocument(pick));
+        // It stays where it is for its fade; the next gesture puts it where that one needs it.
+        boolean fromLibrary = docSwitcher.getParent() == rootLayout;
+        if (pick == null) return false;
+        if (fromLibrary && projects.libraryOpen()) {
+            projects.openFromLibrary(pick);
+            return true;
         }
+        if (pick.equals(currentDocumentPath())) return false;
+        openRecent(pick);
+        return true;
     }
 
     void liftPanel(View overlay) {
-        overlay.setTranslationZ(dp(zenMode ? ZEN_LIFT_DP + PANEL_Z_DP : PANEL_Z_DP));
+        float z = dp(zenMode ? ZEN_LIFT_DP + PANEL_Z_DP : PANEL_Z_DP);
+        // Menus and sheets opened from the library go over the chat, which rides just above it.
+        if (overlay != allProjectsView && allProjectsView != null
+                && allProjectsView.getVisibility() == View.VISIBLE) {
+            z += dp(2);
+        }
+        overlay.setTranslationZ(z);
     }
     boolean zenMode;
     @Override
@@ -2493,9 +3404,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     }
 
     /**
-     * Android back: closes what is open, the innermost first — a menu or picker, a selection, a
-     * side panel — then a document goes back to the library and a folder up a level. False at
-     * the top of the library, where the app steps aside instead (it keeps its state).
+     * Android back: one step back, the innermost first — a menu or picker, the chats drawer,
+     * a message being edited, text being typed on the page, a search, a selection, a side
+     * panel, a Markdown file's source — then a document goes back to the library and a folder
+     * up a level. False at the top of the library, where the app steps aside instead (it keeps
+     * its state). Each step undoes only what it closes: the next back takes the next one.
      */
     boolean handleBack() {
         if (isDead() || rootLayout == null) return false;
@@ -2506,21 +3419,40 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         for (int i = rootLayout.getChildCount() - 1; i >= 0; i--) {
             View v = rootLayout.getChildAt(i);
             if (isBackOverlay(v)) {
+                if (v == optionsOverlay && settingsPanel.backFromPage()) return true;
+                if (overflowMenu.backFromSubmenu(v)) return true;
                 v.performClick();
                 return true;
             }
         }
+        if (!chatCollapsed) {
+            // Inside the chat: its drawer, then a message open for editing in its bubble (it
+            // used to close the whole chat, or leave for the library, and lose the edit).
+            if (chatView.backFromChatTabs()) return true;
+            if (conversations.backFromEditMessage()) return true;
+        }
+        // Text being typed on the page is finished (kept), not left behind with the document.
+        if (inlineEditor != null && inlineEditor.isActive()) {
+            textTools.commitInlineEdit();
+            hideSoftKeyboard();
+            return true;
+        }
         boolean libraryOpen = allProjectsView != null && allProjectsView.getVisibility() == View.VISIBLE;
-        if (libraryOpen) return allProjectsView.handleBack();
+        if (libraryOpen) {
+            // The chat rides above the library (tablet): it is the top layer, it closes first.
+            if (!chatCollapsed && !compactScreen()) {
+                chatView.toggleChatCollapsed();
+                return true;
+            }
+            return allProjectsView.handleBack();
+        }
         if (canvas != null && canvas.hasActiveSelection()) {
             canvas.clearSelection();
             return true;
         }
-        if (!editorCollapsed) {
-            codeEditor.closeEditorPanel();
-            return true;
-        }
+        // Top first: the explorer and the chat slide over an open file.
         if (!explorerCollapsed) {
+            if (folderExplorer != null && folderExplorer.backFromSearch()) return true;
             explorer.hideFolderExplorer();
             return true;
         }
@@ -2536,7 +3468,18 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             toggleStickersPanel();
             return true;
         }
-        // From a document (or the empty canvas) back to the library.
+        // Walking PDF search results: back ends the walk, the page stays where it is.
+        if (pdfSearch.backFromResults()) return true;
+        // A Markdown file opened as source (the pencil) goes back to how it reads.
+        if (codeEditor.backFromMarkdownSource()) return true;
+        // From a document (or the empty canvas) back to the library. An open file is a document
+        // like a PDF, not a step below the PDF it was opened over: back from it goes to the
+        // library too (it used to close the file and show that PDF). The library opens the next
+        // document, which puts the file away.
+        if (!editorCollapsed && scriptEditorInput != null && scriptEditorInput.hasFocus()) {
+            scriptEditorInput.clearFocus();
+            hideSoftKeyboard();
+        }
         projects.showAllProjects();
         return true;
     }
@@ -2564,11 +3507,19 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_UPLOAD_FILES) {
-            if (resultCode == RESULT_OK && data != null) transfers.handleUploadResult(data);
-            else pendingUploadDir = null;
+        if (requestCode == Extensions.REQ_PICK_EXTENSION) {
+            if (resultCode == RESULT_OK && data != null) extensions.onPackagePicked(data.getData());
             return;
         }
+        if (requestCode == REQ_UPLOAD_FILES) {
+            if (resultCode == RESULT_OK && data != null) transfers.handleUploadResult(data);
+            else {
+                pendingUploadDir = null;
+                pendingUploadRole = null;
+            }
+            return;
+        }
+        if (photos.onResult(requestCode, resultCode, data)) return;
         if (requestCode != REQ_PICK_ATTACHMENT || resultCode != RESULT_OK || data == null) return;
         final List<Uri> uris = new ArrayList<>();
         ClipData clip = data.getClipData();
@@ -2606,25 +3557,28 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                     failed.add((name != null ? name : "file") + " (" + e.getMessage() + ")");
                 }
             }
-            runOnUiThread(() -> {
-                if (isDead()) return;
-                for (PendingAttachment att : read) {
-                    boolean dup = false;
-                    for (PendingAttachment existing : pendingAttachments) {
-                        if (existing.name.equals(att.name) && existing.data != null
-                                && existing.data.length == att.data.length) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (!dup) pendingAttachments.add(att);
-                }
-                conversations.refreshAttachRow();
-                if (!failed.isEmpty()) {
-                    statusToast("Could not attach " + String.join(", ", failed));
-                }
-            });
+            runOnUiThread(() -> addPendingAttachments(read, failed));
         }, "cc-attach").start();
+    }
+
+    /** Files read for the next message join the composer (a same-named, same-sized one only once). */
+    void addPendingAttachments(List<PendingAttachment> read, List<String> failed) {
+        if (isDead()) return;
+        for (PendingAttachment att : read) {
+            boolean dup = false;
+            for (PendingAttachment existing : pendingAttachments) {
+                if (existing.name.equals(att.name) && existing.data != null
+                        && existing.data.length == att.data.length) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) pendingAttachments.add(att);
+        }
+        conversations.refreshAttachRow();
+        if (!failed.isEmpty()) {
+            statusToast("Could not attach " + String.join(", ", failed));
+        }
     }
 
     /** Re-reads the file lists the user may be looking at (explorer, shared PDFs, All Projects). */
@@ -2642,6 +3596,25 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     void syncThen(Runnable action) {
         if (remoteSync == null) action.run();
         else remoteSync.syncNow(action);
+    }
+
+    /**
+     * Like {@link #syncThen}, but {@code action} waits for the sync at most {@code maxWaitMs}
+     * (on the main thread, once). A chat message must not sit behind a long pass: a big
+     * folder coming down took minutes, and the message failed when the link dropped meanwhile.
+     * The computer has the files the pass already moved; the rest follow.
+     */
+    void syncThen(Runnable action, long maxWaitMs) {
+        if (remoteSync == null) {
+            action.run();
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicBoolean ran = new java.util.concurrent.atomic.AtomicBoolean();
+        final Runnable once = () -> {
+            if (ran.compareAndSet(false, true) && !isDead()) action.run();
+        };
+        saveHandler.postDelayed(once, maxWaitMs);
+        remoteSync.syncNow(() -> runOnUiThread(once));
     }
 
     /** Center tool pill in the free canvas strip; scroll when content is wider. */
@@ -2667,107 +3640,95 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         int leftCover = 0;
         int rightCover = 0;
         if (!compactScreen()) {
-            int chatVisible = visibleChatWidthPx();
-            int explorerVisible = visibleExplorerWidthPx();
-            int editorVisible = codeEditor.visibleEditorWidthPx();
-            if (chatOnLeft && chatVisible > 0) leftCover = Math.max(leftCover, chatVisible);
-            if (!chatOnLeft && chatVisible > 0) rightCover = Math.max(rightCover, chatVisible);
-            if (explorerOnLeft && explorerVisible > 0) {
-                leftCover = Math.max(leftCover, explorerVisible);
-            }
-            if (!explorerOnLeft && explorerVisible > 0) {
-                rightCover = Math.max(rightCover, explorerVisible);
-            }
-            if (explorerOnLeft && editorVisible > 0) {
-                leftCover = Math.max(leftCover, editorVisible);
-            }
-            if (!explorerOnLeft && editorVisible > 0) {
-                rightCover = Math.max(rightCover, editorVisible);
+            int[] cover = panelCover();
+            leftCover = cover[0];
+            rightCover = cover[1];
+        }
+
+        // A phone shows a floating tools button instead of the top bar (PhoneToolMenu).
+        if (phoneToolMenu != null) phoneToolMenu.sync();
+        // Landscape: the camera cutout is at a side; the bar keeps clear of it.
+        int[] cutout = cutoutInsets();
+        leftCover = Math.max(leftCover, cutout[0]);
+        rightCover = Math.max(rightCover, cutout[2]);
+        // Portrait: under it. The insets arrive after the bar is built, and change on rotation.
+        int barTop = statusBarHeight() + dp(SPACE_MD);
+        if (navFrameLp != null && navFrameLp.topMargin != barTop) {
+            navFrameLp.topMargin = barTop;
+            if (navPill != null && navPill.getParent() == toolFrame) {
+                final View nav = navPill;
+                if (nav.isInLayout()) nav.post(() -> nav.setLayoutParams(navFrameLp));
+                else nav.setLayoutParams(navFrameLp);
             }
         }
 
         // Free strip in full pane coordinates.
         int freeLeft = leftCover + gap;
         int freeRight = paneW - rightCover - gap;
-        int freeW = Math.max(dp(ICON_SIZE * 2), freeRight - freeLeft);
 
         toolPill.measure(
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int contentW = Math.max(1, Math.max(toolPill.getMeasuredWidth(), toolPill.getWidth()));
+        // What the pill wants, not what it has now: while the tool bar changes over (a file
+        // opened, ChangeBounds animating) its laid-out width is the old one, and centring on that
+        // left it off-centre once the animation ended.
+        int contentW = Math.max(1, toolPill.getMeasuredWidth());
 
-        // The nav pill sits at the start of the same strip, on the same row. Centring the
-        // tool pill in the strip ignored it, so a narrow strip slid one over the other.
-        int navRight = freeLeft;
-        int navH = 0;
-        if (navPill != null && navPill.getVisibility() == View.VISIBLE) {
+        // The nav pill sits at the start of the same strip, on the same row; the tool pill keeps
+        // TOP_PILL_GAP from it whatever the widths (TopBarPlacement, tested for every width).
+        int navW = 0;
+        boolean navVisible = navPill != null && navPill.getVisibility() == View.VISIBLE;
+        if (navVisible) {
             // Measured as well as laid out: its laid-out width lags a change (a theme's border
             // padding, a button shown) by a frame, and the old, narrower width let the tool
             // pill sit right against it.
             navPill.measure(
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            int navW = Math.max(navPill.getMeasuredWidth(), navPill.getWidth());
-            navH = Math.max(navPill.getMeasuredHeight(), navPill.getHeight());
-            navRight = freeLeft + navW + gap;
+            navW = Math.max(1, navPill.getMeasuredWidth());
+            // While the bar changes over its laid-out width is the animation's, not a lag.
+            if (barMorph == null || !barMorph.running()) navW = Math.max(navW, navPill.getWidth());
         }
-        int besideW = freeRight - navRight;
+        TopBarPlacement place = TopBarPlacement.place(freeLeft, freeRight, dp(ICON_SIZE * 2),
+                navW, contentW, dp(TOP_PILL_GAP));
         // The two pills do not fit side by side: they become one bar that scrolls as a whole,
         // instead of the tools sliding under a nav pill that stays put.
-        boolean navVisible = navPill != null && navPill.getVisibility() == View.VISIBLE;
-        int navOuterW = navRight - freeLeft;
-        boolean merged = navVisible && navOuterW + contentW > freeW;
+        boolean merged = place.merged;
         boolean navInRow = navPill != null && navPill.getParent() == scrollRow;
         if (navPill != null && navInRow != merged && !(navInRow && !navVisible)) {
+            // A change over in play assumed the pills the other way: it ends where it is.
+            if (barMorph != null && barMorph.running()) barMorph.stop(false);
             // Moving a view between parents is not allowed from inside a layout pass.
-            toolScroll.post(() -> {
-                if (navPill.getParent() == scrollRow && !merged) {
-                    scrollRow.removeView(navPill);
-                    toolFrame.addView(navPill, navFrameLp);
-                } else if (navPill.getParent() != scrollRow && merged) {
-                    ((ViewGroup) navPill.getParent()).removeView(navPill);
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    lp.rightMargin = dp(SPACE_LG);
-                    navPill.setTranslationX(0f);
-                    scrollRow.addView(navPill, 0, lp);
-                }
-                updateToolPillPosition();
-            });
+            if (toolFrame.isInLayout()) {
+                toolScroll.post(() -> {
+                    moveNavPill(merged);
+                    updateToolPillPosition();
+                });
+                return;
+            }
+            moveNavPill(merged);
+            updateToolPillPosition();
             return;
         }
-        boolean ownRow = false;
+
+        // The bar is changing over: it heads for this placement, frame by frame.
+        if (barMorph != null && barMorph.running()) {
+            float pillX = merged ? freeLeft + navW + dp(TOP_PILL_GAP) : place.left;
+            barMorph.retarget(pillX, contentW, toolPill.getMeasuredHeight(), freeLeft, navW);
+            repositionSelectionIfUp();
+            return;
+        }
 
         // HorizontalScrollView ignores child gravity — center by positioning the
         // scroll view itself when the pill fits; otherwise span the room it has.
-        int scrollW;
-        int desiredLeft;                     // where the pill's left edge belongs, pane coords
-        if (merged) {
-            scrollW = freeW;
-            desiredLeft = freeLeft;
-        } else if (ownRow) {
-            if (contentW <= freeW) {
-                scrollW = contentW;
-                desiredLeft = freeLeft + (freeW - contentW) / 2;
-            } else {
-                scrollW = freeW;
-                desiredLeft = freeLeft;
-            }
-        } else if (contentW <= besideW) {
-            scrollW = contentW;
-            // Centred in the whole strip when that clears the nav pill, else beside it.
-            desiredLeft = Math.max(navRight, freeLeft + (freeW - contentW) / 2);
-            desiredLeft = Math.min(desiredLeft, freeRight - contentW);
-        } else {
-            scrollW = Math.max(dp(ICON_SIZE * 2), besideW);
-            desiredLeft = navRight;
-        }
+        int scrollW = place.width;
+        int desiredLeft = place.left;        // where the pill's left edge belongs, pane coords
+        int freeW = Math.max(dp(ICON_SIZE * 2), freeRight - freeLeft);
 
         // The scroll view is padded for the shadows; the pills themselves stay where they were.
         scrollW += 2 * dp(TOOL_SHADOW_PAD);
         desiredLeft -= dp(TOOL_SHADOW_PAD);
         int topMargin = statusBarHeight() + dp(SPACE_MD) - dp(TOOL_SHADOW_TOP);
-        if (ownRow) topMargin += navH + gap;
         int gravity = Gravity.TOP | Gravity.START;
         // Horizontal placement is a translation, never a margin. This method runs from
         // centerPane's OnLayoutChangeListener, and a requestLayout raised inside a
@@ -2787,16 +3748,124 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             toolScrollLp.topMargin = topMargin;
             toolScrollLp.leftMargin = 0;
             toolScrollLp.rightMargin = 0;
-            // Posted so the request never lands inside the layout pass that called us.
+            // Within a layout pass the request would be dropped, so then it is posted; otherwise
+            // it is made at once, so the width never lags the place by a frame.
             final HorizontalScrollView target = toolScroll;
-            target.post(() -> target.setLayoutParams(toolScrollLp));
+            if (target.isInLayout()) target.post(() -> target.setLayoutParams(toolScrollLp));
+            else target.setLayoutParams(toolScrollLp);
         }
 
         toolScroll.setTranslationX(desiredLeft);
         if (navPill != null && !merged) navPill.setTranslationX(freeLeft);
+        // A bar that fits never scrolls, not even for the frame or two its new width takes to
+        // be laid out (a file opened or closed): before, it could be dragged and bounced then.
+        if (toolScroll instanceof ToolScroll) {
+            ((ToolScroll) toolScroll).setScrollable(merged || contentW > place.width);
+        }
 
         if (!merged && contentW <= freeW && toolScroll.getScrollX() != 0) {
             toolScroll.scrollTo(0, 0);
+        }
+
+        repositionSelectionIfUp();
+    }
+
+    /** A panel opened, closed or slid: the selection bar moves out from under it. */
+    private void repositionSelectionIfUp() {
+        boolean selectionUp = (selectionActions != null && selectionActions.getVisibility() == View.VISIBLE)
+                || (textStyleFloatingBar != null && textStyleFloatingBar.getVisibility() == View.VISIBLE);
+        if (selectionUp && !selectionRepositionPosted) {
+            selectionRepositionPosted = true;
+            // Posted so the request never lands inside the layout pass that called us.
+            centerPane.post(() -> {
+                selectionRepositionPosted = false;
+                positionFloatingSelectionActions();
+            });
+        }
+    }
+
+    private boolean selectionRepositionPosted;
+
+    /** The nav pill into the scrolling bar ({@code merged}) or back to its own place at the left. */
+    private void moveNavPill(boolean merged) {
+        if (navPill.getParent() == scrollRow && !merged) {
+            scrollRow.removeView(navPill);
+            navPill.setTranslationX(0f);
+            toolFrame.addView(navPill, navFrameLp);
+        } else if (navPill.getParent() != scrollRow && merged) {
+            ((ViewGroup) navPill.getParent()).removeView(navPill);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = dp(TOP_PILL_GAP);
+            navPill.setTranslationX(0f);
+            scrollRow.addView(navPill, 0, lp);
+        }
+    }
+
+    private boolean topPillGapFixPosted;
+
+    /**
+     * The last word on {@link #TOP_PILL_GAP}, checked before every frame against where the two
+     * pills really are. {@link #updateToolPillPosition} places them from widths that can lag a
+     * change by a frame, and only runs when something it listens to fires: the nav pill coming
+     * back (library closed) at its old width fired nothing, a button shown in either pill moved
+     * the other only a frame later. Whatever the cause, the tool pill is moved clear before the
+     * frame is drawn, and the full placement (which may merge the pills) runs again.
+     */
+    private void keepTopPillGap() {
+        if (navPill == null || toolScroll == null || toolPill == null || scrollRow == null) return;
+        // While the bar changes over both pills are placed by the animation, which keeps the gap.
+        if (barMorph != null && barMorph.running()) return;
+        if (navPill.getParent() != toolFrame || navPill.getVisibility() != View.VISIBLE
+                || toolScroll.getVisibility() != View.VISIBLE || navPill.getWidth() <= 0) {
+            return;
+        }
+        float navRight = navPill.getX() + navPill.getWidth();
+        float toolLeft = toolScroll.getX() + scrollRow.getLeft() + toolPill.getLeft() - toolScroll.getScrollX();
+        float navTop = navPill.getY();
+        float toolTop = toolScroll.getY() + scrollRow.getTop() + toolPill.getTop();
+        // Only pills on the same row can touch.
+        if (toolTop >= navTop + navPill.getHeight() || toolTop + toolPill.getHeight() <= navTop) return;
+        int missing = TopBarPlacement.deficit(navRight, toolLeft, dp(TOP_PILL_GAP));
+        if (missing == 0) return;
+        toolScroll.setTranslationX(toolScroll.getTranslationX() + missing);
+        if (!topPillGapFixPosted) {
+            topPillGapFixPosted = true;
+            toolScroll.post(() -> {
+                topPillGapFixPosted = false;
+                updateToolPillPosition();
+            });
+        }
+    }
+
+    /** The top bar's scroller: it scrolls only when its pills are wider than the room. */
+    static final class ToolScroll extends HorizontalScrollView {
+        private boolean scrollable = true;
+
+        ToolScroll(Context ctx) {
+            super(ctx);
+        }
+
+        void setScrollable(boolean on) {
+            if (scrollable == on) return;
+            scrollable = on;
+            setOverScrollMode(on ? View.OVER_SCROLL_IF_CONTENT_SCROLLS : View.OVER_SCROLL_NEVER);
+            if (!on && getScrollX() != 0) super.scrollTo(0, getScrollY());
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            return scrollable && super.onInterceptTouchEvent(ev);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            return scrollable ? super.onTouchEvent(ev) : false;
+        }
+
+        @Override
+        public void scrollTo(int x, int y) {
+            super.scrollTo(scrollable ? x : 0, y);
         }
     }
 
@@ -2804,11 +3873,8 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     private int[] targetCenterPaneInsets() {
         int chatVisible = chatCollapsed ? 0 : chatView.chatPanelWidth();
         int explorerVisible = explorerCollapsed ? 0 : explorer.explorerPanelWidth();
+        // The editor covers the whole screen; it does not move the canvas or the top bar.
         int editorVisible = 0;
-        if (!editorCollapsed) {
-            editorVisible = codeEditor.editorPanelWidth()
-                    + (explorerCollapsed ? 0 : explorer.explorerPanelWidth());
-        }
         // On a phone the panels cover the canvas instead of pushing it aside.
         if (compactScreen()) return new int[]{0, 0};
         int left = 0;
@@ -2847,6 +3913,29 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         updateToolPillPosition();
     }
 
+    /**
+     * How much of the canvas the side panels (chat, explorer, code editor) hide right now,
+     * from the left and from the right edge, in px. The panels float over the full-width
+     * canvas and are drawn above everything in it.
+     */
+    int[] panelCover() {
+        int leftCover = 0;
+        int rightCover = 0;
+        int chatVisible = visibleChatWidthPx();
+        int explorerVisible = visibleExplorerWidthPx();
+        int editorVisible = 0; // full screen, over everything
+        if (chatVisible > 0) {
+            if (chatOnLeft) leftCover = Math.max(leftCover, chatVisible);
+            else rightCover = Math.max(rightCover, chatVisible);
+        }
+        int side = Math.max(explorerVisible, editorVisible);
+        if (side > 0) {
+            if (explorerOnLeft) leftCover = Math.max(leftCover, side);
+            else rightCover = Math.max(rightCover, side);
+        }
+        return new int[]{leftCover, rightCover};
+    }
+
     /** How much of the chat panel is currently on-screen (accounts for slide translation). */
     private int visibleChatWidthPx() {
         if (chatPanel == null) return 0;
@@ -2868,7 +3957,58 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         String base = bridge.getBaseUrl();
         if (relPath.startsWith("http")) return relPath;
         String name = relPath.startsWith(".artifacts/") ? relPath.substring(".artifacts/".length()) : relPath;
-        return bridge.withToken(base + "/artifacts/" + name);
+        // The page is given the app's colours, so a visualization matches whichever theme is on.
+        String theme = artifactThemeToken();
+        String url = base + "/artifacts/" + name + (theme.isEmpty() ? "" : "?theme=" + theme);
+        return bridge.withToken(url);
+    }
+
+    /**
+     * The app's palette as the computer's artifact pages expect it (?theme=): base64url JSON of
+     * colours. Series colours are fixed per light/dark so every plot stays legible on any theme.
+     */
+    String artifactThemeToken() {
+        try {
+            boolean dark = !ThemeConfig.appThemeById(appThemeId).light;
+            JSONObject o = new JSONObject();
+            o.put("bg", rgbHex(M3_SURFACE));
+            o.put("surface", rgbHex(M3_SURFACE_CONTAINER));
+            o.put("surfaceAlt", rgbHex(M3_SURFACE_CONTAINER_HIGHEST));
+            o.put("outline", rgbHex(M3_OUTLINE_VARIANT));
+            o.put("fg", rgbHex(M3_ON_SURFACE));
+            o.put("muted", rgbHex(M3_ON_SURFACE_VARIANT));
+            o.put("accent", rgbHex(M3_PRIMARY));
+            o.put("accentSoft", rgbHex(M3_PRIMARY_CONTAINER));
+            o.put("grid", rgbHex(blendColor(M3_OUTLINE_VARIANT, M3_SURFACE, 0.55f)));
+            o.put("s1", dark ? "#6FD3E0" : "#1F6F7A");
+            o.put("s2", dark ? "#FF9E80" : "#C0492C");
+            o.put("s3", dark ? "#C5AEFF" : "#7A5AA6");
+            o.put("warn", dark ? "#F2C078" : "#8A5300");
+            o.put("dark", dark ? 1 : 0);
+            return Base64.encodeToString(o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String rgbHex(int argb) {
+        return String.format(java.util.Locale.ROOT, "#%06X", argb & 0xFFFFFF);
+    }
+
+    /** {@code a} over {@code b}, {@code t} of the way to {@code a}, opaque. */
+    private static int blendColor(int a, int b, float t) {
+        int r = Math.round(((a >> 16) & 0xFF) * t + ((b >> 16) & 0xFF) * (1 - t));
+        int g = Math.round(((a >> 8) & 0xFF) * t + ((b >> 8) & 0xFF) * (1 - t));
+        int bl = Math.round((a & 0xFF) * t + (b & 0xFF) * (1 - t));
+        return 0xFF000000 | (r << 16) | (g << 8) | bl;
+    }
+
+    /** The theme changed: open visualizations are asked for again, in the new colours. */
+    void refreshArtifactTheme() {
+        conversations.refreshChatArtifacts();
+        artifacts.reloadArtifactOverlays();
+        codeEditor.reloadEditorViz();
     }
 
     @Override
@@ -2889,6 +4029,17 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     @Override
     public void onChatSelection(String webId, String source, float x, float y) {
         runOnUiThread(() -> chatView.showChatSelectionChip(webId, source, x, y));
+    }
+
+    @Override
+    public boolean showVizMenu(String webId, String json, float x, float y) {
+        // Called on the web view's JS thread.
+        runOnUiThread(() -> {
+            if (isDead()) return;
+            WebView web = "mini".equals(webId) && miniChat != null ? miniChat.webView() : chatWeb;
+            VizControls.showChatMenu(this, web, json, x, y);
+        });
+        return true;
     }
 
     static final int M3_BUTTON_TEXT = 0;
@@ -2944,6 +4095,46 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
 
     void statusToastShort(String message) {
         snackbar(message, false);
+    }
+
+    /** Chat / JS bridge: whether a visualization in the chat is saved (has its .viz entry). */
+    @Override
+    public boolean artifactSaved(String relPath) {
+        String viz = ChatJsBridge.vizPathFor(relPath);
+        if (viz == null || localWorkspace == null) return false;
+        try {
+            return localWorkspace.resolve(viz).isFile();
+        } catch (java.io.IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Chat / JS bridge: Save under a visualization in the chat. Writes its (empty)
+     * visualizations/{stem}.viz entry, which puts it in the explorer and recent documents; until
+     * then it lives only in the reply. The chat already shows Saved; a failure takes that back.
+     */
+    @Override
+    public void saveArtifact(String relPath) {
+        runOnUiThread(() -> {
+            final String viz = ChatJsBridge.vizPathFor(relPath);
+            if (viz == null || workspace == null) return;
+            if (artifactSaved(relPath)) return;
+            workspace.writeFile(viz, "", new BridgeClient.Callback<BridgeClient.FileContent>() {
+                @Override
+                public void onSuccess(BridgeClient.FileContent file) {
+                    if (isDead()) return;
+                    snackbar("Saved to Visualizations", false);
+                }
+
+                @Override
+                public void onError(String message) {
+                    if (isDead()) return;
+                    conversations.evalChatJs("inkArtifactSaved(" + JSONObject.quote(relPath) + ",false)");
+                    snackbar("Could not save the visualization", false);
+                }
+            });
+        });
     }
 
     /**
@@ -3005,6 +4196,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         // On a phone a side panel covers the whole screen: square corners, so none show
         // against the display's own rounded corners.
         if (compactScreen()) r = 0f;
+        return panelCornerRadii(onLeft, roundCanvasEdge, roundScreenEdge, r);
+    }
+
+    /** Corner radii for a panel on one side, on every screen size (a phone's explorer too). */
+    float[] panelCornerRadii(boolean onLeft, boolean roundCanvasEdge, boolean roundScreenEdge, float r) {
         float screen = roundScreenEdge ? r : 0f;
         float canvas = roundCanvasEdge ? r : 0f;
         if (onLeft) {
@@ -3029,12 +4225,24 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         return Math.min(dp(dpWanted), screenWidthPx() - dp(32));
     }
 
-    /** On a phone, opening a side panel puts the others away. */
+    /**
+     * Opening a panel puts away what it would sit under or cover. An open file is shown as a
+     * document is, under the top bar: opening one puts the explorer away (and, on a phone, the
+     * full-screen chat); the explorer and the tablet's chat slide over it like over a page.
+     */
     void closeOtherPanelsIfCompact(String keep) {
+        if ("editor".equals(keep)) {
+            if (!explorerCollapsed) explorer.hideFolderExplorer();
+            if (compactScreen() && !chatCollapsed) chatView.animateChatToCollapsed();
+            return;
+        }
         if (!compactScreen()) return;
         if (!"chat".equals(keep) && !chatCollapsed) chatView.animateChatToCollapsed();
-        if (!"explorer".equals(keep) && !explorerCollapsed) explorer.hideFolderExplorer();
-        if (!"editor".equals(keep) && !editorCollapsed) codeEditor.closeEditorPanel();
+        if ("chat".equals(keep)) {
+            if (!explorerCollapsed) explorer.hideFolderExplorer();
+            // An open file stays open under the chat, as a PDF does: closing the chat shows it
+            // again (it used to be closed, so the PDF under it came back instead).
+        }
     }
 
     int clampSidePanelWidth(int w, int min) {
@@ -3063,7 +4271,34 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     }
 
     /** Matches the canvas-pane inset animation so panel and canvas move together. */
-    private static final int PANEL_SLIDE_MS = 220;
+
+    /** A flick at least this fast (dp/s) decides a side panel's slide on its own. */
+    private static final float PANEL_FLING_DP_S = 250f;
+    /**
+     * Swipe angle for taking a side-panel slide: sideways travel must beat this many
+     * times the vertical travel. Low enough that a loose diagonal swipe still counts.
+     */
+    static final float PANEL_SWIPE_RATIO = 0.9f;
+
+    /**
+     * Letting go of a side panel that was being dragged: whether it ends closed.
+     * {@code progress} is 0 open … 1 closed, {@code flingTowardClose} the release
+     * velocity (positive toward closing). A short pull is enough: an open panel
+     * closes once dragged a quarter of the way, a closed one opens a quarter out.
+     */
+    /** Speed (px/s) a side panel was let go at, for the slide right after it; 0 when tapped. */
+    private float panelReleaseSpeed;
+    private long panelReleasedAt;
+
+    boolean panelSnapsClosed(float progress, float flingTowardClose, boolean wasCollapsed) {
+        // The slide that follows goes on at the finger's speed.
+        panelReleaseSpeed = Math.abs(flingTowardClose);
+        panelReleasedAt = android.os.SystemClock.uptimeMillis();
+        if (Math.abs(flingTowardClose) > PANEL_FLING_DP_S * getResources().getDisplayMetrics().density) {
+            return flingTowardClose > 0f;
+        }
+        return wasCollapsed ? progress > 0.75f : progress > 0.25f;
+    }
 
     /**
      * Slides a side panel to {@code to}. Panels used to snap: 1eabfcf replaced the
@@ -3076,6 +4311,9 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
      *                  already at the target)
      */
     ValueAnimator slidePanelTo(View panel, float to, Runnable onUpdate, Runnable onSettled) {
+        // Only for the slide that very release starts, not for a tap later on.
+        float speed = android.os.SystemClock.uptimeMillis() - panelReleasedAt < 100L ? panelReleaseSpeed : 0f;
+        panelReleaseSpeed = 0f;
         if (panel == null) return null;
         float from = panel.getTranslationX();
         if (Math.abs(to - from) < 0.5f) {
@@ -3085,17 +4323,27 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             updateToolPillPosition();
             return null;
         }
-        ValueAnimator anim = ValueAnimator.ofFloat(from, to);
-        anim.setDuration(PANEL_SLIDE_MS);
-        anim.setInterpolator(new DecelerateInterpolator());
-        anim.addUpdateListener(a -> {
-            panel.setTranslationX((Float) a.getAnimatedValue());
+        // A slow drag let go short of the threshold may still move the other way: that is not
+        // carried on, the panel starts from rest.
+        if (speed <= PANEL_FLING_DP_S * getResources().getDisplayMetrics().density) speed = 0f;
+        ValueAnimator anim = Motion.settle(from, to, Math.signum(to - from) * speed, x -> {
+            panel.setTranslationX(x);
             if (onUpdate != null) onUpdate.run();
             updateToolPillPosition();
         });
         anim.addListener(new AnimatorListenerAdapter() {
+            private boolean caught;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                caught = true;
+            }
+
             @Override
             public void onAnimationEnd(Animator animation) {
+                // Caught on its way by a finger (or turned round): it stays where it is, under
+                // that finger. Finishing here made it jump to its end first.
+                if (caught) return;
                 panel.setTranslationX(to);
                 if (onUpdate != null) onUpdate.run();
                 // Anything gated on the panel being *fully* expanded has to be
@@ -3119,12 +4367,18 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
-        if (requestCode != REQ_RECORD_AUDIO) return;
-        if (results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            dictation.startVoiceRecording();
-        } else {
-            conversations.appendChat("warn", "dictation needs microphone access");
+        if (requestCode == Extensions.REQ_EXTENSION_PERMISSIONS) {
+            extensions.onPermissionsResult();
+            return;
         }
+        if (requestCode == REQ_LEND_MIC) {
+            dictation.onLendPermissionResult(
+                    results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+            return;
+        }
+        if (requestCode != REQ_RECORD_AUDIO) return;
+        dictation.onMicPermissionResult(
+                results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
 
     // ---- Presentation mode: the current page, whole, on a second screen -----------
@@ -3182,8 +4436,25 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         return v;
     }
 
+    /** An idle icon drawn in the error colour: the trash cans that delete something. */
+    void applyIconDestructive(ImageView v) {
+        if (v == null) return;
+        applyIconSelected(v, false);
+        v.setColorFilter(new PorterDuffColorFilter(M3Dialog.ERROR, PorterDuff.Mode.SRC_IN));
+    }
+
+    /** Which icons {@link #applyIconSelected} last showed as selected (for the phone's tiles). */
+    private final java.util.WeakHashMap<View, Boolean> iconSelectedState = new java.util.WeakHashMap<>();
+
+    boolean iconSelected(View v) {
+        return Boolean.TRUE.equals(iconSelectedState.get(v));
+    }
+
     void applyIconSelected(ImageView v, boolean selected) {
         if (v == null) return;
+        if (!Boolean.valueOf(selected).equals(iconSelectedState.put(v, selected)) && phoneToolMenu != null) {
+            phoneToolMenu.onIconStateChanged();
+        }
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.OVAL);
         if (selected) {
@@ -3210,7 +4481,11 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
             android.graphics.drawable.Drawable content, boolean oval) {
         GradientDrawable mask = new GradientDrawable();
         if (oval) mask.setShape(GradientDrawable.OVAL);
-        else mask.setCornerRadius(dp(12));
+        else {
+            // The highlight fills the button's own shape: a pill's is a pill.
+            float r = content instanceof GradientDrawable ? ((GradientDrawable) content).getCornerRadius() : 0f;
+            mask.setCornerRadius(r > 0f ? r : dp(12));
+        }
         mask.setColor(0xFFFFFFFF);
         return new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(hoverTint()), content, mask);
@@ -3293,7 +4568,9 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
         int w = v.getWidth();
         int h = v.getHeight();
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        if (w <= 0 || h <= 0 || w > dm.widthPixels * 0.6f || h > dm.heightPixels * 0.5f) {
+        // Wide rows (a list, a drawer) answer a touch too; only big surfaces are left alone.
+        if (w <= 0 || h <= 0 || h > dm.heightPixels * 0.5f
+                || (w > dm.widthPixels * 0.6f && h > dp(96))) {
             return true;
         }
         boolean oval = false;
@@ -3474,7 +4751,16 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
     }
 
     @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        if (autoTracker != null && ev.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE) {
+            autoTracker.onHover(ev);
+        }
+        return super.dispatchGenericMotionEvent(ev);
+    }
+
+    @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (autoTracker != null && event.getAction() == KeyEvent.ACTION_DOWN) autoTracker.onKey();
         int code = event.getKeyCode();
         boolean ctrl = event.isCtrlPressed()
                 || (event.getMetaState() & KeyEvent.META_META_ON) != 0;
@@ -3565,20 +4851,13 @@ public class MainActivity extends Activity implements ChatJsBridge.Host {
                 canvas.copySelectionToClipboard();
                 return true;
             }
-            if (code == KeyEvent.KEYCODE_V && canvas != null && canvas.hasCanvasClipboard()
-                    && !conversations.chatInputHasFocus() && canvasPaste.loadClipboardBitmap(true) == null) {
-                hideSoftKeyboard();
-                float[] c = canvas.getViewCenterWorld();
-                if (canvas.pasteClipboardAt(c[0], c[1])) persistence.scheduleSave();
-                return true;
-            }
             if (code == KeyEvent.KEYCODE_V) {
                 hideSoftKeyboard();
-                if (canvasPaste.tryPasteImageToCanvas()) return true;
-                // Text pasted into the document lands as a text box at the view centre.
-                if (!conversations.chatInputHasFocus() && canvas != null && canvas.hasDocument()) {
+                // On the canvas: whatever was copied last, at the view centre. In the chat:
+                // the same clipboard, as an attachment.
+                if (!conversations.chatInputHasFocus() && canvas != null) {
                     float[] c = canvas.getViewCenterWorld();
-                    if (canvasPaste.tryPasteTextAt(c[0], c[1])) {
+                    if (canvasPaste.pasteAt(c[0], c[1])) {
                         persistence.scheduleSave();
                         return true;
                     }

@@ -10,7 +10,6 @@ import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewTreeObserver;
 import android.view.ViewOutlineProvider;
 
 /**
@@ -63,6 +62,12 @@ final class SketchStyle {
         shadow(v);
     }
 
+    /** Takes border and shadow off {@code v}, whose background is about to be replaced by a flat one. */
+    static void flatten(View v) {
+        restorePadding(v);
+        v.setTag(TAG_PLAIN_BG, null);
+    }
+
     /** Soft shadow colours: none under an Inkside theme, the platform's black otherwise. */
     static void shadow(View v) {
         int c = on ? 0 : 0xFF000000;
@@ -79,19 +84,7 @@ final class SketchStyle {
         }
     }
 
-    /**
-     * Keeps a window free of soft shadows while an Inkside theme is on, including views added
-     * later (their elevation and translationZ cast shadows unless their colours are cleared).
-     */
-    static void watch(View root) {
-        root.getViewTreeObserver().addOnGlobalLayoutListener(
-                new ViewTreeObserver.OnGlobalLayoutListener() {
-                    @Override
-                    public void onGlobalLayout() {
-                        if (on) shadowTree(root);
-                    }
-                });
-    }
+    // Windows are kept free of soft shadows by ThemeGuard.watch, which also keeps them in the theme.
 
     /**
      * A card drawn straight on a canvas (gesture menus): the offset ink shadow, the fill from

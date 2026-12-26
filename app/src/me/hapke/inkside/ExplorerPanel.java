@@ -22,6 +22,8 @@ final class ExplorerPanel {
     private View explorerScrim;
 
     private boolean explorerPanelDragging = false;
+    /** A second finger came down in this touch: it is not a one-finger drag of the panel. */
+    private boolean explorerMultiTouch = false;
     private float explorerSlideStartRawX;
     private float explorerSlideStartTx;
     private float explorerDragStartRawX;
@@ -47,6 +49,11 @@ final class ExplorerPanel {
      * the editor tracks it frame-by-frame. When settled and open, uses the full
      * panel width so a transient 0-width reading cannot leave the editor underneath.
      */
+    /** On a phone the explorer leaves this much of the screen beside it, in dp. */
+    private static final int EXPLORER_PHONE_GAP = 56;
+    /** ... and is as wide as a phone's drawer otherwise: file names need the room. */
+    private static final int EXPLORER_PHONE_W = 320;
+
     int explorerOpenOffsetPx() {
         if (act.explorerCollapsed || act.explorerPanel == null) return 0;
         if (explorerPanelDragging
@@ -58,6 +65,10 @@ final class ExplorerPanel {
 
     int explorerPanelWidth() {
         if (act.explorerPanelWidthPx <= 0) act.explorerPanelWidthPx = act.dp(MainActivity.EXPLORER_PANEL_W);
+        // Phone: a side panel too, not the whole screen; a strip of what is behind stays in view.
+        if (act.compactScreen()) {
+            return Math.min(act.dp(EXPLORER_PHONE_W), act.screenWidthPx() - act.dp(EXPLORER_PHONE_GAP));
+        }
         return act.clampSidePanelWidth(act.explorerPanelWidthPx, act.dp(MainActivity.EXPLORER_PANEL_MIN_W));
     }
 
@@ -230,9 +241,85 @@ final class ExplorerPanel {
         animateExplorerSlide(false);
     }
 
+    /** Phone: the strip beside the explorer closes it at a tap, as a side sheet does. */
+    private View outsideCatcher;
+
+    private void showOutsideCatcher() {
+        if (!act.compactScreen() || act.rootLayout == null || act.explorerPanel == null) return;
+        if (outsideCatcher == null) {
+            outsideCatcher = new View(act);
+            outsideCatcher.setContentDescription("Close the explorer");
+            outsideCatcher.setBackgroundColor(0xFF000000); // theme-ok: a scrim, see dimBehind
+            outsideCatcher.setAlpha(0f);
+            outsideCatcher.setOnTouchListener((v, ev) -> {
+                // Already on its way out: the page gets its touches back at once.
+                if (act.explorerCollapsed && !explorerPanelDragging) return false;
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) hideFolderExplorer();
+                return true;
+            });
+        }
+        if (outsideCatcher.getParent() != act.rootLayout) {
+            if (outsideCatcher.getParent() instanceof ViewGroup) {
+                ((ViewGroup) outsideCatcher.getParent()).removeView(outsideCatcher);
+            }
+            act.rootLayout.addView(outsideCatcher, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            outsideCatcher.bringToFront();
+        }
+        act.explorerPanel.bringToFront();
+        if (act.explorerEdgeDrag != null) act.explorerEdgeDrag.bringToFront();
+    }
+
+    /** What is beside the explorer on a phone darkens as far as the explorer is out. */
+    private void dimBehind(float translationX) {
+        if (outsideCatcher == null) return;
+        float closed = Math.abs(explorerClosedTranslation());
+        float out = closed < 1f ? 0f : 1f - Math.min(1f, Math.abs(translationX) / closed);
+        outsideCatcher.setAlpha(0.5f * out);
+        fadeChatButton(out);
+    }
+
+    /** The chat button floats above the scrim: it leaves with the page instead of shining through. */
+    private void fadeChatButton(float out) {
+        View b = act.chatCanvasFab;
+        if (b == null || !act.chatCollapsed || !act.aiEnabled) return;
+        if (b.getVisibility() == View.GONE) return;
+        b.setAlpha(1f - out);
+        b.setVisibility(out > 0.98f ? View.INVISIBLE : View.VISIBLE);
+    }
+
+    private void hideOutsideCatcher() {
+        if (act.compactScreen()) fadeChatButton(0f);
+        if (outsideCatcher != null && outsideCatcher.getParent() instanceof ViewGroup) {
+            ((ViewGroup) outsideCatcher.getParent()).removeView(outsideCatcher);
+        }
+    }
+
+    /**
+     * A quick note from the explorer's Inbox, as a text box in the middle of the view — as if
+     * pasted there. On a phone the explorer covers the page, so it goes away to show the box.
+     */
+    private void placeQuickNote(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        if (act.canvas == null) {
+            act.snackbar("Open a document first", false);
+            return;
+        }
+        float[] c = act.canvas.getViewCenterWorld();
+        act.canvas.addTextFieldWithText(text.trim(), c[0], c[1]);
+        act.persistence.scheduleSave();
+        act.canvasAgent.pushCanvasStateToBridge();
+        if (act.compactScreen()) hideFolderExplorer();
+    }
+
     void hideFolderExplorer() {
         if (act.explorerPanel == null) return;
-        if (act.folderExplorer != null) act.folderExplorer.persistScroll();
+        if (act.folderExplorer != null) {
+            act.folderExplorer.persistScroll();
+            // A search is for finding one file now; the next opening shows the list again.
+            act.folderExplorer.clearSearch();
+        }
         animateExplorerSlide(true);
     }
 
@@ -243,11 +330,25 @@ final class ExplorerPanel {
             // Intercept horizontal swipes inside the panel to slide it (same as chat).
             act.explorerPanel = new FrameLayout(act) {
                 @Override
+                public void setTranslationX(float x) {
+                    dimBehind(x);
+                    // Hidden while out of view (MainActivity.settleOffscreenPanels): moving back in
+                    // has to show it, or the slide would never draw.
+                    act.revealPanel(this, x);
+                    super.setTranslationX(x);
+                }
+
+                @Override
                 public boolean onInterceptTouchEvent(MotionEvent ev) {
                     if (act.explorerCollapsed || explorerPanelDragging) return false;
                     final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                    // Only one finger drags the explorer itself closed: two are a pinch or
+                    // a scroll, never a slide of the panel.
+                    if (ev.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) explorerMultiTouch = true;
+                    if (explorerMultiTouch && ev.getActionMasked() != MotionEvent.ACTION_DOWN) return false;
                     switch (ev.getActionMasked()) {
                         case MotionEvent.ACTION_DOWN:
+                            explorerMultiTouch = false;
                             explorerDragStartRawX = ev.getRawX();
                             explorerDragStartRawY = ev.getRawY();
                             explorerSlideStartRawX = ev.getRawX();
@@ -257,7 +358,7 @@ final class ExplorerPanel {
                             float dx = ev.getRawX() - explorerDragStartRawX;
                             float dy = ev.getRawY() - explorerDragStartRawY;
                             if (Math.abs(dx) < slop && Math.abs(dy) < slop) return false;
-                            if (Math.abs(dx) <= Math.abs(dy) * 1.15f) return false;
+                            if (Math.abs(dx) <= Math.abs(dy) * MainActivity.PANEL_SWIPE_RATIO) return false;
                             boolean towardClose = act.explorerOnLeft ? dx < 0f : dx > 0f;
                             if (!towardClose) return false;
                             explorerPanelDragging = true;
@@ -317,17 +418,25 @@ final class ExplorerPanel {
             act.folderExplorer = new FolderExplorerView(act, act.workspace, new FolderExplorerView.Listener() {
                 @Override
                 public void onOpenFile(String path) {
+                    if (PackageOpener.handles(path)) {
+                        act.packageOpener.open(path);
+                        return;
+                    }
                     act.codeEditor.openScriptEditor(path);
+                    // A file is shown full screen: the explorer gets out of its way.
+                    hideFolderExplorer();
                 }
 
                 @Override
                 public void onOpenPdfDocument(String path) {
                     act.documents.openPdfDocument(path);
+                    if (act.compactScreen()) hideFolderExplorer();
                 }
 
                 @Override
                 public void onOpenViz(String path) {
                     act.codeEditor.openVizFile(path);
+                    hideFolderExplorer();
                 }
 
                 @Override
@@ -336,13 +445,36 @@ final class ExplorerPanel {
                 }
 
                 @Override
+                public void onDeletedNotice(String path, String trashed) {
+                    TrashDialog.offerUndo(act, path, trashed);
+                }
+
+                @Override
                 public void onFilesMutated() {
                     act.refreshFileViews();
                 }
 
                 @Override
+                public void onPullToSync(Runnable done) {
+                    act.computers.syncFromPull(done);
+                }
+
+                @Override
                 public void onPathChanged(String from, String to) {
                     act.canvasAgent.onWorkspacePathChanged(from, to);
+                    RecentFiles.pathChanged(act, from, to);
+                }
+
+                @Override
+                public void onPlaceViz(String path) {
+                    act.artifacts.placeVizOnPage(path, null);
+                    if (act.compactScreen()) hideFolderExplorer();
+                }
+
+                @Override
+                public String currentPath() {
+                    if (!act.editorCollapsed && act.scriptEditorPath != null) return act.scriptEditorPath;
+                    return act.canvas != null ? act.canvas.getDocumentPath() : null;
                 }
 
                 @Override
@@ -351,8 +483,48 @@ final class ExplorerPanel {
                 }
 
                 @Override
+                public void onUploadAs(String dir, String role) {
+                    act.transfers.startUploadInto(dir, role);
+                }
+
+                @Override
+                public void onCameraInto(String dir) {
+                    act.photos.camera(PhotoPicker.toFolder(dir));
+                }
+
+                @Override
+                public void onGalleryInto(String dir) {
+                    act.photos.gallery(PhotoPicker.toFolder(dir), true);
+                }
+
+                @Override
+                public void onDownload(String path, boolean isDir) {
+                    act.downloads.start(path, isDir);
+                }
+
+                @Override
                 public void onDownloadFile(String path) {
-                    act.transfers.downloadWorkspaceFile(path);
+                    act.downloads.start(path, false);
+                }
+
+                @Override
+                public void onPrintForNeoPen(String path) {
+                    act.neoPen.printExisting(path);
+                }
+
+                @Override
+                public boolean neoPenAvailable() {
+                    return act.neoPen.available();
+                }
+
+                @Override
+                public void onUseInChat(String path, String role) {
+                    act.conversations.attachWorkspaceFile(path, role);
+                }
+
+                @Override
+                public void onAddToChat(String path, boolean isDir) {
+                    act.conversations.attachWorkspaceFile(path, "", isDir);
                 }
 
                 @Override
@@ -370,6 +542,11 @@ final class ExplorerPanel {
                 @Override
                 public void onDismiss() {
                     hideFolderExplorer();
+                }
+
+                @Override
+                public void onPlaceQuickNote(String text) {
+                    placeQuickNote(text);
                 }
             });
             act.folderExplorer.setTopInset(act.statusBarHeight());
@@ -431,20 +608,21 @@ final class ExplorerPanel {
 
     void refreshExplorerPanelBackground() {
         if (explorerScrim == null) return;
-        boolean editorStacked = !act.editorCollapsed && act.codeEditor.visibleEditorWidthPx() > act.dp(8);
-        float[] radii = act.sidePanelCornerRadii(
-                act.explorerOnLeft,
-                /* roundCanvasEdge */ !editorStacked,
-                /* roundScreenEdge */ false);
+        // A side panel on every screen, over the canvas or an open file: rounded on the inner edge.
+        float[] radii = explorerCornerRadii();
         GradientDrawable g = new GradientDrawable();
         g.setColor(act.M3_SURFACE_CONTAINER);
         g.setCornerRadii(radii);
-        if (!act.compactScreen()) SketchStyle.border(g, act.getResources().getDisplayMetrics().density);
+        SketchStyle.border(g, act.getResources().getDisplayMetrics().density);
         explorerScrim.setBackground(g);
         if (act.explorerPanel != null) {
             act.explorerPanel.setBackgroundColor(0x00000000);
             applyExplorerPanelClip();
         }
+    }
+
+    private float[] explorerCornerRadii() {
+        return act.panelCornerRadii(act.explorerOnLeft, true, false, act.dp(MainActivity.CHAT_BG_CORNER));
     }
 
     private void applyExplorerPanelClip() {
@@ -456,8 +634,7 @@ final class ExplorerPanel {
                 int w = view.getWidth();
                 int h = view.getHeight();
                 if (w <= 0 || h <= 0) return;
-                boolean editorStacked = !act.editorCollapsed && act.codeEditor.visibleEditorWidthPx() > act.dp(8);
-                float[] radii = act.sidePanelCornerRadii(act.explorerOnLeft, !editorStacked, false);
+                float[] radii = explorerCornerRadii();
                 Path path = new Path();
                 path.addRoundRect(0, 0, w, h, radii, Path.Direction.CW);
                 outline.setPath(path);
@@ -468,6 +645,8 @@ final class ExplorerPanel {
 
     void applyExplorerCollapsed(boolean collapsed) {
         act.explorerCollapsed = collapsed;
+        if (collapsed) hideOutsideCatcher();
+        else if (act.explorerPanel != null) showOutsideCatcher();
         // Budgets depend on which panels are open.
         act.rebudgetPanelWidths(act.explorerPanel);
         if (act.explorerSlideAnim != null) act.explorerSlideAnim.cancel();
@@ -501,13 +680,18 @@ final class ExplorerPanel {
         act.explorerCollapsed = collapsedEnd;
         // Budgets depend on which panels are open.
         act.rebudgetPanelWidths(act.explorerPanel);
+        // Closing, it goes once the panel is out: it fades with it.
+        if (!collapsedEnd) showOutsideCatcher();
         // Keep the editor glued to the explorer's live edge for the whole slide —
         // a one-shot sync at the start used the still-closed width (0) and left the
         // editor under the explorer until something else nudged it.
         act.explorerSlideAnim = act.slidePanelTo(
                 act.explorerPanel, collapsedEnd ? explorerClosedTranslation() : 0f,
                 act.codeEditor::syncEditorOffset,
-                this::syncExplorerResizeHandleVisibility);
+                () -> {
+                    syncExplorerResizeHandleVisibility();
+                    if (act.explorerCollapsed) hideOutsideCatcher();
+                });
         act.codeEditor.syncEditorOffset();
         if (collapsedEnd) {
             setExplorerResizeHandleVisible(false);
@@ -544,8 +728,9 @@ final class ExplorerPanel {
                     float dy = event.getRawY() - explorerDragStartRawY;
                     if (!explorerPanelDragging) {
                         if (Math.abs(dx) < slop && Math.abs(dy) < slop) return true;
-                        if (Math.abs(dx) <= Math.abs(dy) * 1.2f) return true;
+                        if (Math.abs(dx) <= Math.abs(dy) * MainActivity.PANEL_SWIPE_RATIO) return true;
                         explorerPanelDragging = true;
+                        showOutsideCatcher();
                         setExplorerResizeHandleVisible(false);
                     }
                     float next = explorerSlideStartTx + (event.getRawX() - explorerSlideStartRawX);
@@ -562,7 +747,11 @@ final class ExplorerPanel {
                         act.explorerVelocityTracker.recycle();
                         act.explorerVelocityTracker = null;
                     }
-                    if (explorerPanelDragging) snapExplorerFromGesture(vx);
+                    // Also when a finger only caught it on its way and let go again.
+                    float rest = act.explorerCollapsed ? explorerClosedTranslation() : 0f;
+                    if (explorerPanelDragging || Math.abs(act.explorerPanel.getTranslationX() - rest) > 0.5f) {
+                        snapExplorerFromGesture(vx);
+                    }
                     explorerPanelDragging = false;
                     syncExplorerResizeHandleVisibility();
                     act.codeEditor.syncEditorResizeHandleVisibility();
@@ -604,13 +793,7 @@ final class ExplorerPanel {
         } else {
             progress = tx / closed;
         }
-        boolean close;
         float fling = act.explorerOnLeft ? -velocityX : velocityX;
-        if (Math.abs(fling) > 800f) {
-            close = fling > 0f;
-        } else {
-            close = progress > 0.45f;
-        }
-        animateExplorerSlide(close);
+        animateExplorerSlide(act.panelSnapsClosed(progress, fling, act.explorerCollapsed));
     }
 }

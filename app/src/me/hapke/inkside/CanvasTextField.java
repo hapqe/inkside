@@ -23,10 +23,10 @@ final class CanvasTextField {
                     + "(?:^|[^\\\\$])\\$(?:[^$\\\\\\n]|\\\\.)+?\\$(?!\\$)",
             Pattern.MULTILINE);
 
-    private static int chromeFill = 0xFF26262F;
-    private static int chromeStroke = 0xFF3F3F46;
-    private static int chromeStrokeSelected = 0xFFC4B5FD;
-    private static int defaultTextColor = 0xFFF4F4F5;
+    private static int chromeFill = ThemeConfig.current().surfaceContainerHighest;
+    private static int chromeStroke = ThemeConfig.current().outlineVariant;
+    private static int chromeStrokeSelected = ThemeConfig.current().primary;
+    private static int defaultTextColor = ThemeConfig.current().onSurface;
 
     /** Theme text colour new fields start with. */
     static int defaultTextColor() {
@@ -85,6 +85,21 @@ final class CanvasTextField {
     /** Typeface.NORMAL / BOLD / ITALIC / BOLD_ITALIC */
     int typefaceStyle = newStyle;
 
+    /**
+     * The box as it was before its text turned into a rendered bitmap (which sizes the box to
+     * the bitmap). Going back to plain text, and re-rendering, use these instead of the
+     * bitmap's size, so a text → LaTeX → text round trip doesn't wrap differently, change
+     * height and drift. 0 = unknown.
+     */
+    private float plainWidth, plainHeight;
+    private boolean plainUserSized;
+
+    /** Width a plain render wraps at: what the box was before it was rendered. */
+    float renderMaxWidth(float droppedMax) {
+        if (plainWidth > 0f) return plainUserSized ? plainWidth : droppedMax;
+        return userSized ? width : droppedMax;
+    }
+
     private Bitmap latexBitmap;
     /** World units one latex bitmap pixel covers (plain text renders supersampled). */
     private float latexWorldPerPx = 1f;
@@ -104,7 +119,15 @@ final class CanvasTextField {
         this.id = UUID.randomUUID().toString();
         this.cx = cx;
         this.cy = cy;
-        this.text = "Text";
+        this.text = "";
+    }
+
+    /** What an empty plain box shows until something is written in it (on screen only). */
+    static final String PLACEHOLDER = "Text";
+
+    /** A plain box with nothing written in it yet: drawn as a placeholder, still a full text box. */
+    boolean isEmptyText() {
+        return !contentBlock && (text == null || text.trim().isEmpty());
     }
 
     static boolean containsLatex(String t) {
@@ -171,6 +194,11 @@ final class CanvasTextField {
             // Size the box to the rendered content (no extra empty height that
             // looks like a clipped text field).
             float pad = contentBlock ? 8f : 0f;
+            if (!contentBlock && plainWidth <= 0f) {
+                plainWidth = width;
+                plainHeight = height;
+                plainUserSized = userSized;
+            }
             float left = cx - width * 0.5f, top = cy - height * 0.5f;
             width = bmp.getWidth() * latexWorldPerPx + pad;
             height = bmp.getHeight() * latexWorldPerPx + pad;
@@ -186,10 +214,22 @@ final class CanvasTextField {
     }
 
     synchronized void clearLatexBitmap() {
+        boolean had = latexBitmap != null;
         if (latexBitmap != null && !latexBitmap.isRecycled()) {
             latexBitmap.recycle();
         }
         latexBitmap = null;
+        if (had && !contentBlock && plainWidth > 0f) {
+            // Back to plain text: the box it had before, from the same top-left corner.
+            float left = cx - width * 0.5f, top = cy - height * 0.5f;
+            width = plainWidth;
+            userSized = plainUserSized;
+            if (userSized && plainHeight > 0f) height = plainHeight;
+            cx = left + width * 0.5f;
+            cy = top + height * 0.5f;
+            plainWidth = 0f;
+            plainHeight = 0f;
+        }
     }
 
     private Typeface resolveTypeface() {
@@ -223,7 +263,10 @@ final class CanvasTextField {
         if (hasLatexBitmap()) return;
         ensureLayout();
         if (layout != null && !userSized) {
+            float top = cy - height * 0.5f;
             height = layout.getHeight() + 2f * insetY();
+            // Plain text grows down from its top, like typed text, not from its centre.
+            if (!contentBlock) cy = top + height * 0.5f;
         }
     }
 
@@ -240,6 +283,8 @@ final class CanvasTextField {
         cx = (left + right) * 0.5f;
         cy = (top + bottom) * 0.5f;
         userSized = true;
+        plainWidth = 0f;
+        plainHeight = 0f;
         layout = null;
         layoutKey = "";
         ensureLayout();
@@ -252,6 +297,8 @@ final class CanvasTextField {
         cx = (left + right) * 0.5f;
         cy = (top + bottom) * 0.5f;
         userSized = true;
+        plainWidth = 0f;
+        plainHeight = 0f;
         ensureLayout();
     }
 
@@ -299,12 +346,49 @@ final class CanvasTextField {
 
         ensureLayout();
         if (layout == null) return;
+        if (isEmptyText()) {
+            drawPlaceholder(canvas, b, selected);
+            return;
+        }
         canvas.save();
         canvas.clipRect(b);
         canvas.translate(b.left + insetX(), b.top + insetY());
         if (PenOutline.needed(color)) drawOutlinePass(canvas);
         layout.draw(canvas);
         canvas.restore();
+    }
+
+    private Paint placeholderFrame;
+
+    /**
+     * An empty box would be invisible, and so impossible to find again to tap, select,
+     * delete or add to the chat. It shows a faint hint in its own text style and, when not
+     * selected (the selection frame shows it then), a dashed outline of the box.
+     */
+    private void drawPlaceholder(Canvas canvas, RectF b, boolean selected) {
+        int faint = (color & 0x00FFFFFF) | 0x66000000;
+        textPaint.setStyle(Paint.Style.FILL);
+        textPaint.setColor(faint);
+        canvas.save();
+        canvas.clipRect(b);
+        canvas.drawText(PLACEHOLDER, b.left + insetX(),
+                b.top + insetY() + layout.getLineBaseline(0), textPaint);
+        canvas.restore();
+        textPaint.setColor(color);
+        if (selected) return;
+        if (placeholderFrame == null) {
+            placeholderFrame = new Paint(Paint.ANTI_ALIAS_FLAG);
+            placeholderFrame.setStyle(Paint.Style.STROKE);
+        }
+        float line = Math.max(1f, textSize * 0.06f);
+        placeholderFrame.setStrokeWidth(line);
+        placeholderFrame.setPathEffect(new android.graphics.DashPathEffect(
+                new float[]{line * 4f, line * 3f}, 0f));
+        placeholderFrame.setColor((color & 0x00FFFFFF) | 0x40000000);
+        float r = Math.min(b.height() * 0.25f, 8f);
+        float in = line * 0.5f;
+        canvas.drawRoundRect(b.left - in * 4f, b.top - in * 4f, b.right + in * 4f, b.bottom + in * 4f,
+                r, r, placeholderFrame);
     }
 
     /** Traces the glyphs in the outline colour (the layout's paint, set back to fill afterwards). */
@@ -389,6 +473,9 @@ final class CanvasTextField {
         d.userSized = userSized;
         d.contentBlock = contentBlock;
         d.plainOnly = plainOnly;
+        d.plainWidth = plainWidth;
+        d.plainHeight = plainHeight;
+        d.plainUserSized = plainUserSized;
         d.presentHidden = presentHidden;
         d.linkDoc = linkDoc;
         d.linkPage = linkPage;

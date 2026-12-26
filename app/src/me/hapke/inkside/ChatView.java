@@ -67,6 +67,8 @@ final class ChatView {
     private float tabsEdgeStartY;
     private boolean tabsEdgeTracking;
     private boolean tabsEdgeIntercepting;
+    /** The drag of that gesture is bringing the chats drawer in. */
+    private boolean tabsEdgeDrawer;
     private boolean chatPanelDragging = false;
 
     private float chatPanelDragStartRawX;
@@ -74,9 +76,12 @@ final class ChatView {
 
     private static final int CHAT_TOGGLE_SIZE = 44;
 
-    private static final int CHAT_FAB_INSET = 20;
+    /** The message box's round buttons (dp). */
+    private static final int COMPOSER_BUTTON = 36;
+
+    private static final int CHAT_FAB_INSET = 12;
     private static final int CHAT_EDGE_DRAG_W = 16;
-    private static final int CHAT_TABS_DRAWER_W = 260;
+    private static final int CHAT_TABS_DRAWER_W = 320;
 
     private static final float CHAT_PANEL_MAX_FRAC = 0.72f;
 
@@ -96,9 +101,22 @@ final class ChatView {
     }
 
     FrameLayout buildChat() {
-        // Intercept rightward horizontal swipes anywhere in the chat panel to open
-        // the chats switcher — not only a thin left-edge strip.
+        // Sideways swipes anywhere in the chat panel: toward the panel's outer edge slides
+        // it away; rightward from its inner part opens the chats switcher. The message
+        // list handles its own close swipes (attachChatWebHorizontalDrag), so this
+        // takes them over the composer, the header and the tabs.
         FrameLayout root = new FrameLayout(act) {
+            @Override
+            public void setTranslationX(float x) {
+                // Hidden while out of view (MainActivity.settleOffscreenPanels): moving back in
+                // has to show it, or the slide would never draw.
+                act.revealPanel(this, x);
+                super.setTranslationX(x);
+            }
+
+            private boolean closeDragging;
+            private boolean downOnWeb;
+
             @Override
             public boolean onInterceptTouchEvent(MotionEvent ev) {
                 if (act.chatCollapsed || act.chatResizing || chatTabsOpen || chatPanelDragging) {
@@ -111,24 +129,32 @@ final class ChatView {
                         tabsEdgeStartY = ev.getRawY();
                         tabsEdgeTracking = true;
                         tabsEdgeIntercepting = false;
+                        closeDragging = false;
+                        downOnWeb = isOnChatWeb(ev.getRawX(), ev.getRawY());
+                        // From the first touch on: a quick flick is over in a few events.
+                        trackDrawer(ev, true);
                         return false;
                     case MotionEvent.ACTION_MOVE: {
                         if (!tabsEdgeTracking || tabsEdgeIntercepting) {
                             return tabsEdgeIntercepting;
                         }
+                        trackDrawer(ev, false);
                         float dx = ev.getRawX() - tabsEdgeStartX;
                         float dy = ev.getRawY() - tabsEdgeStartY;
+                        boolean sideways = Math.abs(dx) > Math.abs(dy) * MainActivity.PANEL_SWIPE_RATIO;
+                        boolean towardClose = act.chatOnLeft ? dx < 0f : dx > 0f;
+                        boolean selecting = act.chatInput != null && act.chatInput.hasSelection();
+                        if (sideways && towardClose && Math.abs(dx) > slop && !selecting
+                                && !downOnWeb && inChatCloseZone(tabsEdgeStartX)) {
+                            beginCloseDrag(ev);
+                            return true;
+                        }
                         if (dx > slop * 2 && Math.abs(dx) > Math.abs(dy) * 1.15f) {
-                            // Chat on the right: outer-edge rightward swipe still closes
-                            // the panel — don't steal that for the switcher.
-                            if (!act.chatOnLeft && act.chatWeb != null && act.chatWeb.getWidth() > 0) {
-                                int[] loc = new int[2];
-                                act.chatWeb.getLocationOnScreen(loc);
-                                float localX = tabsEdgeStartX - loc[0];
-                                if (localX >= act.chatWeb.getWidth() - act.dp(56)) {
-                                    tabsEdgeTracking = false;
-                                    return false;
-                                }
+                            // Chat on the right: a rightward swipe outside the inner
+                            // third closes the panel — don't steal that for the switcher.
+                            if (!act.chatOnLeft && inChatCloseZone(tabsEdgeStartX)) {
+                                tabsEdgeTracking = false;
+                                return false;
                             }
                             // Let horizontally scrollable chat content keep the gesture.
                             if (act.chatWeb != null && (act.chatWebTouchScrollXState == 2
@@ -140,6 +166,10 @@ final class ChatView {
                                 return false;
                             }
                             tabsEdgeIntercepting = true;
+                            // The drawer catches up with the finger, less the slop.
+                            tabsEdgeStartX += slop * 2;
+                            tabsEdgeDrawer = prepareDrawer();
+                            if (tabsEdgeDrawer) setDrawerX(-chatTabsDrawerWidth() + ev.getRawX() - tabsEdgeStartX);
                             return true;
                         }
                         if (Math.abs(dy) > slop && Math.abs(dy) >= Math.abs(dx)) {
@@ -156,21 +186,62 @@ final class ChatView {
                 }
             }
 
+            private void beginCloseDrag(MotionEvent ev) {
+                closeDragging = true;
+                chatPanelDragging = true;
+                tabsEdgeTracking = false;
+                chatSlideStartRawX = ev.getRawX();
+                chatSlideStartTx = act.chatPanel != null ? act.chatPanel.getTranslationX() : 0f;
+                setChatResizeHandleVisible(false);
+                if (act.chatSlideAnim != null) act.chatSlideAnim.cancel();
+                if (act.chatVelocityTracker != null) act.chatVelocityTracker.recycle();
+                act.chatVelocityTracker = VelocityTracker.obtain();
+                act.chatVelocityTracker.addMovement(ev);
+            }
+
             @Override
             public boolean onTouchEvent(MotionEvent ev) {
+                if (closeDragging) {
+                    if (act.chatVelocityTracker != null) act.chatVelocityTracker.addMovement(ev);
+                    switch (ev.getActionMasked()) {
+                        case MotionEvent.ACTION_MOVE:
+                            setChatTranslation(chatSlideStartTx + (ev.getRawX() - chatSlideStartRawX));
+                            return true;
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL: {
+                            float vx = 0f;
+                            if (act.chatVelocityTracker != null) {
+                                act.chatVelocityTracker.computeCurrentVelocity(1000);
+                                vx = act.chatVelocityTracker.getXVelocity();
+                                act.chatVelocityTracker.recycle();
+                                act.chatVelocityTracker = null;
+                            }
+                            closeDragging = false;
+                            chatPanelDragging = false;
+                            snapChatFromGesture(vx);
+                            syncChatResizeHandleVisibility();
+                            return true;
+                        }
+                        default:
+                            return true;
+                    }
+                }
                 if (!tabsEdgeIntercepting) return super.onTouchEvent(ev);
-                final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                // The chats drawer comes in under the finger.
                 switch (ev.getActionMasked()) {
-                    case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL: {
-                        float dx = ev.getRawX() - tabsEdgeStartX;
-                        tabsEdgeIntercepting = false;
-                        tabsEdgeTracking = false;
-                        if (ev.getActionMasked() == MotionEvent.ACTION_UP && dx > slop * 2) {
-                            showChatTabsOverlay();
+                    case MotionEvent.ACTION_MOVE:
+                        if (tabsEdgeDrawer) {
+                            trackDrawer(ev, false);
+                            setDrawerX(-chatTabsDrawerWidth() + ev.getRawX() - tabsEdgeStartX);
                         }
                         return true;
-                    }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        tabsEdgeIntercepting = false;
+                        tabsEdgeTracking = false;
+                        if (tabsEdgeDrawer) releaseDrawer(ev);
+                        tabsEdgeDrawer = false;
+                        return true;
                     default:
                         return true;
                 }
@@ -240,6 +311,7 @@ final class ChatView {
         act.chatWeb.setBackgroundColor(0x00000000);
         act.chatWeb.setVerticalScrollBarEnabled(false);
         act.chatWeb.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        act.chatWeb.setHorizontalScrollBarEnabled(false);
         if (Build.VERSION.SDK_INT >= 21) {
             act.chatWeb.setBackground(null);
         }
@@ -262,23 +334,41 @@ final class ChatView {
         }
         act.chatWeb.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                return WebRendererGone.handle(view, detail);
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+                return leaveChatPage(view, request);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 act.chatWebReady = true;
+                act.chatMessageEditing = false;
                 view.setBackgroundColor(0x00000000);
                 applyChatWebTheme(ThemeConfig.appThemeById(act.appThemeId));
                 act.conversations.evalChatJs("setAll(" + JSONObject.quote(act.chatPlain.toString()) + ")");
+                act.conversations.syncRetryButton();
                 act.conversations.syncChatRunState();
                 act.conversations.resumeRunningSessions();
+                VoiceMode.get(act).addListener(voiceChanged);
+                voiceChanged.run();
             }
         });
         act.chatWeb.addJavascriptInterface(new ChatJsBridge(act), "AndroidBridge");
         act.chatWeb.loadUrl("file:///android_asset/chat/index.html");
         attachChatWebHorizontalDrag(act.chatWeb);
-        body.addView(act.chatWeb, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
+        // The conversation and, over it, the icon shown while the panel is resized: in one
+        // frame, so the page can lay itself out at the new width behind the icon.
+        FrameLayout webHolder = new FrameLayout(act);
+        webHolder.addView(act.chatWeb, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         chatResizePlaceholder = buildChatResizePlaceholder();
-        body.addView(chatResizePlaceholder, new LinearLayout.LayoutParams(
+        webHolder.addView(chatResizePlaceholder, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        body.addView(webHolder, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         act.attachScroll = new HorizontalScrollView(act);
@@ -300,16 +390,36 @@ final class ChatView {
                 }
                 return super.onTextContextMenuItem(id);
             }
+
+            // A long message scrolls inside the box instead of growing it until the
+            // buttons below are pushed off the screen: at most ~a third of the part of
+            // the window that is left visible (above the keyboard, if it is up).
+            private final android.graphics.Rect visible = new android.graphics.Rect();
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                getWindowVisibleDisplayFrame(visible);
+                int avail = visible.height() > 0 ? visible.height() : getRootView().getHeight();
+                if (avail > 0) {
+                    int cap = Math.max(act.dp(72), avail / 3);
+                    int mode = MeasureSpec.getMode(heightSpec);
+                    int size = MeasureSpec.getSize(heightSpec);
+                    if (mode == MeasureSpec.UNSPECIFIED || size > cap) {
+                        heightSpec = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST);
+                    }
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
         };
         act.chatInput.setHint(act.chatIdleHint());
         act.refreshLearningBadge();
         act.chatInput.setHintTextColor(act.M3_ON_SURFACE_VARIANT);
         act.chatInput.setTextColor(act.M3_ON_SURFACE);
-        act.chatInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        act.chatInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         act.chatInput.setMinLines(1);
+        // setSingleLine(false) resets maxLines to unlimited, so it has to come first.
+        act.chatInput.setSingleLine(false);
         act.chatInput.setMaxLines(5);
         act.chatInput.setMinHeight(act.dp(36));
-        act.chatInput.setSingleLine(false);
         act.chatInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEND);
         act.chatInput.setBackground(null);
         act.chatInput.setPadding(act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_MD));
@@ -333,6 +443,7 @@ final class ChatView {
                 if (cur != null && act.chatInput != null) {
                     cur.draft = act.chatInput.getText().toString();
                 }
+                syncSendLook();
                 act.persistence.scheduleSave();
             }
         });
@@ -366,71 +477,30 @@ final class ChatView {
                         return null;
                     });
         }
-        LinearLayout composerShell = new LinearLayout(act);
-        composerShell.setOrientation(LinearLayout.VERTICAL);
+        // The buttons right of the text.
         LinearLayout buttonRow = new LinearLayout(act);
         buttonRow.setOrientation(LinearLayout.HORIZONTAL);
         buttonRow.setGravity(Gravity.CENTER_VERTICAL);
-        composerShell.addView(buttonRow, MainActivity.matchWrap());
-        int composerPad = act.dp(8);
-        composerShell.setPadding(composerPad, composerPad, composerPad, composerPad);
+        // The bubble: its background lives on a frame around the composer, so the voice
+        // wave can lie in it, behind the text, between the buttons (setSpan below).
+        FrameLayout composerBubble = new FrameLayout(act);
         GradientDrawable composerBg = new GradientDrawable();
         composerBg.setCornerRadius(act.dp(MainActivity.CHAT_COMPOSER_RADIUS));
         composerBg.setColor(act.M3_SURFACE_CONTAINER_HIGHEST);
-        composerShell.setBackground(composerBg);
-        composerShell.setMinimumHeight(act.dp(MainActivity.CHAT_COMPOSER_MIN_H));
-        composerShell.setClipToOutline(true);
-        SketchStyle.outline(composerShell, 4);
-        act.chatComposerShell = composerShell;
+        composerBubble.setBackground(composerBg);
+        composerBubble.setClipToOutline(true);
+        SketchStyle.outline(composerBubble, 4);
+        act.chatVoiceWave = new VoiceWaveView(act);
+        act.chatVoiceWave.setColor(act.M3_PRIMARY);
+        act.chatVoiceWave.setVisibility(View.GONE);
+        composerBubble.addView(act.chatVoiceWave, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        act.chatComposerShell = composerBubble;
 
         act.chatAttachButton = act.iconBtn(R.drawable.ic_add, () -> act.overflowMenu.showAttachMenu(act.chatAttachButton));
         act.chatAttachButton.setContentDescription("Add to message");
         act.conversations.refreshAttachButton();
-        LinearLayout.LayoutParams attachBtnLp = new LinearLayout.LayoutParams(act.dp(32), act.dp(32));
-        attachBtnLp.gravity = Gravity.CENTER_VERTICAL;
-        buttonRow.addView(act.chatAttachButton, attachBtnLp);
-
-        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        inputLp.gravity = Gravity.CENTER_VERTICAL;
-        inputLp.setMargins(act.dp(MainActivity.SPACE_XS), 0, act.dp(MainActivity.SPACE_XS), 0);
-        buttonRow.addView(act.chatInput, inputLp);
-        // A message that needs a second line moves above the buttons instead of
-        // pushing them apart; it moves back once the box is empty again.
-        // Keeps mic and send at the right while the input is above the buttons.
-        final View rowSpacer = new View(act);
-        rowSpacer.setVisibility(View.GONE);
-        buttonRow.addView(rowSpacer, 2, new LinearLayout.LayoutParams(0, 1, 1f));
-        final LinearLayout.LayoutParams wideLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wideLp.setMargins(act.dp(MainActivity.SPACE_XS), 0, act.dp(MainActivity.SPACE_XS), 0);
-        act.chatInput.addTextChangedListener(new android.text.TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int st, int c, int af) {}
-            @Override public void onTextChanged(CharSequence s, int st, int b, int c) {}
-            @Override public void afterTextChanged(android.text.Editable s) {
-                act.chatInput.post(() -> {
-                    boolean above = act.chatInput.getParent() == composerShell;
-                    boolean wantAbove = above ? s.length() > 0 : act.chatInput.getLineCount() > 1;
-                    if (wantAbove == above) return;
-                    int sel = act.chatInput.getSelectionStart();
-                    ((ViewGroup) act.chatInput.getParent()).removeView(act.chatInput);
-                    rowSpacer.setVisibility(wantAbove ? View.VISIBLE : View.GONE);
-                    if (wantAbove) composerShell.addView(act.chatInput, 0, wideLp);
-                    else buttonRow.addView(act.chatInput, 1, inputLp);
-                    act.chatInput.requestFocus();
-                    act.chatInput.setSelection(Math.max(0, Math.min(sel, s.length())));
-                });
-            }
-        });
-
-        act.chatVoiceWave = new VoiceWaveView(act);
-        act.chatVoiceWave.setColor(act.M3_PRIMARY);
-        act.chatVoiceWave.setVisibility(View.GONE);
-        LinearLayout.LayoutParams waveLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        waveLp.gravity = Gravity.CENTER_VERTICAL;
-        waveLp.rightMargin = act.dp(MainActivity.SPACE_MD);
-        buttonRow.addView(act.chatVoiceWave, waveLp);
+        act.chatAttachButton.setLayoutParams(new ViewGroup.LayoutParams(act.dp(COMPOSER_BUTTON), act.dp(COMPOSER_BUTTON)));
 
         act.chatMicDiscardButton = act.iconBtn(R.drawable.ic_delete, () -> {
             act.sendAfterDictation = false;
@@ -440,7 +510,7 @@ final class ChatView {
         act.applyIconSelected(act.chatMicDiscardButton, false);
         act.chatMicDiscardButton.setContentDescription("Discard dictation");
         act.chatMicDiscardButton.setVisibility(View.GONE);
-        LinearLayout.LayoutParams micDiscardLp = new LinearLayout.LayoutParams(act.dp(32), act.dp(32));
+        LinearLayout.LayoutParams micDiscardLp = new LinearLayout.LayoutParams(act.dp(COMPOSER_BUTTON), act.dp(COMPOSER_BUTTON));
         micDiscardLp.gravity = Gravity.CENTER_VERTICAL;
         micDiscardLp.rightMargin = act.dp(MainActivity.SPACE_XS);
         buttonRow.addView(act.chatMicDiscardButton, micDiscardLp);
@@ -448,43 +518,72 @@ final class ChatView {
         // Stands in for the mic while the Mac transcribes the recording.
         act.chatMicSpinner = new android.widget.ProgressBar(act);
         act.chatMicSpinner.setIndeterminate(true);
-        act.chatMicSpinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(act.M3_PRIMARY));
+        MainActivity.tintSpinner(act.chatMicSpinner, act.M3_PRIMARY);
         act.chatMicSpinner.setVisibility(View.GONE);
         act.chatMicSpinner.setContentDescription("Transcribing");
-        act.chatMicSpinner.setPadding(act.dp(6), act.dp(6), act.dp(6), act.dp(6));
-        LinearLayout.LayoutParams micSpinLp = new LinearLayout.LayoutParams(act.dp(32), act.dp(32));
+        act.chatMicSpinner.setPadding(act.dp(8), act.dp(8), act.dp(8), act.dp(8));
+        LinearLayout.LayoutParams micSpinLp = new LinearLayout.LayoutParams(act.dp(COMPOSER_BUTTON), act.dp(COMPOSER_BUTTON));
         micSpinLp.gravity = Gravity.CENTER_VERTICAL;
         micSpinLp.rightMargin = act.dp(MainActivity.SPACE_XS);
         buttonRow.addView(act.chatMicSpinner, micSpinLp);
 
+        // An aborted dictation (discarded, app left, screen off, failed): transcribe it after all.
+        act.chatMicRetryButton = act.iconBtn(R.drawable.ic_replay, act.dictation::retryKept);
+        act.chatMicRetryButton.setContentDescription("Transcribe the stopped dictation");
+        act.chatMicRetryButton.setOnLongClickListener(v -> {
+            act.dictation.showKeptMenu(v);
+            return true;
+        });
+        act.chatMicRetryButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams micRetryLp = new LinearLayout.LayoutParams(act.dp(COMPOSER_BUTTON), act.dp(COMPOSER_BUTTON));
+        micRetryLp.gravity = Gravity.CENTER_VERTICAL;
+        micRetryLp.rightMargin = act.dp(MainActivity.SPACE_XS);
+        buttonRow.addView(act.chatMicRetryButton, micRetryLp);
+
         act.chatMicButton = act.iconBtn(R.drawable.ic_mic, act.dictation::toggleVoiceInput);
         act.applyIconSelected(act.chatMicButton, false);
         act.chatMicButton.setContentDescription("Dictate");
-        LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(act.dp(32), act.dp(32));
+        // Long press: which microphone records (this device's, or one the phone lends).
+        act.chatMicButton.setOnLongClickListener(v -> {
+            act.dictation.showMicMenu(v);
+            return true;
+        });
+        LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(act.dp(COMPOSER_BUTTON), act.dp(COMPOSER_BUTTON));
         micLp.gravity = Gravity.CENTER_VERTICAL;
         micLp.rightMargin = act.dp(MainActivity.SPACE_XS);
         buttonRow.addView(act.chatMicButton, micLp);
 
         act.sendButton = act.iconBtn(R.drawable.ic_send, act.conversations::sendChat);
-        act.applyIconSelected(act.sendButton, true);
-        SketchStyle.outline(act.sendButton, 2);
-        LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(act.dp(32), act.dp(32));
+        act.sendButton.setContentDescription("Send");
+        LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(act.dp(COMPOSER_BUTTON), act.dp(COMPOSER_BUTTON));
         sendLp.gravity = Gravity.CENTER_VERTICAL;
         buttonRow.addView(act.sendButton, sendLp);
 
         act.stopButton = act.iconBtn(R.drawable.ic_stop, act.conversations::stopChat);
         act.applyIconSelected(act.stopButton, true);
+        act.stopButton.setContentDescription("Stop");
         SketchStyle.outline(act.stopButton, 2);
         act.stopButton.setVisibility(View.GONE);
-        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(act.dp(32), act.dp(32));
+        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(act.dp(COMPOSER_BUTTON), act.dp(COMPOSER_BUTTON));
         stopLp.gravity = Gravity.CENTER_VERTICAL;
         stopLp.leftMargin = act.dp(MainActivity.SPACE_XS);
         buttonRow.addView(act.stopButton, stopLp);
 
+        // A text of several lines goes above the buttons; the field itself never moves house.
+        ComposerLayout composer = new ComposerLayout(act, act.chatAttachButton, act.chatInput,
+                buttonRow, act.dp(MainActivity.SPACE_XS));
+        int composerPad = act.dp(MainActivity.SPACE_LG);
+        composer.setPadding(composerPad, composerPad, composerPad, composerPad);
+        composer.setMinimumHeight(act.dp(MainActivity.CHAT_COMPOSER_MIN_H));
+        composerBubble.addView(composer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        act.chatVoiceWave.setSpan(composer.gap);
+        syncSendLook();
+
         LinearLayout.LayoutParams composerLp = MainActivity.matchWrap();
         composerLp.topMargin = act.dp(2);
         // No extra margins — CHAT_CONTENT_INSET on the column is the sole bottom/side inset.
-        body.addView(composerShell, composerLp);
+        body.addView(composerBubble, composerLp);
 
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
@@ -501,24 +600,54 @@ final class ChatView {
         ensureChatScrimOnPanel(root);
 
         act.chatNewFab = act.iconBtn(R.drawable.ic_chat_add, act.conversations::createNewChat);
-        act.applyIconSelected(act.chatNewFab, true);
         act.chatNewFab.setContentDescription("New chat");
-        styleChatHeaderFabShadow(act.chatNewFab);
+        styleChatHeaderButton(act.chatNewFab);
         FrameLayout.LayoutParams newFabLp = new FrameLayout.LayoutParams(act.dp(44), act.dp(44));
         newFabLp.gravity = Gravity.TOP | Gravity.END;
         newFabLp.topMargin = act.statusBarHeight() + act.dp(MainActivity.SPACE_MD);
-        newFabLp.rightMargin = act.dp(CHAT_FAB_INSET);
+        newFabLp.rightMargin = act.dp(CHAT_FAB_INSET + 44 + MainActivity.SPACE_SM);
         root.addView(act.chatNewFab, newFabLp);
 
+        // Opened with a button, closed with one: the swipe and the edge drag alone showed nowhere.
+        act.chatCloseFab = act.iconBtn(R.drawable.ic_close, this::animateChatToCollapsed);
+        act.chatCloseFab.setContentDescription("Close chat");
+        styleChatHeaderButton(act.chatCloseFab);
+        FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(act.dp(44), act.dp(44));
+        closeLp.gravity = Gravity.TOP | Gravity.END;
+        closeLp.topMargin = newFabLp.topMargin;
+        closeLp.rightMargin = act.dp(CHAT_FAB_INSET);
+        root.addView(act.chatCloseFab, closeLp);
+
         act.chatMoreFab = act.iconBtn(R.drawable.ic_menu, this::showChatTabsOverlay);
-        act.applyIconSelected(act.chatMoreFab, true);
         act.chatMoreFab.setContentDescription("More chats");
-        styleChatHeaderFabShadow(act.chatMoreFab);
+        styleChatHeaderButton(act.chatMoreFab);
         FrameLayout.LayoutParams moreFabLp = new FrameLayout.LayoutParams(act.dp(44), act.dp(44));
         moreFabLp.gravity = Gravity.TOP | Gravity.START;
         moreFabLp.topMargin = act.statusBarHeight() + act.dp(MainActivity.SPACE_MD);
         moreFabLp.leftMargin = act.dp(CHAT_FAB_INSET);
         root.addView(act.chatMoreFab, moreFabLp);
+
+        // Which chat this is, between the two buttons; a tap opens what can be done with it.
+        act.chatTitle = new TextView(act);
+        act.chatTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        act.chatTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        act.chatTitle.setGravity(Gravity.CENTER);
+        act.chatTitle.setSingleLine(true);
+        act.chatTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        act.chatTitle.setPadding(act.dp(MainActivity.SPACE_XL), 0, act.dp(MainActivity.SPACE_XL), 0);
+        act.chatTitle.setOnClickListener(v -> {
+            ChatSession c = act.conversations.activeChat();
+            if (c != null) act.conversations.showChatMenu(c, v);
+        });
+        FrameLayout.LayoutParams titleLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, act.dp(36));
+        titleLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        titleLp.topMargin = act.statusBarHeight() + act.dp(MainActivity.SPACE_MD + 4);
+        titleLp.leftMargin = act.dp(CHAT_FAB_INSET + 44 + MainActivity.SPACE_SM);
+        titleLp.rightMargin = act.dp(CHAT_FAB_INSET + 2 * (44 + MainActivity.SPACE_SM));
+        root.addView(act.chatTitle, titleLp);
+        styleChatTitle();
+        updateChatTitle();
 
         buildChatTabsOverlay(root);
 
@@ -534,14 +663,53 @@ final class ChatView {
         chatTabsEdgeAffordanceLp = null;
 
         layoutChatOverlayViews();
+        setupExplorerDrop(root);
 
         return root;
+    }
+
+    /**
+     * Explorer rows dropped onto the chat (anywhere on the panel: the conversation, the
+     * composer) join the next message as references to those files and folders. While a row
+     * is being dragged, the open chat shows a faint frame to say it takes it.
+     */
+    private void setupExplorerDrop(FrameLayout root) {
+        View.OnDragListener drop = (v, e) -> {
+            Object local = e.getLocalState();
+            if (!(local instanceof FolderExplorerView.ExplorerDrag)) return false;
+            switch (e.getAction()) {
+                case android.view.DragEvent.ACTION_DRAG_STARTED:
+                    if (!act.chatCollapsed && root.getForeground() == null) {
+                        GradientDrawable frame = new GradientDrawable();
+                        frame.setCornerRadius(act.dp(16));
+                        frame.setColor((act.M3_PRIMARY & 0x00FFFFFF) | 0x14000000);
+                        frame.setStroke(act.dp(2), act.M3_PRIMARY);
+                        root.setForeground(frame);
+                    }
+                    return true;
+                case android.view.DragEvent.ACTION_DROP: {
+                    FolderExplorerView.ExplorerDrag d = (FolderExplorerView.ExplorerDrag) local;
+                    act.conversations.attachWorkspaceFile(d.path, "", d.isDir);
+                    return true;
+                }
+                case android.view.DragEvent.ACTION_DRAG_ENDED:
+                    root.setForeground(null);
+                    return true;
+                default:
+                    return true;
+            }
+        };
+        // The conversation and the input take drops of their own (text); these go to the chat.
+        root.setOnDragListener(drop);
+        if (act.chatWeb != null) act.chatWeb.setOnDragListener(drop);
+        if (act.chatInput != null) act.chatInput.setOnDragListener(drop);
     }
 
     private void buildChatTabsOverlay(FrameLayout root) {
         chatTabsOverlay = new FrameLayout(act) {
             private float dismissStartX;
             private float dismissStartY;
+            private float dismissFromX;
             private boolean dismissIntercepting;
 
             @Override
@@ -552,17 +720,29 @@ final class ChatView {
                     case MotionEvent.ACTION_DOWN:
                         dismissStartX = ev.getRawX();
                         dismissStartY = ev.getRawY();
+                        // Caught while it still slides: it stops under the finger.
+                        if (chatTabsAnim != null) chatTabsAnim.cancel();
+                        dismissFromX = act.chatTabsDrawer != null ? act.chatTabsDrawer.getTranslationX() : 0f;
                         dismissIntercepting = false;
+                        trackDrawer(ev, true);
                         return false;
                     case MotionEvent.ACTION_MOVE: {
+                        trackDrawer(ev, false);
                         float dx = ev.getRawX() - dismissStartX;
                         float dy = ev.getRawY() - dismissStartY;
                         if (dx < -slop && Math.abs(dx) > Math.abs(dy)) {
                             dismissIntercepting = true;
+                            dismissStartX -= slop;
+                            setDrawerX(dismissFromX + ev.getRawX() - dismissStartX);
                             return true;
                         }
                         return false;
                     }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        // Caught and let go without a drag: it goes on to where it was going.
+                        if (!dismissIntercepting && dismissFromX < -0.5f) settleDrawer(true, 0f);
+                        return dismissIntercepting;
                     default:
                         return dismissIntercepting;
                 }
@@ -572,22 +752,15 @@ final class ChatView {
             public boolean onTouchEvent(MotionEvent ev) {
                 if (!chatTabsOpen || act.chatTabsDrawer == null) return super.onTouchEvent(ev);
                 switch (ev.getActionMasked()) {
-                    case MotionEvent.ACTION_MOVE: {
-                        float dx = ev.getRawX() - dismissStartX;
-                        act.chatTabsDrawer.setTranslationX(Math.min(0f, dx));
+                    case MotionEvent.ACTION_MOVE:
+                        trackDrawer(ev, false);
+                        setDrawerX(dismissFromX + ev.getRawX() - dismissStartX);
                         return true;
-                    }
                     case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL: {
-                        float dx = ev.getRawX() - dismissStartX;
+                    case MotionEvent.ACTION_CANCEL:
                         dismissIntercepting = false;
-                        if (dx < -chatTabsDrawerWidth() / 3f) {
-                            hideChatTabsOverlay();
-                        } else {
-                            act.chatTabsDrawer.animate().translationX(0f).setDuration(150).start();
-                        }
+                        releaseDrawer(ev);
                         return true;
-                    }
                     default:
                         return true;
                 }
@@ -600,28 +773,62 @@ final class ChatView {
         chatTabsOverlay.setTranslationZ(act.dp(8));
 
         chatTabsScrim = new View(act);
-        chatTabsScrim.setBackgroundColor(0x66000000);
+        chatTabsScrim.setBackgroundColor(0x80000000);
         chatTabsScrim.setOnClickListener(v -> hideChatTabsOverlay());
         chatTabsOverlay.addView(chatTabsScrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         act.chatTabsDrawer = new LinearLayout(act);
         act.chatTabsDrawer.setOrientation(LinearLayout.VERTICAL);
-        act.chatTabsDrawer.setBackgroundColor(act.M3_SURFACE_CONTAINER_HIGHEST);
-        act.chatTabsDrawer.setPadding(act.dp(MainActivity.SPACE_LG), act.statusBarHeight() + act.dp(MainActivity.SPACE_LG),
-                act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_LG));
+        act.chatTabsDrawer.setBackgroundColor(act.M3_SURFACE_CONTAINER | 0xFF000000);
+        act.chatTabsDrawer.setPadding(act.dp(MainActivity.SPACE_XL), act.statusBarHeight() + act.dp(MainActivity.SPACE_XL),
+                act.dp(MainActivity.SPACE_XL), 0);
         act.chatTabsDrawer.setClickable(true);
 
         act.chatTabsDrawerTitle = new TextView(act);
         act.chatTabsDrawerTitle.setText("Chats");
-        act.chatTabsDrawerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        act.chatTabsDrawerTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        act.chatTabsDrawerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        HeadlineFont.apply(act.chatTabsDrawerTitle);
         act.chatTabsDrawerTitle.setTextColor(act.M3_ON_SURFACE);
-        act.chatTabsDrawerTitle.setPadding(0, 0, 0, act.dp(MainActivity.SPACE_MD));
+        act.chatTabsDrawerTitle.setPadding(act.dp(MainActivity.SPACE_SM), 0, 0, act.dp(MainActivity.SPACE_LG));
         act.chatTabsDrawer.addView(act.chatTabsDrawerTitle, MainActivity.matchWrap());
+
+        // Search: filters the chats below by title and by anything said in them.
+        chatSearchInput = new EditText(act);
+        chatSearchInput.setHint("Search chats");
+        chatSearchInput.setSingleLine(true);
+        chatSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        chatSearchInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        chatSearchInput.setPadding(act.dp(14), act.dp(10), act.dp(14), act.dp(10));
+        chatSearchInput.setCompoundDrawablePadding(act.dp(8));
+        styleChatSearch();
+        chatSearchInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence q, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence q, int a, int b, int c) {}
+            @Override
+            public void afterTextChanged(android.text.Editable q) {
+                // Long chats make every keystroke a full-text scan: wait for a pause.
+                chatSearchInput.removeCallbacks(applyChatSearch);
+                chatSearchInput.postDelayed(applyChatSearch, 120);
+            }
+        });
+        chatSearchInput.setOnEditorActionListener((v, actionId, ev) -> {
+            chatSearchInput.removeCallbacks(applyChatSearch);
+            applyChatSearch.run();
+            act.hideSoftKeyboard();
+            return true;
+        });
+        LinearLayout.LayoutParams searchLp = MainActivity.matchWrap();
+        searchLp.bottomMargin = act.dp(MainActivity.SPACE_MD);
+        act.chatTabsDrawer.addView(chatSearchInput, searchLp);
 
         ScrollView tabsScroll = new ScrollView(act);
         tabsScroll.setVerticalScrollBarEnabled(false);
+        tabsScroll.setVerticalFadingEdgeEnabled(true);
+        tabsScroll.setFadingEdgeLength(act.dp(16));
+        // The last chat scrolls clear of the screen's rounded edge.
+        act.chatTabsRow.setPadding(0, 0, 0, act.dp(24));
         tabsScroll.addView(act.chatTabsRow, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         act.chatTabsDrawer.addView(tabsScroll, new LinearLayout.LayoutParams(
@@ -634,6 +841,46 @@ final class ChatView {
 
         root.addView(chatTabsOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /** The search field in the chats drawer. */
+    private EditText chatSearchInput;
+
+    private final Runnable applyChatSearch = this::applyChatSearchNow;
+
+    private void applyChatSearchNow() {
+        if (chatSearchInput == null) return;
+        act.conversations.setChatSearch(chatSearchInput.getText().toString());
+    }
+
+    /** Search field colours follow the theme, which can change while the drawer exists. */
+    void styleChatSearch() {
+        if (chatSearchInput == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(act.dp(22));
+        bg.setColor(act.M3_SURFACE_CONTAINER_HIGHEST);
+        chatSearchInput.setBackground(bg);
+        chatSearchInput.setTextColor(act.M3_ON_SURFACE);
+        chatSearchInput.setHintTextColor(act.M3_ON_SURFACE_VARIANT);
+        Drawable icon = act.getDrawable(R.drawable.ic_search);
+        if (icon != null) {
+            icon = icon.mutate();
+            icon.setBounds(0, 0, act.dp(18), act.dp(18));
+            icon.setColorFilter(new PorterDuffColorFilter(act.M3_ON_SURFACE_VARIANT, PorterDuff.Mode.SRC_IN));
+        }
+        chatSearchInput.setCompoundDrawables(icon, null, null, null);
+    }
+
+    /** Closing the drawer forgets the search, so it opens on every chat next time. */
+    private void clearChatSearch() {
+        if (chatSearchInput == null) return;
+        chatSearchInput.removeCallbacks(applyChatSearch);
+        if (chatSearchInput.hasFocus()) {
+            act.hideSoftKeyboard();
+            chatSearchInput.clearFocus();
+        }
+        if (chatSearchInput.length() > 0) chatSearchInput.setText("");
+        act.conversations.setChatSearch("");
     }
 
     void layoutChatOverlayViews() {
@@ -650,9 +897,7 @@ final class ChatView {
             act.explorerEdgeDrag.setLayoutParams(act.explorerEdgeDragLp);
         }
         // Bottom → top: shell, edge drags, FABs, then chats drawer above the FABs.
-        // Explorer above the editor so the file tree always paints over the code panel
-        // along the shared edge (editor sits inboard via translation).
-        if (act.editorPanel != null) act.editorPanel.bringToFront();
+        // The editor is not here: an open file sits under the top bar, below every panel.
         if (act.explorerPanel != null) act.explorerPanel.bringToFront();
         if (act.explorerEdgeDrag != null) act.explorerEdgeDrag.bringToFront();
         if (act.chatShell != null) act.chatShell.bringToFront();
@@ -660,6 +905,8 @@ final class ChatView {
         if (chatTabsEdgeAffordance != null) chatTabsEdgeAffordance.bringToFront();
         if (act.chatMoreFab != null) act.chatMoreFab.bringToFront();
         if (act.chatNewFab != null) act.chatNewFab.bringToFront();
+        if (act.chatCloseFab != null) act.chatCloseFab.bringToFront();
+        if (act.chatTitle != null) act.chatTitle.bringToFront();
         // Drawer/scrim must cover the All Chats button (elevation alone is not enough
         // if something else later brings the FAB forward).
         if (chatTabsOverlay != null) chatTabsOverlay.bringToFront();
@@ -700,7 +947,9 @@ final class ChatView {
 
     private void updateChatCanvasFabVisibility() {
         if (act.chatCanvasFab != null) {
-            boolean show = act.chatCollapsed && act.aiEnabled;
+            // On a phone it lies behind the library: gone, so nothing finds a button no one sees.
+            boolean show = act.chatCollapsed && act.aiEnabled
+                    && !(act.compactScreen() && act.projects != null && act.projects.libraryOpen());
             act.chatCanvasFab.setVisibility(show ? View.VISIBLE : View.GONE);
             // A swipe faded it out while the chat followed the fingers: fade it back.
             if (show && act.chatCanvasFab.getAlpha() < 1f) {
@@ -710,8 +959,48 @@ final class ChatView {
         }
     }
 
-    void updateChatDragHeaderTitle() {
-        // Session title intentionally hidden in drag header.
+    /** The open chat's name at the top; nothing for a chat that has none yet. */
+    void updateChatTitle() {
+        if (act.chatTitle == null) return;
+        ChatSession c = act.conversations.activeChat();
+        String t = c == null || c.title == null ? "" : c.title.trim();
+        boolean named = !t.isEmpty() && !"Chat".equals(t) && !"New chat".equals(t);
+        act.chatTitle.setText(named ? t : "");
+        act.chatTitle.setVisibility(named ? View.VISIBLE : View.GONE);
+    }
+
+    void styleChatTitle() {
+        if (act.chatTitle == null) return;
+        act.chatTitle.setTextColor(act.M3_ON_SURFACE);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(act.dp(999));
+        bg.setColor(0x00000000);
+        act.chatTitle.setBackground(act.withHoverRipple(bg, false));
+    }
+
+    /**
+     * Send stands out only when there is something to send, as a sign of whether a tap does
+     * anything; during a dictation it always does (it sends what was said).
+     */
+    void syncSendLook() {
+        if (act.sendButton == null || act.chatInput == null) return;
+        boolean ready = act.chatInput.getText().toString().trim().length() > 0
+                || !act.pendingAttachments.isEmpty() || act.dictation.chatDictating();
+        if (Boolean.valueOf(ready).equals(sendLook)) return;
+        boolean first = sendLook == null;
+        sendLook = ready;
+        SketchStyle.flatten(act.sendButton);
+        act.applyIconSelected(act.sendButton, ready);
+        if (ready) SketchStyle.outline(act.sendButton, 2);
+        if (!first && ready) Motion.pop(act.sendButton);
+    }
+
+    /** What the send button shows now; null: to be painted again (a new theme). */
+    private Boolean sendLook;
+
+    void repaintSend() {
+        sendLook = null;
+        syncSendLook();
     }
 
     private void setChatResizeHandleVisible(boolean visible) {
@@ -749,49 +1038,150 @@ final class ChatView {
     }
 
     private void showChatTabsOverlay() {
-        if (chatTabsOverlay == null || act.chatTabsDrawer == null || act.chatCollapsed) return;
+        if (!prepareDrawer()) return;
+        settleDrawer(true, 0f);
+    }
+
+    /** The drawer with one chat's name open for editing (Conversations#beginRename). */
+    void showForRename() {
+        if (chatTabsOpen) act.conversations.refreshChatTabs();
+        else showChatTabsOverlay();
+    }
+
+    /** Builds the chats drawer's list and puts the drawer just outside the panel, ready to come in. */
+    private boolean prepareDrawer() {
+        if (chatTabsOverlay == null || act.chatTabsDrawer == null || act.chatCollapsed) return false;
+        if (chatTabsAnim != null) chatTabsAnim.cancel();
+        boolean showing = chatTabsOverlay.getVisibility() == View.VISIBLE;
         ViewGroup.LayoutParams dlp = act.chatTabsDrawer.getLayoutParams();
         if (dlp != null && dlp.width != chatTabsDrawerWidth()) {
             dlp.width = chatTabsDrawerWidth();
             act.chatTabsDrawer.setLayoutParams(dlp);
         }
+        act.hideSoftKeyboard();
         act.conversations.refreshChatTabs();
-        chatTabsOpen = true;
         chatTabsOverlay.setVisibility(View.VISIBLE);
         SketchStyle.elevate(chatTabsOverlay, 16);
         chatTabsOverlay.setTranslationZ(act.dp(8));
         chatTabsOverlay.bringToFront();
         if (act.chatResizeHandle != null) act.chatResizeHandle.bringToFront();
-        float off = -chatTabsDrawerWidth();
-        act.chatTabsDrawer.setTranslationX(off);
+        if (!showing) setDrawerX(-chatTabsDrawerWidth());
+        return true;
+    }
+
+    /** Where the drawer is: {@code -width} is out, 0 fully in; the chat darkens as it comes. */
+    private void setDrawerX(float x) {
+        float out = -chatTabsDrawerWidth();
+        x = Math.max(out, Math.min(0f, x));
+        act.chatTabsDrawer.setTranslationX(x);
+        chatTabsScrim.setAlpha(1f - x / out);
+    }
+
+    /** The drawer goes all the way in or out, from where it is, at the finger's speed (px/s). */
+    private void settleDrawer(boolean open, float velocity) {
+        chatTabsOpen = open;
+        if (!open) clearChatSearch();
         if (chatTabsAnim != null) chatTabsAnim.cancel();
-        chatTabsAnim = ValueAnimator.ofFloat(off, 0f);
-        chatTabsAnim.setDuration(200);
-        chatTabsAnim.setInterpolator(new DecelerateInterpolator());
-        chatTabsAnim.addUpdateListener(a -> act.chatTabsDrawer.setTranslationX((Float) a.getAnimatedValue()));
+        chatTabsAnim = Motion.settle(act.chatTabsDrawer.getTranslationX(),
+                open ? 0f : -chatTabsDrawerWidth(), velocity, this::setDrawerX);
+        chatTabsAnim.addListener(new AnimatorListenerAdapter() {
+            private boolean caught;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                caught = true;
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (caught) return;
+                setDrawerX(open ? 0f : -chatTabsDrawerWidth());
+                if (!open) chatTabsOverlay.setVisibility(View.GONE);
+            }
+        });
         chatTabsAnim.start();
+    }
+
+    private VelocityTracker drawerVelocity;
+    private float drawerDownX;
+
+    /** Notes a drag's movement; screen positions, as the drawer moves under the finger. */
+    private void trackDrawer(MotionEvent ev, boolean start) {
+        if (start || drawerVelocity == null) {
+            if (drawerVelocity != null) drawerVelocity.recycle();
+            drawerVelocity = VelocityTracker.obtain();
+            drawerDownX = ev.getRawX();
+        }
+        drawerVelocity.addMovement(ev);
+    }
+
+    /** The finger is off the drawer: a flick decides, else which half it is in. */
+    private void releaseDrawer(MotionEvent ev) {
+        float vx = 0f;
+        if (drawerVelocity != null) {
+            drawerVelocity.addMovement(ev);
+            drawerVelocity.computeCurrentVelocity(1000);
+            vx = drawerVelocity.getXVelocity();
+            drawerVelocity.recycle();
+            drawerVelocity = null;
+        }
+        // A quick swipe counts by its whole way too: the tracker says 0 when the finger's last
+        // movement is a moment old, as it is while the list is still being built.
+        float way = ev.getRawX() - drawerDownX;
+        long took = Math.max(1, ev.getEventTime() - ev.getDownTime());
+        if (vx == 0f && took < 400 && Math.abs(way) > act.dp(48)) vx = way * 1000f / took;
+        boolean flick = Math.abs(vx) > 250f * act.getResources().getDisplayMetrics().density;
+        boolean open = flick ? vx > 0f : act.chatTabsDrawer.getTranslationX() > -chatTabsDrawerWidth() / 2f;
+        settleDrawer(open, flick ? vx : 0f);
+    }
+
+    /** Back: closes the chats drawer when it is open. */
+    boolean backFromChatTabs() {
+        if (!chatTabsOpen) return false;
+        if (act.conversations.cancelRename()) return true;
+        hideChatTabsOverlay();
+        return true;
     }
 
     void hideChatTabsOverlay() {
         if (chatTabsOverlay == null || act.chatTabsDrawer == null) return;
+        act.conversations.cancelRename();
         if (chatTabsOverlay.getVisibility() != View.VISIBLE) {
             chatTabsOpen = false;
             return;
         }
-        chatTabsOpen = false;
-        float off = -chatTabsDrawerWidth();
-        if (chatTabsAnim != null) chatTabsAnim.cancel();
-        chatTabsAnim = ValueAnimator.ofFloat(act.chatTabsDrawer.getTranslationX(), off);
-        chatTabsAnim.setDuration(180);
-        chatTabsAnim.setInterpolator(new DecelerateInterpolator());
-        chatTabsAnim.addUpdateListener(a -> act.chatTabsDrawer.setTranslationX((Float) a.getAnimatedValue()));
-        chatTabsAnim.addListener(new AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(Animator animation) {
-                chatTabsOverlay.setVisibility(View.GONE);
+        settleDrawer(false, 0f);
+    }
+
+    /**
+     * A link tapped in a conversation never loads inside the chat (that turned the chat into
+     * a browser with no way back): it goes to the browser, or whichever app takes it. Only
+     * the chat's own page loads here.
+     */
+    static boolean leaveChatPage(WebView view, android.webkit.WebResourceRequest request) {
+        android.net.Uri uri = request != null ? request.getUrl() : null;
+        if (uri == null) return true;
+        String url = uri.toString();
+        if (url.startsWith("file:///android_asset/chat/")) return false;
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if (request.isForMainFrame() && (scheme.equals("http") || scheme.equals("https")
+                || scheme.equals("mailto") || scheme.equals("tel"))) {
+            try {
+                android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW, uri);
+                i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                view.getContext().startActivity(i);
+            } catch (Exception e) {
+                android.content.Context ctx = view.getContext();
+                if (ctx instanceof MainActivity) {
+                    ((MainActivity) ctx).snackbar("No app to open this link", false);
+                } else {
+                    // The assistant's popup over another app has no snackbar of its own.
+                    android.widget.Toast.makeText(ctx, "No app to open this link", // theme-ok: popup over another app
+                            android.widget.Toast.LENGTH_SHORT).show();
+                }
             }
-        });
-        chatTabsAnim.start();
+        }
+        return true;
     }
 
     private void attachChatSlideDrag(View dragRegion) {
@@ -821,7 +1211,7 @@ final class ChatView {
                     float dy = event.getRawY() - chatPanelDragStartRawY;
                     if (!chatPanelDragging) {
                         if (Math.abs(dx) < slop && Math.abs(dy) < slop) return true;
-                        if (Math.abs(dx) <= Math.abs(dy) * 1.2f) return true;
+                        if (Math.abs(dx) <= Math.abs(dy) * MainActivity.PANEL_SWIPE_RATIO) return true;
                         chatPanelDragging = true;
                         setChatResizeHandleVisible(false);
                     }
@@ -839,7 +1229,11 @@ final class ChatView {
                         act.chatVelocityTracker.recycle();
                         act.chatVelocityTracker = null;
                     }
-                    if (chatPanelDragging) snapChatFromGesture(vx);
+                    // Also when a finger only caught the panel on its way and let go again.
+                    float rest = act.chatCollapsed ? chatClosedTranslation() : 0f;
+                    if (chatPanelDragging || Math.abs(act.chatPanel.getTranslationX() - rest) > 0.5f) {
+                        snapChatFromGesture(vx);
+                    }
                     chatPanelDragging = false;
                     syncChatResizeHandleVisibility();
                     return true;
@@ -852,7 +1246,6 @@ final class ChatView {
 
     private void attachChatWebHorizontalDrag(WebView web) {
         final int slop = ViewConfiguration.get(act).getScaledTouchSlop();
-        final int outerCloseZone = act.dp(56);
         web.setOnTouchListener((v, event) -> {
             if (act.chatPanel == null || act.chatCollapsed || act.chatResizing) return false;
             switch (event.getActionMasked()) {
@@ -870,20 +1263,15 @@ final class ChatView {
                     if (!chatPanelDragging) {
                         if (Math.abs(dx) < slop && Math.abs(dy) < slop) return false;
                         // Vertical scroll / text selection — leave to WebView.
-                        if (Math.abs(dx) <= Math.abs(dy) * 1.15f) return false;
+                        if (Math.abs(dx) <= Math.abs(dy) * MainActivity.PANEL_SWIPE_RATIO) return false;
                         // Rightward from the main chat area opens the switcher (panel
                         // intercept). Only steal for panel-close when:
                         //  - chat on left + leftward, or
-                        //  - chat on right + rightward starting near the outer edge.
+                        //  - chat on right + rightward outside the inner third.
                         boolean towardClose = act.chatOnLeft ? dx < 0f : dx > 0f;
                         if (!towardClose) return false;
-                        if (!act.chatOnLeft) {
-                            int[] loc = new int[2];
-                            web.getLocationOnScreen(loc);
-                            float localX = chatPanelDragStartRawX - loc[0];
-                            if (localX < web.getWidth() - outerCloseZone) {
-                                return false; // let switcher intercept handle it
-                            }
+                        if (!inChatCloseZone(chatPanelDragStartRawX)) {
+                            return false; // let switcher intercept handle it
                         }
                         int hDir = dx > 0f ? -1 : 1;
                         int scrollState = act.chatWebTouchScrollXState;
@@ -1235,6 +1623,7 @@ final class ChatView {
         chatResizeStartWidth = chatPanelWidth();
         chatResizePendingWidth = chatResizeStartWidth;
         chatResizeStartRawX = chatResizeLastRawX;
+        chatRevealSeq++;
         // Keep composer (bottom); swap messages for a centered chat icon.
         if (act.chatWeb != null) act.chatWeb.setVisibility(View.GONE);
         if (act.attachScroll != null) act.attachScroll.setVisibility(View.GONE);
@@ -1247,16 +1636,58 @@ final class ChatView {
     private void endChatResize() {
         act.chatResizing = false;
         applyChatPanelWidth(chatResizePendingWidth);
-        if (chatResizePlaceholder != null) chatResizePlaceholder.setVisibility(View.GONE);
-        if (act.chatWeb != null) act.chatWeb.setVisibility(View.VISIBLE);
-        if (act.attachScroll != null && act.pendingAttachments != null && !act.pendingAttachments.isEmpty()) {
+        if (act.attachScroll != null && act.conversations.attachRowHasContent()) {
             act.attachScroll.setVisibility(View.VISIBLE);
         }
+        revealChatWebWhenDrawn();
         if (act.chatPanel != null) act.chatPanel.setScaleX(1f);
         positionChatResizeHandle();
         act.persistence.scheduleSave();
         syncChatResizeHandleVisibility();
         act.updateToolPillPosition();
+    }
+
+    /** Counts reveals, so one that was overtaken (another resize began) does nothing. */
+    private int chatRevealSeq;
+
+    /**
+     * After a resize the conversation was shown at once and, for a moment, still as it was laid
+     * out for the old width before it jumped to the new one. Now it comes back unseen behind
+     * the resize icon, and the icon only goes once the page has drawn at the new width.
+     */
+    private void revealChatWebWhenDrawn() {
+        final WebView web = act.chatWeb;
+        final int seq = ++chatRevealSeq;
+        if (web == null) {
+            if (chatResizePlaceholder != null) chatResizePlaceholder.setVisibility(View.GONE);
+            return;
+        }
+        // Not quite 0: a fully transparent view may be skipped when drawing.
+        web.setAlpha(0.01f);
+        web.setVisibility(View.VISIBLE);
+        final Runnable show = () -> {
+            if (seq != chatRevealSeq) return;
+            chatRevealSeq++;
+            if (chatResizePlaceholder != null) chatResizePlaceholder.setVisibility(View.GONE);
+            web.animate().cancel();
+            web.animate().alpha(1f).setDuration(90).start();
+        };
+        // Posted: the layout pass that gives the page its new width comes first.
+        web.post(() -> {
+            if (seq != chatRevealSeq) return;
+            try {
+                web.postVisualStateCallback(seq, new WebView.VisualStateCallback() {
+                    @Override
+                    public void onComplete(long requestId) {
+                        web.postOnAnimation(() -> web.postOnAnimation(show));
+                    }
+                });
+            } catch (Throwable t) {
+                show.run();
+            }
+        });
+        // Whatever happens to the callback, the conversation comes back.
+        web.postDelayed(show, 600L);
     }
 
     private void updateChatResizePreview(int pendingWidth) {
@@ -1271,9 +1702,14 @@ final class ChatView {
     }
 
     private void resetChatResizePreview() {
+        chatRevealSeq++;
         if (chatResizePlaceholder != null) chatResizePlaceholder.setVisibility(View.GONE);
-        if (act.chatWeb != null) act.chatWeb.setVisibility(View.VISIBLE);
-        if (act.attachScroll != null && act.pendingAttachments != null && !act.pendingAttachments.isEmpty()) {
+        if (act.chatWeb != null) {
+            act.chatWeb.animate().cancel();
+            act.chatWeb.setAlpha(1f);
+            act.chatWeb.setVisibility(View.VISIBLE);
+        }
+        if (act.attachScroll != null && act.conversations.attachRowHasContent()) {
             act.attachScroll.setVisibility(View.VISIBLE);
         }
         if (act.chatPanel != null) act.chatPanel.setScaleX(1f);
@@ -1303,32 +1739,40 @@ final class ChatView {
         act.updateToolPillPosition();
     }
 
-    private float gestureSlideStartTx;
-
-    /** A two-finger swipe takes hold of the chat: it follows the fingers from here. */
-    boolean beginGestureSlide() {
-        if (act.chatPanel == null || act.chatResizing) return false;
-        if (!act.aiEnabled || !act.computers.hasHost()) return false;
-        if (act.chatSlideAnim != null) act.chatSlideAnim.cancel();
-        if (chatTabsOpen) hideChatTabsOverlay();
-        gestureSlideStartTx = act.chatPanel.getTranslationX();
-        // The chat is coming out by hand: its button gets out of the way at once.
-        if (act.chatCanvasFab != null && act.chatCanvasFab.getVisibility() == View.VISIBLE) {
-            act.chatCanvasFab.animate().cancel();
-            act.chatCanvasFab.animate().alpha(0f).setDuration(120).start();
-        }
-        return true;
+    /** Whether the screen point lies on the chat's message list. */
+    private boolean isOnChatWeb(float rawX, float rawY) {
+        WebView web = act.chatWeb;
+        if (web == null || web.getWidth() == 0) return false;
+        int[] loc = new int[2];
+        web.getLocationOnScreen(loc);
+        return rawX >= loc[0] && rawX < loc[0] + web.getWidth()
+                && rawY >= loc[1] && rawY < loc[1] + web.getHeight();
     }
 
-    /** The fingers are {@code dx} px from where the swipe took hold. */
-    void dragGestureSlide(float dx) {
-        setChatTranslation(gestureSlideStartTx + dx);
+    /**
+     * Where a swipe toward the outer edge may slide the chat away. Chat on the left:
+     * anywhere (rightward swipes open the switcher instead). Chat on the right, where
+     * both go the same way: all but the inner third, which keeps the switcher.
+     */
+    private boolean inChatCloseZone(float rawX) {
+        if (act.chatOnLeft || act.chatPanel == null) return true;
+        int[] loc = new int[2];
+        act.chatPanel.getLocationOnScreen(loc);
+        return rawX - loc[0] >= act.chatPanel.getWidth() / 3f;
     }
 
-    /** Let go: open or close, by how far it came out and how fast the fingers moved. */
-    void endGestureSlide(float velocityX) {
-        snapChatFromGesture(velocityX);
-        syncChatResizeHandleVisibility();
+
+    /**
+     * While the library (the folder view) is up, the chat rides just above it instead of
+     * staying underneath: it opens there as it does over a document.
+     */
+    void syncChatAboveLibrary() {
+        if (act.chatPanel == null) return;
+        boolean library = act.allProjectsView != null && act.allProjectsView.getVisibility() == View.VISIBLE;
+        float z = library ? act.allProjectsView.getTranslationZ() + act.dp(1) : 0f;
+        act.chatPanel.setTranslationZ(z);
+        if (act.chatResizeHandle != null) act.chatResizeHandle.setTranslationZ(z);
+        updateChatCanvasFabVisibility();
     }
 
     private void snapChatFromGesture(float velocityX) {
@@ -1342,26 +1786,24 @@ final class ChatView {
         } else {
             progress = tx / closed;
         }
-        boolean close;
         float fling = act.chatOnLeft ? -velocityX : velocityX; // positive = toward close
-        if (Math.abs(fling) > 800f) {
-            close = fling > 0f;
-        } else {
-            close = progress > 0.45f;
+        if (act.panelSnapsClosed(progress, fling, act.chatCollapsed) || !animateChatToExpanded(chatPanelWidth())) {
+            // Also when it may not open after all (no computer): back in, button back.
+            animateChatToCollapsed();
         }
-        if (close) animateChatToCollapsed();
-        else animateChatToExpanded(chatPanelWidth());
     }
 
     void animateChatToCollapsed() {
         animateChatSlide(true);
     }
 
-    void animateChatToExpanded(int ignoredWidth) {
-        if (!act.aiEnabled || !act.computers.requireHost("Chat")) return;
+    /** False when the chat may not open (AI off, no computer); it is left as it was. */
+    boolean animateChatToExpanded(int ignoredWidth) {
+        if (!act.aiEnabled || !act.computers.requireHost("Chat")) return false;
         act.closeOtherPanelsIfCompact("chat");
         if (ignoredWidth > 0) act.chatPanelWidthPx = clampChatWidth(ignoredWidth);
         animateChatSlide(false);
+        return true;
     }
 
     private void animateChatSlide(boolean collapsedEnd) {
@@ -1552,12 +1994,41 @@ final class ChatView {
         }
     }
 
+    /** The page marks the reply being read aloud (its button is Stop then). */
+    private final Runnable voiceChanged = new Runnable() {
+        @Override
+        public void run() {
+            act.conversations.evalChatJs("inkSpeaking(" + VoiceMode.get(act).isReadingIn(false) + ")");
+        }
+    };
+
+    void stopWatchingVoice() {
+        VoiceMode.get(act).removeListener(voiceChanged);
+    }
+
+    /** A way to begin was picked in the empty chat: its words go to the composer, unsent. */
+    void fillComposer(String text) {
+        if (act.chatInput == null || act.chatInput.length() > 0) return;
+        act.chatInput.setText(text);
+        act.chatInput.setSelection(act.chatInput.length());
+        act.chatInput.requestFocus();
+        act.showSoftKeyboard(act.chatInput);
+    }
+
     void applyChatWebTheme(ThemeConfig.AppTheme theme) {
         if (act.chatWeb == null || !act.chatWebReady) return;
+        act.conversations.evalChatJs(chatThemeJs(theme));
+        applyChatTopInset();
+    }
+
+    /** The chat page's colours for {@code theme}, as a script (also the assistant's chat). */
+    static String chatThemeJs(ThemeConfig.AppTheme theme) {
         String bg = "transparent";
         String fg = MainActivity.toCssColor(theme.onSurface);
         String muted = MainActivity.toCssColor(theme.onSurfaceVariant);
         String primary = MainActivity.toCssColor(theme.primary);
+        String primaryContainer = MainActivity.toCssColor(theme.primaryContainer);
+        String onPrimaryContainer = MainActivity.toCssColor(theme.onPrimaryContainer);
         String highest = MainActivity.toCssColor(theme.surfaceContainerHighest);
         String outline = MainActivity.toCssColor(theme.outlineVariant);
         String surface = MainActivity.toCssColor(theme.surface);
@@ -1573,6 +2044,8 @@ final class ChatView {
                 + "r.setProperty('--fg'," + JSONObject.quote(fg) + ");"
                 + "r.setProperty('--muted'," + JSONObject.quote(muted) + ");"
                 + "r.setProperty('--primary'," + JSONObject.quote(primary) + ");"
+                + "r.setProperty('--primary-container'," + JSONObject.quote(primaryContainer) + ");"
+                + "r.setProperty('--on-primary-container'," + JSONObject.quote(onPrimaryContainer) + ");"
                 + "r.setProperty('--highest'," + JSONObject.quote(highest) + ");"
                 + "r.setProperty('--outline'," + JSONObject.quote(outline) + ");"
                 + "r.setProperty('--surface'," + JSONObject.quote(surface) + ");"
@@ -1584,12 +2057,38 @@ final class ChatView {
                 + "r.setProperty('--error-bg'," + JSONObject.quote(errorBg) + ");"
                 + "r.setProperty('--warn-fg'," + JSONObject.quote(warnFg) + ");"
                 + "r.setProperty('--error-fg'," + JSONObject.quote(errorFg) + ");"
+                + "r.setProperty('--selection'," + JSONObject.quote(MainActivity.toCssColor(
+                        (theme.primary & 0x00FFFFFF) | 0x59000000)) + ");"
+                + "r.setProperty('--hover'," + JSONObject.quote(MainActivity.toCssColor(
+                        (theme.onSurface & 0x00FFFFFF) | 0x24000000)) + ");"
+                + "r.setProperty('--code-keyword'," + JSONObject.quote(MainActivity.toCssColor(theme.code.keyword)) + ");"
+                + "r.setProperty('--code-string'," + JSONObject.quote(MainActivity.toCssColor(theme.code.string)) + ");"
+                + "r.setProperty('--code-number'," + JSONObject.quote(MainActivity.toCssColor(theme.code.number)) + ");"
+                + "r.setProperty('--code-comment'," + JSONObject.quote(MainActivity.toCssColor(theme.code.comment)) + ");"
                 + "document.documentElement.classList.toggle('sketch'," + theme.id.startsWith("inkside-") + ");"
                 + "document.documentElement.style.background='transparent';"
                 + "document.body.style.background='transparent';"
                 + "document.body.style.color=getComputedStyle(document.documentElement).getPropertyValue('--fg');"
                 + "})()";
-        act.conversations.evalChatJs(js);
+        return js;
+    }
+
+    /**
+     * Tells the side panel's chat page how much of its top the two round buttons cover
+     * (CSS px, which are dp here), so the thread starts below them and fades out under
+     * them. Not for the floating instant chat, which has no such buttons.
+     */
+    private void applyChatTopInset() {
+        final WebView web = act.chatWeb;
+        if (web == null || !act.chatWebReady) return;
+        float density = act.getResources().getDisplayMetrics().density;
+        int inset = Math.round(act.statusBarHeight() / density) + MainActivity.SPACE_MD + 44 + MainActivity.SPACE_MD;
+        final String js = "(function(){var e=document.documentElement;"
+                + "e.style.setProperty('--top-inset','" + inset + "px');"
+                + "e.classList.add('top-inset');})()";
+        web.post(() -> {
+            if (act.chatWeb == web) web.evaluateJavascript(js, null);
+        });
     }
 
     void toggleChatCollapsed() {
@@ -1664,7 +2163,7 @@ final class ChatView {
         int ch = chatSelectionChip.getMeasuredHeight();
         // Just below the end of the selection, kept inside the chat view.
         int left = Math.round(wl[0] - rl[0] + Math.min(x, web.getWidth()) - cw);
-        int top = Math.round(wl[1] - rl[1] + Math.min(y, web.getHeight()) + act.dp(MainActivity.SPACE_LG));
+        int top = Math.round(wl[1] - rl[1] + Math.min(y, web.getHeight()) + act.dp(32));
         left = Math.max(wl[0] - rl[0] + act.dp(MainActivity.SPACE_SM),
                 Math.min(left, wl[0] - rl[0] + web.getWidth() - cw - act.dp(MainActivity.SPACE_SM)));
         top = Math.max(wl[1] - rl[1], Math.min(top, wl[1] - rl[1] + web.getHeight() - ch));
@@ -1680,7 +2179,8 @@ final class ChatView {
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     private TextView buildChatSelectionChip() {
         TextView chip = new TextView(act);
-        chip.setText("Drag to canvas");
+        // On a phone the chat covers the page: there is nowhere to drag to, a tap places it.
+        chip.setText(act.compactScreen() ? "Place on page" : "Drag to canvas");
         chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         chip.setPadding(act.dp(14), act.dp(8), act.dp(14), act.dp(8));
@@ -1726,12 +2226,17 @@ final class ChatView {
         chatSelectionChip.setTextColor(act.M3_ON_PRIMARY_CONTAINER);
     }
 
-    /** Soft oval drop shadow for the chat header All/New FABs. */
-    void styleChatHeaderFabShadow(ImageView fab) {
-        if (fab == null) return;
-        fab.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
-        fab.setClipToOutline(true);
-        SketchStyle.elevate(fab, 4);
-        fab.setTranslationZ(act.dp(2));
+    /** The chat's round buttons at the top: quiet, so the conversation is what stands out. */
+    void styleChatHeaderButton(ImageView b) {
+        if (b == null) return;
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(act.M3_SURFACE_CONTAINER_HIGHEST | 0xFF000000);
+        b.setBackground(act.withHoverRipple(d, true));
+        b.setColorFilter(new PorterDuffColorFilter(act.M3_ON_SURFACE, PorterDuff.Mode.SRC_IN));
+        b.setForeground(null);
+        b.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        b.setClipToOutline(true);
+        SketchStyle.elevate(b, 0);
     }
 }

@@ -43,20 +43,21 @@ final class LocalWorkspace implements Workspace {
     private final String rootPath;
     private final LocalPdf pdf;
     /** One worker: file operations stay in the order they were asked for. */
-    private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "local-workspace");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService io = Pools.create("local-workspace", 1);
     /** Searches are slow (text extraction); they must not hold up saves. */
-    private final ExecutorService searchIo = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "local-search");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService searchIo = Pools.create("local-search", 1);
     private final Handler main = new Handler(Looper.getMainLooper());
 
     LocalWorkspace(File root, LocalPdf pdf) {
+        this(root, pdf, true);
+    }
+
+    /**
+     * {@code theApps}: false for the same folder opened by something that runs without the
+     * app (an extension's script while Inkside is closed, {@link ExtensionRuntime}): it does
+     * not become {@link #live}, so the app's own workspace is still the one told of changes.
+     */
+    LocalWorkspace(File root, LocalPdf pdf, boolean theApps) {
         this.root = root;
         //noinspection ResultOfMethodCallIgnored
         root.mkdirs();
@@ -68,6 +69,114 @@ final class LocalWorkspace implements Workspace {
         }
         this.rootPath = p;
         this.pdf = pdf;
+        this.keptEmptyFile = new File(root.getParentFile(), "explorer-kept-empty.txt");
+        loadKeptEmpty();
+        if (theApps) live = this;
+    }
+
+    // ---- empty folders -------------------------------------------------------------
+
+    /**
+     * Folders the user made here and has not filled yet. The explorer hides empty folders
+     * (left behind by moves, deletes and sync), but a new folder must stay usable until
+     * something goes into it. Kept outside the workspace so sync never sees it.
+     */
+    private final Set<String> keptEmpty = Collections.synchronizedSet(new HashSet<>());
+    private final File keptEmptyFile;
+
+    private void loadKeptEmpty() {
+        try {
+            if (!keptEmptyFile.isFile()) return;
+            for (String line : new String(readAll(keptEmptyFile), StandardCharsets.UTF_8).split("\n")) {
+                if (!line.trim().isEmpty()) keptEmpty.add(line.trim());
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void saveKeptEmpty() {
+        try {
+            StringBuilder b = new StringBuilder();
+            synchronized (keptEmpty) {
+                for (String k : keptEmpty) b.append(k).append('\n');
+            }
+            writeAtomic(keptEmptyFile, b.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void keepEmpty(File dir) {
+        if (keptEmpty.add(rel(dir))) saveKeptEmpty();
+    }
+
+    /** A kept folder that was renamed or moved stays kept under its new path (and its subfolders too). */
+    private void movedKept(String from, String to) {
+        boolean changed = false;
+        synchronized (keptEmpty) {
+            for (String k : new ArrayList<>(keptEmpty)) {
+                if (k.equals(from) || k.startsWith(from + "/")) {
+                    keptEmpty.remove(k);
+                    keptEmpty.add(to + k.substring(from.length()));
+                    changed = true;
+                }
+            }
+        }
+        if (changed) saveKeptEmpty();
+    }
+
+    /** Whether a listed entry is junk the explorer never shows (hidden, temp, marker). */
+    private static boolean unlisted(String n) {
+        return (hiddenInLibrary(n) && !n.equals("visualizations")) || n.equals(PROJECT_MARKER) || n.endsWith(".tmp");
+    }
+
+    /**
+     * Whether {@code dir} holds anything the explorer would show: a file that is not hidden,
+     * or a subfolder that is itself not empty in this sense. A project, or a folder the user
+     * just made, below {@code dir} counts as content.
+     */
+    private boolean hasContent(File dir, int depth) {
+        if (depth > 0 && (isProjectDir(dir) || keptEmpty.contains(rel(dir)))) return true;
+        if (depth > 40) return true; // a link loop or absurd depth: rather show it
+        for (File k : children(dir)) {
+            if (unlisted(k.getName())) continue;
+            if (!k.isDirectory()) return true;
+            if (hasContent(k, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    /** After sync removed a file, drop the folders that are now completely empty (not projects, not the root). */
+    private void pruneEmptyParents(File dir) {
+        while (dir != null && !isRoot(dir) && dir.isDirectory() && !isProjectDir(dir)
+                && !keptEmpty.contains(rel(dir)) && children(dir).length == 0) {
+            File parent = dir.getParentFile();
+            if (!dir.delete()) return;
+            dir = parent;
+        }
+    }
+
+    /** The workspace the app has open, if any (null once it shut down). */
+    private static volatile LocalWorkspace live;
+
+    /**
+     * A file in the workspace at {@code root} was changed by a screen that does not open the
+     * workspace itself ({@link QuickNoteActivity}): when the app has it open, its sync is told,
+     * as after any change made through it. Without an open workspace there is nothing to tell;
+     * the next sync pass finds the change anyway.
+     */
+    static void changedOutside(File root) {
+        LocalWorkspace w = live;
+        if (w == null || w.io.isShutdown()) return;
+        try {
+            if (!root.getCanonicalPath().equals(w.rootPath)) return;
+        } catch (IOException e) {
+            return;
+        }
+        w.main.post(() -> {
+            w.changed();
+            Runnable shown = w.onChangedOutside;
+            if (shown != null) shown.run();
+        });
     }
 
     File root() {
@@ -80,6 +189,7 @@ final class LocalWorkspace implements Workspace {
     }
 
     void shutdown() {
+        if (live == this) live = null;
         io.shutdownNow();
         searchIo.shutdownNow();
     }
@@ -91,13 +201,19 @@ final class LocalWorkspace implements Workspace {
     }
 
     private <T> void async(ExecutorService on, Job<T> job, BridgeClient.Callback<T> cb) {
+        // After shutdown (the activity is gone) nothing is run or answered: a callback for a
+        // destroyed screen would only queue more work here. Pools drops such work quietly.
         on.execute(() -> {
             try {
                 T v = job.run();
-                main.post(() -> cb.onSuccess(v));
+                main.post(() -> {
+                    if (!on.isShutdown()) cb.onSuccess(v);
+                });
             } catch (Exception e) {
                 String msg = e.getMessage() != null ? e.getMessage() : e.toString();
-                main.post(() -> cb.onError(msg));
+                main.post(() -> {
+                    if (!on.isShutdown()) cb.onError(msg);
+                });
             }
         });
     }
@@ -108,6 +224,11 @@ final class LocalWorkspace implements Workspace {
 
     /** Called after anything that changes files, so a connected computer can be brought up to date. */
     volatile Runnable onChanged;
+    /**
+     * Called (main thread) after {@link #changedOutside}: the app shows such a file as it now is
+     * (Dump.md open in the editor while the Quick chat adds to it), as it does after a sync.
+     */
+    volatile Runnable onChangedOutside;
 
     private void changed() {
         Runnable r = onChanged;
@@ -128,15 +249,14 @@ final class LocalWorkspace implements Workspace {
     /** Writes a file the way the computer has it: content and timestamp. */
     void syncWrite(String rel, byte[] data, long mtimeMs) throws Exception {
         File f = resolve(rel);
-        writeAtomic(f, data);
-        if (mtimeMs > 0) //noinspection ResultOfMethodCallIgnored
-            f.setLastModified(mtimeMs);
+        writeAtomic(f, data, mtimeMs);
     }
 
     /** Removes a file the computer no longer has; it goes to the trash like any delete. */
     void syncDelete(String rel) throws Exception {
         File f = resolve(rel);
         if (f.exists()) trash(f);
+        pruneEmptyParents(f.getParentFile());
     }
 
     /** Workspace-relative path → file, refusing anything outside the workspace. */
@@ -200,7 +320,18 @@ final class LocalWorkspace implements Workspace {
     }
 
     /** Write through a temp file so a crash never leaves half a document. */
+    /**
+     * Held while sync checks a workspace file and replaces it, and while the app writes one:
+     * an edit saved in between is seen, not written over.
+     */
+    static final Object FILES = new Object();
+
     static void writeAtomic(File f, byte[] data) throws IOException {
+        writeAtomic(f, data, 0);
+    }
+
+    /** With its time (0: now) set before it takes its place: never there with the wrong one. */
+    static void writeAtomic(File f, byte[] data, long mtimeMs) throws IOException {
         File dir = f.getParentFile();
         if (dir != null && !dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
         File tmp = new File(dir, f.getName() + ".tmp");
@@ -208,6 +339,8 @@ final class LocalWorkspace implements Workspace {
             out.write(data);
             out.getFD().sync();
         }
+        if (mtimeMs > 0) //noinspection ResultOfMethodCallIgnored
+            tmp.setLastModified(mtimeMs);
         if (!tmp.renameTo(f)) {
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
@@ -268,11 +401,25 @@ final class LocalWorkspace implements Workspace {
             File dir = resolve(path);
             if (!dir.isDirectory()) throw new IOException("not a directory");
             List<BridgeClient.FileEntry> items = new ArrayList<>();
+            boolean changed = false;
             for (File k : children(dir)) {
                 String n = k.getName();
-                if ((hiddenInLibrary(n) && !n.equals("visualizations")) || n.equals(PROJECT_MARKER) || n.endsWith(".tmp")) continue;
+                if (unlisted(n)) continue;
+                if (k.isDirectory()) {
+                    // Empty folders (left by moves, deletes, sync) stay out of the list;
+                    // one the user just made shows until it is filled, then is no longer special.
+                    String r = rel(k);
+                    boolean kept = keptEmpty.contains(r);
+                    boolean content = isProjectDir(k) || hasContent(k, 0);
+                    if (!content && !kept) continue;
+                    if (kept && content) {
+                        keptEmpty.remove(r);
+                        changed = true;
+                    }
+                }
                 items.add(new BridgeClient.FileEntry(n, rel(k), k.isDirectory() ? "dir" : "file", k.length()));
             }
+            if (changed) saveKeptEmpty();
             Collections.sort(items, (a, b) -> {
                 if (!a.type.equals(b.type)) return a.type.equals("dir") ? -1 : 1;
                 return a.name.compareToIgnoreCase(b.name);
@@ -292,7 +439,10 @@ final class LocalWorkspace implements Workspace {
                 String n = k.getName();
                 if (hiddenInLibrary(n)) continue;
                 if (k.isDirectory()) {
-                    out.add(new BridgeClient.LibraryEntry(n, rel(k), isProjectDir(k) ? "project" : "folder"));
+                    boolean project = isProjectDir(k);
+                    // Same rule as the explorer: an empty folder is left out, unless just made.
+                    if (!project && !keptEmpty.contains(rel(k)) && !hasContent(k, 0)) continue;
+                    out.add(new BridgeClient.LibraryEntry(n, rel(k), project ? "project" : "folder"));
                 } else if (k.isFile() && n.toLowerCase(Locale.ROOT).endsWith(".pdf")) {
                     out.add(new BridgeClient.LibraryEntry(n, rel(k), "pdf"));
                 }
@@ -305,6 +455,39 @@ final class LocalWorkspace implements Workspace {
             String parent = isRoot(dir) ? null : rel(dir.getParentFile());
             return new BridgeClient.LibraryListing(rel(dir), parent, out);
         }, cb);
+    }
+
+    @Override
+    public void findInLibrary(String under, String text, BridgeClient.Callback<List<BridgeClient.LibraryEntry>> cb) {
+        final String needle = text == null ? "" : text.trim().toLowerCase(Locale.ROOT);
+        async(() -> {
+            List<BridgeClient.LibraryEntry> out = new ArrayList<>();
+            findIn(resolve(under), needle, false, 0, out);
+            Collections.sort(out, (a, b) -> {
+                int ra = rank(a.kind), rb = rank(b.kind);
+                return ra != rb ? ra - rb : a.name.compareToIgnoreCase(b.name);
+            });
+            return out;
+        }, cb);
+    }
+
+    private void findIn(File dir, String needle, boolean inProject, int depth, List<BridgeClient.LibraryEntry> out)
+            throws Exception {
+        for (File k : children(dir)) {
+            String n = k.getName();
+            if (hiddenInLibrary(n)) continue;
+            boolean named = n.toLowerCase(Locale.ROOT).contains(needle);
+            if (k.isDirectory()) {
+                boolean project = isProjectDir(k);
+                // A folder inside a project is not a place of the library: only its PDFs are listed.
+                if (named && !inProject && (project || keptEmpty.contains(rel(k)) || hasContent(k, 0))) {
+                    out.add(new BridgeClient.LibraryEntry(n, rel(k), project ? "project" : "folder"));
+                }
+                if (depth < 12) findIn(k, needle, inProject || project, depth + 1, out);
+            } else if (named && n.toLowerCase(Locale.ROOT).endsWith(".pdf")) {
+                out.add(new BridgeClient.LibraryEntry(n, rel(k), "pdf"));
+            }
+        }
     }
 
     private static int rank(String kind) {
@@ -320,45 +503,64 @@ final class LocalWorkspace implements Workspace {
     public void listSharedPdfs(BridgeClient.Callback<List<BridgeClient.LibraryEntry>> cb) {
         async(() -> {
             List<BridgeClient.LibraryEntry> items = new ArrayList<>();
-            walkShared(root, items);
+            walkShared(root, false, items);
             Collections.sort(items, (a, b) -> a.name.compareToIgnoreCase(b.name));
             return items;
         }, cb);
     }
 
-    private void walkShared(File dir, List<BridgeClient.LibraryEntry> out) {
+    /**
+     * Every file of the project named Shared at the top (any type, its subfolders too, not
+     * projects nested in it), as on the bridge. Loose PDFs outside every project are not
+     * shared: the Shared project is the only shared place.
+     */
+    private void walkShared(File dir, boolean inShared, List<BridgeClient.LibraryEntry> out) {
         for (File k : children(dir)) {
             String n = k.getName();
             if (hiddenInLibrary(n)) continue;
             if (k.isDirectory()) {
-                if (!isProjectDir(k)) walkShared(k, out);
-            } else if (n.toLowerCase(Locale.ROOT).endsWith(".pdf")) {
-                out.add(new BridgeClient.LibraryEntry(n, rel(k), "pdf"));
+                if (inShared && !isProjectDir(k)) walkShared(k, true, out);
+                else if (isRoot(dir) && n.equals(Projects.SHARED) && isProjectDir(k)) walkShared(k, true, out);
+            } else if (k.isFile() && inShared) {
+                boolean pdf = n.toLowerCase(Locale.ROOT).endsWith(".pdf");
+                if (!pdf && n.endsWith(".tmp")) continue;
+                out.add(new BridgeClient.LibraryEntry(n, rel(k), pdf ? "pdf" : "file"));
             }
         }
     }
 
     @Override
     public void projectOf(String path, BridgeClient.Callback<String[]> cb) {
-        async(() -> {
-            File dir = resolve(path);
-            if (!dir.isDirectory()) dir = dir.getParentFile();
-            while (dir != null && !isRoot(dir)) {
-                if (isProjectDir(dir)) {
-                    String name = dir.getName();
-                    try {
-                        String meta = new String(readAll(new File(dir, PROJECT_MARKER)), StandardCharsets.UTF_8);
-                        String n = new JSONObject(meta).optString("name", "").trim();
-                        if (!n.isEmpty()) name = n;
-                    } catch (Exception ignored) {
-                        // Marker without JSON: the folder name.
-                    }
-                    return new String[]{rel(dir), name};
-                }
-                dir = dir.getParentFile();
-            }
+        async(() -> projectOfNow(path), cb);
+    }
+
+    /**
+     * The project a path lies in, however deep: {workspace path of the project, its name},
+     * or {null, null} outside every project. Reads the disk, so not for every frame.
+     */
+    String[] projectOfNow(String path) {
+        File dir;
+        try {
+            dir = resolve(path);
+        } catch (Exception e) {
             return new String[]{null, null};
-        }, cb);
+        }
+        if (!dir.isDirectory()) dir = dir.getParentFile();
+        while (dir != null && !isRoot(dir)) {
+            if (isProjectDir(dir)) {
+                String name = dir.getName();
+                try {
+                    String meta = new String(readAll(new File(dir, PROJECT_MARKER)), StandardCharsets.UTF_8);
+                    String n = new JSONObject(meta).optString("name", "").trim();
+                    if (!n.isEmpty()) name = n;
+                } catch (Exception ignored) {
+                    // Marker without JSON: the folder name.
+                }
+                return new String[]{rel(dir), name};
+            }
+            dir = dir.getParentFile();
+        }
+        return new String[]{null, null};
     }
 
     // ---- library operations --------------------------------------------------------
@@ -373,6 +575,7 @@ final class LocalWorkspace implements Workspace {
             File dir = resolve(rel(p).equals(".") ? n : rel(p) + "/" + n);
             if (dir.exists()) throw new IOException("already exists");
             if (!dir.mkdir()) throw new IOException("cannot create folder");
+            keepEmpty(dir);
             return new BridgeClient.LibraryEntry(n, rel(dir), "folder");
         }, cb);
     }
@@ -402,11 +605,17 @@ final class LocalWorkspace implements Workspace {
         mutate(() -> {
             File src = resolve(from);
             File dest = resolve(toDir);
-            if (isProjectDir(dest)) throw new IOException("cannot move into a project from the library");
+            // Shared documents (single files) may go into a project, as on the bridge;
+            // folders and projects may not.
+            if (isProjectDir(dest) && !src.isFile()) {
+                throw new IOException("only documents can be moved into a project");
+            }
             File target = new File(dest, src.getName());
             if (target.getCanonicalPath().equals(src.getCanonicalPath())) return rel(src);
             if (target.exists()) throw new IOException("a file with that name exists there");
+            String fromRel = rel(src);
             rename(src, target);
+            movedKept(fromRel, rel(target));
             return rel(target);
         }, cb);
     }
@@ -433,6 +642,7 @@ final class LocalWorkspace implements Workspace {
         dir = resolve(rel(dir.getParentFile()).equals(".") ? name : rel(dir.getParentFile()) + "/" + name);
         if (dir.exists()) throw new IOException("already exists");
         if (!dir.mkdir()) throw new IOException("cannot create folder");
+        keepEmpty(dir);
         return rel(dir);
     }
 
@@ -444,7 +654,21 @@ final class LocalWorkspace implements Workspace {
         File to = new File(from.getParentFile(), name);
         if (to.getCanonicalPath().equals(from.getCanonicalPath())) return rel(from);
         if (to.exists()) throw new IOException("a file with that name exists");
+        String fromRel = rel(from);
         rename(from, to);
+        movedKept(fromRel, rel(to));
+        // A project's name lives in its marker too, and wins over the folder's: it follows.
+        if (isProjectDir(to)) {
+            File marker = new File(to, PROJECT_MARKER);
+            JSONObject meta;
+            try {
+                meta = new JSONObject(new String(readAll(marker), StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                meta = new JSONObject();
+            }
+            meta.put("name", name);
+            writeAtomic(marker, (meta.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
+        }
         return rel(to);
     }
 
@@ -460,7 +684,9 @@ final class LocalWorkspace implements Workspace {
         File to = new File(toDir, from.getName());
         if (to.getCanonicalPath().equals(fromPath)) return rel(from);
         if (to.exists()) throw new IOException("a file with that name exists there");
+        String fromRel = rel(from);
         rename(from, to);
+        movedKept(fromRel, rel(to));
         return rel(to);
     }
 
@@ -522,6 +748,7 @@ final class LocalWorkspace implements Workspace {
         File dest = new File(t, stamp() + "-" + f.getName());
         String original = rel(f);
         rename(f, dest);
+        movedKept(original, rel(dest));
         JSONObject idx = readTrashIndex();
         JSONObject meta = new JSONObject();
         meta.put("original", original);
@@ -616,7 +843,9 @@ final class LocalWorkspace implements Workspace {
             byte[] data = t.getBytes(StandardCharsets.UTF_8);
             if (data.length > MAX_TEXT_BYTES) throw new IOException("file too large");
             File f = resolve(path);
-            writeAtomic(f, data);
+            synchronized (FILES) {
+                writeAtomic(f, data);
+            }
             return new BridgeClient.FileContent(rel(f), t, t.split("\r?\n", -1).length);
         }, cb);
     }
@@ -668,7 +897,9 @@ final class LocalWorkspace implements Workspace {
 
     @Override
     public void writeFileBytesSync(String path, byte[] data) throws Exception {
-        writeAtomic(resolve(path), data != null ? data : new byte[0]);
+        synchronized (FILES) {
+            writeAtomic(resolve(path), data != null ? data : new byte[0]);
+        }
         changed();
     }
 
@@ -688,6 +919,18 @@ final class LocalWorkspace implements Workspace {
         writeAtomic(f, data != null ? data : new byte[0]);
         changed();
         return rel(f);
+    }
+
+    /** {@code path}, or with (2), (3)… before its extension when something is there already. */
+    String freePath(String path) {
+        try {
+            File f = resolve(path);
+            String ext = extension(f.getName()), st = stem(f.getName());
+            for (int n = 2; f.exists(); n++) f = new File(f.getParentFile(), st + " (" + n + ")" + ext);
+            return rel(f);
+        } catch (Exception e) {
+            return path;
+        }
     }
 
     // ---- PDFs ----------------------------------------------------------------------
@@ -711,15 +954,17 @@ final class LocalWorkspace implements Workspace {
     public void reorderPdf(String relPath, int[] order, float width, float height, BridgeClient.Callback<byte[]> cb) {
         mutate(() -> {
             File f = resolve(relPath);
-            byte[] next = pdf.reorder(readAll(f), order, width, height);
-            backupToTrash(f);
-            writeAtomic(f, next);
-            return next;
+            synchronized (FILES) {
+                byte[] next = pdf.reorder(readAll(f), order, width, height);
+                backupToTrash(f);
+                writeAtomic(f, next);
+                return next;
+            }
         }, cb);
     }
 
     @Override
-    public void searchPdfs(String query, String relPathOrNull, BridgeClient.Callback<JSONObject> cb) {
+    public void searchPdfs(String query, String relPathOrNull, String folderOrNull, BridgeClient.Callback<JSONObject> cb) {
         async(searchIo, () -> {
             String q = query == null ? "" : query.trim();
             JSONObject result = new JSONObject();
@@ -730,6 +975,7 @@ final class LocalWorkspace implements Workspace {
             if (q.length() < 2) return result;
             List<File> targets = new ArrayList<>();
             if (relPathOrNull != null && !relPathOrNull.isEmpty()) targets.add(resolve(relPathOrNull));
+            else if (folderOrNull != null && !folderOrNull.isEmpty()) collectPdfs(resolve(folderOrNull), targets);
             else collectPdfs(root, targets);
             int total = 0, limit = 300, perFile = 60;
             boolean truncated = false;
@@ -744,6 +990,11 @@ final class LocalWorkspace implements Workspace {
                     doc = pdf.index(f);
                 } catch (Exception e) {
                     continue; // unreadable PDF: skipped, like on the host
+                } catch (OutOfMemoryError e) {
+                    // Too big to index on the tablet: skip it rather than close the app.
+                    // What it allocated is garbage again once this frame is left.
+                    truncated = true;
+                    continue;
                 }
                 int cap = Math.min(perFile, limit - total);
                 JSONArray matches = LocalPdf.search(doc, q, cap + 1);

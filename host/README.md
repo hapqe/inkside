@@ -11,7 +11,9 @@ app never sees them.
 
 ## Run it
 
-Needs Node.js 20+.
+Needs Node.js 20+. To have the agent make PDF documents, also `brew install tectonic` (a
+self-contained TeX engine; the first document downloads the fonts and packages it uses, later
+ones take about a second). Without it everything else works and `create_pdf` says what is missing.
 
 ```bash
 npm install
@@ -46,8 +48,14 @@ All optional — in the environment or in `host/.env` (see `.env.example`).
 | `INKSIDE_SHARED` | on with a token | `0`: a token, but not shared (the token holder gets everything your user account has; only if the token is yours alone). `1`: shared without a token. |
 | `INKSIDE_FIXED_MODEL` | on when shared | `1`: the model and provider are yours to set; devices cannot change them (the app hides those settings). `0` lets devices pick on a shared host. |
 | `INKSIDE_SANDBOX_DOMAINS` | `pypi.org,files.pythonhosted.org` | Shared host: the only hosts the agent's commands and scripts may reach. Empty: none. |
+| `INKSIDE_INTERNET` | off | Shared host: `1` lets the agent reach the whole public internet — its commands may connect to any public host, and it gets `WebFetch`. Addresses of this computer, your LAN and tailnet stay refused (checked after DNS). Names this computer blocks (e.g. in `/etc/hosts`, resolving to `0.0.0.0`) stay unreachable too; the agent is told so instead of blaming the sandbox. |
 | `INKSIDE_DICTATION` | off when shared | Shared host: `1` turns dictation on. Audio is decoded by ffmpeg outside the sandbox, so it is off unless you choose it. |
+| `TRANSCRIBE_TERM_BOOST` | `4` | How strongly dictation favours the **dictation words** (Settings → AI → Dictation words; kept in `<workspace>/.canvas/dictation-terms.json`). The model decodes with a beam search that boosts them, then what it is known to mishear (`Quick Sort = quick sword`) is replaced and every word gets its own spelling. Raise it if names still come out wrong, lower it if ordinary words turn into them. |
+| `INKSIDE_LENT_MIC` | off when shared | Shared host: `1` lets your devices dictate with each other's microphone (a phone lends its microphone to the tablet). Only for a host whose token only you hold; needs dictation on. Testers' tokens never get it. |
+| `INKSIDE_WEB_SEARCH` | on | `0` takes web search away from the agent. It runs on Anthropic's side, never from this computer; `WebFetch` is only offered with `INKSIDE_INTERNET=1`, because it fetches from here. |
+| `TECTONIC_BIN` | `tectonic` | Where the PDF engine is, if it is not on the path. |
 | `INKSIDE_MAX_RUNS` | `3` | Shared host: agent replies running at once; more get `429`. |
+| `INKSIDE_AUTO_UPDATE` | on | Keeps the agent's Claude Code current: every 6 hours the host looks for a newer `@anthropic-ai/claude-agent-sdk` in the range `package.json` allows (same minor), installs it, checks that it starts (else puts the old one back) and restarts itself once no reply, script or request is running. `0` turns it off. Run from a terminal, it only says that a restart would pick it up. |
 | `BRIDGE_USE_API_KEY` + `ANTHROPIC_API_KEY` | — | Use an API key instead of the `claude` login. |
 | `INKSIDE_IMPROVE` | off | Developer setup: `1` enables the `/improve` endpoints (an agent that edits this repository). Never on a shared host. |
 | `ADB_SERIAL` | — | Developer setup: where the Improve chat installs rebuilt APKs. |
@@ -66,7 +74,8 @@ who get the workspace and nothing else on the computer.
 - **The agent runs in the OS sandbox** (Seatbelt on macOS, bubblewrap on Linux, through
   the Claude Agent SDK). Its commands can write only in the workspace, cannot read home
   directories, this repository, the host's state or Claude's config, reach only
-  `INKSIDE_SANDBOX_DOMAINS` over the network (not this host, not your LAN), and see no
+  `INKSIDE_SANDBOX_DOMAINS` over the network (any public host with `INKSIDE_INTERNET=1`; never
+  this host or your LAN), and see no
   secrets in their environment (`*KEY*`, `*TOKEN*`, `*SECRET*`, … are removed). There is no
   way to run a command outside the sandbox, and if the sandbox cannot start the reply fails
   instead of running unsandboxed.
@@ -172,13 +181,17 @@ adaptive tutor. The switch travels with each message (`learningMode` in
   store enforces both.
 - **Learning goals vs tutor policy.** Documents get goals (what the student
   should be able to do) with a policy each: `self-solve`, `guided` or
-  `reference`. PDFs uploaded or attached while the mode is on are queued for
-  goal-setting.
-- **Hint ladder.** Self-solve tasks go 1 ask what they know → 2 conceptual hint
-  → 3 strategy → 4 partial → 5 full solution, one rung at a time, with the
-  student contributing between rungs (skipping needs a reason).
-- **Verification.** After an explanation or a finished task the tutor asks an
-  understanding or transfer question; the answer decides the next step.
+  `reference`. A worksheet's exercises ("Aufgabe 3", "Exercise 2.1") are cut
+  out of its text by `src/exercises.mjs` when it is uploaded or attached as a
+  learning goal, and become one goal each right away. When the student names
+  an exercise, its text goes into the prompt; any other is one
+  `mcp__docs__exercise` call away, so the agent never parses the PDF for a task.
+  PDFs without exercise headings are queued for the agent to set goals.
+- **Hint ladder.** Self-solve tasks go 1 nudge → 2 conceptual hint
+  → 3 strategy → 4 partial → 5 full solution, one rung per turn, with the
+  student coming back between rungs (skipping needs a reason).
+- **No questions.** The tutor does not ask check, transfer or clarifying
+  questions unless the student asks to be quizzed.
 - **Weekly goal and study plan.** A project can have a weekly study-time goal.
   `src/planner.mjs` decides what to study next: topics come back for review
   after an interval that grows with their level and with each repeated showing
@@ -188,8 +201,37 @@ adaptive tutor. The switch travels with each message (`learningMode` in
   what the weekly goal still needs per remaining day; the tablet reports this
   week's study time (`studyWeek` in `/chat/stream`, or the plan request).
 
+- **Adaptive practice** (`src/practice.mjs`), after Chung, Zhang, Kung,
+  H. Bastani and O. Bastani, *Effective Personalized AI Tutors via LLM-Guided
+  Reinforcement Learning* (SSRN 6423358). When the student asks to practise a
+  topic, the tutor poses one problem at a time at the difficulty (easy, medium,
+  hard, very hard) a learner model picks for this student. A practice *module*
+  (a chapter-sized topic) is a POMDP over initial performance c1, mastery
+  ceiling c2 and learning speed τ; the observation is the number of
+  **meaningful attempts** a problem took — the tutor logs each hand-in and
+  whether it changed the approach, method, logic or result (a fixed slip,
+  notation or a neater rewrite does not count). A particle filter keeps the
+  belief, model predictive control (50 rollouts × 10 steps) picks the
+  difficulty whose shaped reward (1 on the desired level from normalised skill
+  vs 0.2/0.4/0.6, minus 0.25 per level off) is best, kept within one level of
+  the desired difficulty. A shown solution is a censored observation; a
+  problem left without work is ignored. A new module's prior comes from the
+  student's earlier modules (difficulty, time, meaningful attempts and their
+  trend, and two LLM-judged signals: **chat quality** 0–10 per problem,
+  answer-seeking vs explanation-seeking, and **reflective engagement** 0/1 per
+  student message): a small gradient-boosted model once there are enough
+  earlier modules, a gentle hand-set prior before that. The judges run on a
+  small model in the background (`INKSIDE_JUDGE_MODEL`, default `haiku`).
+  **Guardrail:** no partial or full solution on a practice problem before the
+  student has made a meaningful attempt (the store refuses). The app's
+  Learning view shows each module with its skill, next difficulty and a
+  Practise button. Since there is no pilot data, θ is a grid scaled to
+  handwritten work (c1 ∈ [0.4, 2.6], c2 ∈ [0.3, 1.6], τ ∈ [0.1, 0.5]) plus the
+  student's own earlier fits. Tests: `npm run test:practice`.
+
 The agent works through the `learning` MCP tools (`learner_state`,
-`record_evidence`, `set_goals`, `hint_step`, `complete_goal`, `study_plan`);
+`record_evidence`, `set_goals`, `hint_step`, `complete_goal`, `study_plan`,
+`practice_plan`, `practice_start`, `practice_attempt`, `practice_end`);
 the policy, a compact learner summary and the top of the study plan go into
 each turn's prompt while the mode is on.
 `GET /learning/state?project=` (counts), `GET /learning/model` (everything,
@@ -205,10 +247,37 @@ screenshots of the user's pages (`mcp__canvas__view_pages`). The switch travels
 with each message (`allowPageView` in `/chat/stream`); when it is off the host
 leaves the tool out and tells the agent so, and the app refuses page captures.
 
+## Documents
+
+The agent gets four document tools (`src/docTools.mjs`, served as the `docs` MCP server):
+
+- `read_pdf` reads a workspace PDF by page range from the host's text cache
+  (`.canvas/pdf-text`, filled when a PDF arrives and refreshed every two minutes), so a PDF
+  named in chat is read in milliseconds instead of being converted afresh. `search_pdf` and
+  `list_pdfs` find the right file and pages.
+- `create_pdf` makes a typeset PDF from markdown with LaTeX maths (`src/pdfDoc.mjs`). The agent
+  writes only content; the template sets fonts, spacing, title block, tables and code. Text is
+  escaped, maths is filtered for commands that could read files, and tectonic runs with
+  `--untrusted`. The system prompt tells the agent to make a PDF for any document unless the user
+  names another format.
+
+A message's `documents` entries are `{ name, data }` uploads or `{ name, workspacePath, role }`
+files already in the workspace (nothing is uploaded or copied). `role: "reference"` documents
+are remembered for the rest of the chat (`.canvas/agent-refs.json`): each later turn lists them
+and the agent is told to consult them and cite pages.
+
+## Visualizations
+
+Artifact pages (`/artifacts/*.html`) get the kit in `assets/artifact.js` (`Ink.plot`,
+`Ink.sliders`, `Ink.colors`) and the house stylesheet, so the agent supplies only data and
+structure. `?theme=` (base64url JSON of colours, sent by the app) sets the palette to the app's
+current theme; only validated `#rrggbb` values are used.
+
 ## Tests
 
 ```bash
 npm test                                 # offline checks (own port, scratch workspace)
+npm run test:docs                        # markdown → PDF, maths filtering, page specs
 node scripts/test_bridge.mjs --agent     # also drives the real agent (uses your quota)
 ```
 

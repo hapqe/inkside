@@ -123,7 +123,7 @@ final class ColorPanels {
         int left = act.dp(MainActivity.SPACE_LG);
         int top = act.statusBarHeight() + act.dp(56);
         int maxW = Math.round(act.getResources().getDisplayMetrics().widthPixels * 0.6f);
-        if (act.toolScroll != null && act.toolScroll.getWidth() > 0) {
+        if (act.toolScroll != null && act.toolScroll.isShown() && act.toolScroll.getWidth() > 0) {
             int[] tl = new int[2];
             act.toolScroll.getLocationInWindow(tl);
             left = tl[0] - rootLoc[0];
@@ -138,7 +138,7 @@ final class ColorPanels {
         lp.leftMargin = left;
         lp.topMargin = top;
         overlay.addView(pill, lp);
-        overlay.setTranslationZ(act.dp(act.zenMode ? MainActivity.ZEN_LIFT_DP + 60 : 60));
+        overlay.setTranslationZ(liftOverPhoneCard(act.dp(act.zenMode ? MainActivity.ZEN_LIFT_DP + 60 : 60)));
         act.rootLayout.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         colorPanelOverlay = overlay;
@@ -364,7 +364,7 @@ final class ColorPanels {
                 act.cardWidth(340), ViewGroup.LayoutParams.WRAP_CONTENT);
         cardLp.gravity = Gravity.CENTER;
         overlay.addView(card, cardLp);
-        overlay.setTranslationZ(act.dp(act.zenMode ? MainActivity.ZEN_LIFT_DP + 60 : 60));
+        overlay.setTranslationZ(liftOverPhoneCard(act.dp(act.zenMode ? MainActivity.ZEN_LIFT_DP + 60 : 60)));
         act.rootLayout.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -379,4 +379,10 @@ final class ColorPanels {
             onUse.accept(picked[0] | 0xFF000000);
         });
     }
+
+    /** Over the phone's tool card when opened from it (its option row lives there then). */
+    private float liftOverPhoneCard(float z) {
+        return act.phoneToolMenu != null ? act.phoneToolMenu.liftOver(z) : z;
+    }
+
 }

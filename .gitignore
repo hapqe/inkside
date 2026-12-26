@@ -26,3 +26,6 @@ workspace/**/*.pdf
 app/libs/
 app/tools/mlkit-deps/.gradle/
 app/tools/mlkit-deps/build/
+
+# --- python bytecode ---
+__pycache__/

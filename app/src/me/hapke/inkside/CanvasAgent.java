@@ -26,6 +26,12 @@ final class CanvasAgent {
         if (act.bridge == null) return;
         act.bridge.startEvents(new BridgeClient.EventsListener() {
             @Override
+            public void onMicEvent(org.json.JSONObject event) {
+                if (act.isDead()) return;
+                act.dictation.onLentMicEvent(event);
+            }
+
+            @Override
             public void onCanvasBatch(String batchId, org.json.JSONArray commands) {
                 if (act.isDead()) return;
                 applyCanvasBatch(batchId, commands);
@@ -36,7 +42,7 @@ final class CanvasAgent {
                 if (act.isDead()) return;
                 // Something changed on the computer: bring it over (the views reload once it has).
                 if (act.remoteSync != null) {
-                    act.remoteSync.requestSoon();
+                    act.remoteSync.requestNow();
                     return;
                 }
                 onFilesChanged();
@@ -62,6 +68,24 @@ final class CanvasAgent {
             @Override
             public void onEventsError(String message) {
                 // Quiet reconnect — BridgeClient retries on its own.
+            }
+
+            @Override
+            public void onEventsConnected() {
+                if (act.isDead()) return;
+                // Back on the push channel: what it carried while it was down never came, so
+                // catch up — files changed meanwhile and chats that went on without us.
+                if (act.remoteSync != null) act.remoteSync.requestNow();
+                else onFilesChanged();
+                act.conversations.resumeRunningSessions(true);
+                // A computer that restarted has forgotten what is installed here.
+                act.extensions.register();
+            }
+
+            @Override
+            public void onExtensionCall(JSONObject call) {
+                if (act.isDead()) return;
+                act.extensions.onHostCall(call);
             }
 
             @Override
@@ -178,11 +202,12 @@ final class CanvasAgent {
                 }
                 act.runOnUiThread(() -> captureNextPage(pages, i + 1, images, reply));
             };
-            try {
-                act.saveExecutor.execute(encode);
-            } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // A shut-down pool drops work silently (Pools), so check here to free the page.
+            if (act.saveExecutor.isShutdown()) {
                 bmp.recycle();
+                return;
             }
+            act.saveExecutor.execute(encode);
         });
     }
 
@@ -191,19 +216,26 @@ final class CanvasAgent {
             if (act.bridge != null) act.bridge.ackCanvasBatch(batchId, false, "no canvas");
             return;
         }
-        String err = null;
-        try {
-            for (int i = 0; i < commands.length(); i++) {
-                org.json.JSONObject cmd = commands.getJSONObject(i);
-                String applyErr = applyCanvasCommand(cmd);
-                if (applyErr != null) {
-                    err = applyErr;
-                    break;
-                }
-            }
-        } catch (Exception e) {
-            err = e.getMessage() != null ? e.getMessage() : "apply failed";
+        runCanvasBatch(batchId, commands, 0);
+    }
+
+    /** Commands run in order; a page rewrite finishes asynchronously, so the next one waits for it. */
+    private void runCanvasBatch(String batchId, org.json.JSONArray commands, int i) {
+        if (i >= commands.length()) {
+            finishCanvasBatch(batchId, null);
+            return;
         }
+        try {
+            applyCanvasCommand(commands.getJSONObject(i), err -> {
+                if (err != null) finishCanvasBatch(batchId, err);
+                else runCanvasBatch(batchId, commands, i + 1);
+            });
+        } catch (Exception e) {
+            finishCanvasBatch(batchId, e.getMessage() != null ? e.getMessage() : "apply failed");
+        }
+    }
+
+    private void finishCanvasBatch(String batchId, String err) {
         if (act.bridge != null) {
             act.bridge.ackCanvasBatch(batchId, err == null, err == null ? "" : err);
         }
@@ -213,52 +245,181 @@ final class CanvasAgent {
         }
     }
 
-    /** @return null on success, else a short error for the ack. */
-    private String applyCanvasCommand(org.json.JSONObject cmd) {
-        if (cmd == null || act.canvas == null) return "null command";
+    private static int paperColor(String paper) {
+        if (paper == null || paper.isEmpty() || "theme".equals(paper) || "default".equals(paper)) return 0;
+        if ("white".equals(paper)) return 0xFFFFFFFF;
+        if ("black".equals(paper)) return 0xFF000000;
+        String h = paper.startsWith("#") ? paper.substring(1) : paper;
+        long v = Long.parseLong(h, 16);
+        return h.length() == 6 ? (int) (0xFF000000L | v) : (int) v;
+    }
+
+    /** The order for a page rewrite from 1-based entries (0 = a new blank page), or an error string in [0]. */
+    private String applyPageOrderOp(int[] oneBased, java.util.function.Consumer<String> done) {
+        final int n = act.canvas.getDocumentPageCount();
+        if (oneBased.length == 0) return "the document would have no pages";
+        int[] order = new int[oneBased.length];
+        for (int j = 0; j < oneBased.length; j++) {
+            if (oneBased[j] < 0 || oneBased[j] > n) return "page " + oneBased[j] + " does not exist (document has " + n + ")";
+            order[j] = oneBased[j] - 1;
+        }
+        if (!act.pageOrganizer.canInsertBlankPage(0)) return "pages cannot be changed right now";
+        act.pageOrganizer.applyPageOrder(order, done::accept);
+        return null;
+    }
+
+    /** Runs one command; {@code done} gets null on success, else a short error for the ack. */
+    private void applyCanvasCommand(org.json.JSONObject cmd, java.util.function.Consumer<String> done) {
+        if (cmd == null || act.canvas == null) {
+            done.accept("null command");
+            return;
+        }
         String op = cmd.optString("op", "");
-        switch (op) {
-            case "note.create":
-            case "note.update":
-            case "note.delete":
-            case "image.add":
-            case "view.focus":
-                return "op " + op + " disabled — agents cannot add canvas elements";
-            case "file.open": {
-                String path = cmd.optString("path", "");
-                if (path.isEmpty()) return "file.open needs path";
-                act.codeEditor.openScriptEditor(path);
-                return null;
+        try {
+            switch (op) {
+                case "note.create":
+                case "note.update":
+                case "note.delete":
+                case "image.add":
+                case "view.focus":
+                    done.accept("op " + op + " disabled — use text.add / text.update / text.move / text.delete");
+                    return;
+                case "file.open": {
+                    String path = cmd.optString("path", "");
+                    if (path.isEmpty()) { done.accept("file.open needs path"); return; }
+                    act.codeEditor.openScriptEditor(path);
+                    done.accept(null);
+                    return;
+                }
+                case "script.add": {
+                    // Legacy op: scripts no longer live on the canvas — open in the editor.
+                    String path = cmd.optString("path", "");
+                    if (path.isEmpty()) { done.accept("script.add needs path"); return; }
+                    act.codeEditor.openScriptEditor(path);
+                    done.accept(null);
+                    return;
+                }
+                case "pdf.open":
+                case "pdf.add": {
+                    String path = cmd.optString("path", "");
+                    if (path.isEmpty()) { done.accept(op + " needs path"); return; }
+                    act.documents.openPdfDocument(path);
+                    done.accept(null);
+                    return;
+                }
+                case "pdf.create": {
+                    String path = cmd.optString("path", "");
+                    if (path.isEmpty()) path = "untitled.pdf";
+                    if (!path.toLowerCase().endsWith(".pdf")) path = path + ".pdf";
+                    int pages = Math.max(1, Math.min(200, cmd.optInt("pages", 1)));
+                    String style = cmd.optString("style", "blank");
+                    float rule = (float) cmd.optDouble("ruleScale", 1.0);
+                    act.documents.createPdfDocumentAt(path, pages, paperColor(cmd.optString("paper", "")),
+                            style, rule, done);
+                    return;
+                }
+                case "page.insert": {
+                    if (!act.canvas.hasDocument()) { done.accept("no document open"); return; }
+                    int n = act.canvas.getDocumentPageCount();
+                    int after = cmd.optInt("after", n);
+                    int count = Math.max(1, Math.min(200, cmd.optInt("count", 1)));
+                    if (after < 0 || after > n) { done.accept("\"after\" must be 0.." + n); return; }
+                    int[] order = new int[n + count];
+                    for (int j = 0, src = 1; j < order.length; j++) {
+                        order[j] = j >= after && j < after + count ? 0 : src++;
+                    }
+                    String err = applyPageOrderOp(order, done);
+                    if (err != null) done.accept(err);
+                    return;
+                }
+                case "page.delete": {
+                    if (!act.canvas.hasDocument()) { done.accept("no document open"); return; }
+                    int n = act.canvas.getDocumentPageCount();
+                    boolean[] gone = new boolean[n + 1];
+                    org.json.JSONArray list = cmd.optJSONArray("pages");
+                    if (list == null) list = new org.json.JSONArray().put(cmd.optInt("pages", 0));
+                    for (int i = 0; i < list.length(); i++) {
+                        int p = list.optInt(i, 0);
+                        if (p < 1 || p > n) { done.accept("page " + p + " does not exist (document has " + n + ")"); return; }
+                        gone[p] = true;
+                    }
+                    java.util.ArrayList<Integer> keep = new java.util.ArrayList<>();
+                    for (int p = 1; p <= n; p++) if (!gone[p]) keep.add(p);
+                    if (keep.isEmpty()) { done.accept("a document needs at least one page"); return; }
+                    int[] order = new int[keep.size()];
+                    for (int j = 0; j < order.length; j++) order[j] = keep.get(j);
+                    String err = applyPageOrderOp(order, done);
+                    if (err != null) done.accept(err);
+                    return;
+                }
+                case "page.move": {
+                    if (!act.canvas.hasDocument()) { done.accept("no document open"); return; }
+                    int n = act.canvas.getDocumentPageCount();
+                    int from = cmd.optInt("from", 0), to = cmd.optInt("to", 0);
+                    if (from < 1 || from > n || to < 1 || to > n) {
+                        done.accept("pages must be within 1.." + n);
+                        return;
+                    }
+                    java.util.ArrayList<Integer> list = new java.util.ArrayList<>();
+                    for (int p = 1; p <= n; p++) list.add(p);
+                    list.remove(Integer.valueOf(from));
+                    list.add(to - 1, from);
+                    int[] order = new int[n];
+                    for (int j = 0; j < n; j++) order[j] = list.get(j);
+                    String err = applyPageOrderOp(order, done);
+                    if (err != null) done.accept(err);
+                    return;
+                }
+                case "page.order": {
+                    if (!act.canvas.hasDocument()) { done.accept("no document open"); return; }
+                    org.json.JSONArray arr = cmd.optJSONArray("order");
+                    if (arr == null) { done.accept("page.order needs order"); return; }
+                    int[] order = new int[arr.length()];
+                    for (int j = 0; j < order.length; j++) order[j] = arr.optInt(j, -1);
+                    String err = applyPageOrderOp(order, done);
+                    if (err != null) done.accept(err);
+                    return;
+                }
+                case "text.add": {
+                    if (!act.canvas.hasDocument()) { done.accept("no document open"); return; }
+                    int page = cmd.optInt("page", 0) - 1;
+                    if (page < 0 || page >= act.canvas.getDocumentPageCount()) {
+                        done.accept("page " + (page + 1) + " does not exist");
+                        return;
+                    }
+                    CanvasTextField tf = act.canvas.addTextOnPage(page, (float) cmd.optDouble("x", 40),
+                            (float) cmd.optDouble("y", 40), cmd.optString("text", ""),
+                            (float) cmd.optDouble("size", 0), (float) cmd.optDouble("width", 0));
+                    done.accept(tf == null ? "could not place the text" : null);
+                    return;
+                }
+                case "text.update": {
+                    String id = cmd.optString("id", "");
+                    if (act.canvas.findTextField(id) == null) { done.accept("no text box " + id); return; }
+                    act.canvas.updateTextField(id, cmd.optString("text", ""));
+                    done.accept(null);
+                    return;
+                }
+                case "text.move": {
+                    String id = cmd.optString("id", "");
+                    float[] at = act.canvas.textFieldPagePosition(id);
+                    if (at == null) { done.accept("no text box " + id); return; }
+                    int page = cmd.has("page") ? cmd.optInt("page", 1) - 1 : act.canvas.pageOfTextField(id);
+                    boolean ok = act.canvas.moveTextToPage(id, page,
+                            (float) cmd.optDouble("x", at[0]), (float) cmd.optDouble("y", at[1]));
+                    done.accept(ok ? null : "page " + (page + 1) + " does not exist");
+                    return;
+                }
+                case "text.delete": {
+                    String id = cmd.optString("id", "");
+                    done.accept(act.canvas.removeTextFieldById(id) ? null : "no text box " + id);
+                    return;
+                }
+                default:
+                    done.accept("unsupported op " + op);
             }
-            case "script.add": {
-                // Legacy op: scripts no longer live on the canvas — open in the editor.
-                String path = cmd.optString("path", "");
-                if (path.isEmpty()) return "script.add needs path";
-                act.codeEditor.openScriptEditor(path);
-                return null;
-            }
-            case "pdf.open": {
-                String path = cmd.optString("path", "");
-                if (path.isEmpty()) return "pdf.open needs path";
-                act.documents.openPdfDocument(path);
-                return null;
-            }
-            case "pdf.create": {
-                String path = cmd.optString("path", "");
-                if (path.isEmpty()) path = "untitled.pdf";
-                if (!path.toLowerCase().endsWith(".pdf")) path = path + ".pdf";
-                act.documents.createPdfDocumentAt(path);
-                return null;
-            }
-            case "pdf.add": {
-                // Legacy: opening the document replaces placing a card on the canvas.
-                String path = cmd.optString("path", "");
-                if (path.isEmpty()) return "pdf.add needs path";
-                act.documents.openPdfDocument(path);
-                return null;
-            }
-            default:
-                return "unsupported op " + op;
+        } catch (Exception e) {
+            done.accept(e.getMessage() != null ? e.getMessage() : op + " failed");
         }
     }
 
@@ -266,18 +427,53 @@ final class CanvasAgent {
         if (!act.computers.hasHost()) return; // needs a connected computer
         if (act.bridge == null || act.canvas == null) return;
         try {
-            org.json.JSONObject state = act.canvas.exportCanvasState();
+            org.json.JSONObject state = slimForAgent(act.canvas.exportCanvasState());
             float[] vc = act.canvas.getViewCenterWorld();
             org.json.JSONArray viewCenter = new org.json.JSONArray();
             viewCenter.put(vc[0]);
             viewCenter.put(vc[1]);
             state.put("viewCenter", viewCenter);
+            if (act.canvas.hasDocument()) {
+                float[] ps = act.canvas.documentPageSize();
+                state.put("pageWidth", ps[0]);
+                state.put("pageHeight", ps[1]);
+                state.put("pageGap", act.canvas.documentPageGap());
+            }
             if (act.scriptEditorPath != null && !act.scriptEditorPath.isEmpty()) {
                 state.put("editorPath", act.scriptEditorPath);
             }
             act.bridge.putCanvasState(state, null);
         } catch (Exception ignored) {
         }
+    }
+
+    /**
+     * What the agent's prompt is made from (see the host's formatCanvasState): the document, its
+     * text boxes and where images are. The ink and the images' pixels stay here; the host threw
+     * them away on arrival, after every document open had sent all of it (10 MB for a long one).
+     */
+    static org.json.JSONObject slimForAgent(org.json.JSONObject state) throws Exception {
+        org.json.JSONObject out = new org.json.JSONObject();
+        for (java.util.Iterator<String> it = state.keys(); it.hasNext(); ) {
+            String k = it.next();
+            if (!k.equals("strokes") && !k.equals("images")) out.put(k, state.get(k));
+        }
+        org.json.JSONArray strokes = state.optJSONArray("strokes");
+        out.put("strokeCount", strokes != null ? strokes.length() : 0);
+        org.json.JSONArray images = state.optJSONArray("images");
+        org.json.JSONArray slimImages = new org.json.JSONArray();
+        for (int i = 0; images != null && i < images.length(); i++) {
+            org.json.JSONObject img = images.optJSONObject(i);
+            if (img == null) continue;
+            org.json.JSONObject c = new org.json.JSONObject();
+            for (java.util.Iterator<String> it = img.keys(); it.hasNext(); ) {
+                String k = it.next();
+                if (!k.equals("png")) c.put(k, img.get(k));
+            }
+            slimImages.put(c);
+        }
+        out.put("images", slimImages);
+        return out;
     }
 
     /**
@@ -294,7 +490,7 @@ final class CanvasAgent {
                 String nk = FavoritesStore.normalizePath(k);
                 if (!nk.equals(f) && !nk.startsWith(f + "/")) continue;
                 if (t != null) act.docStore.move(k, t + nk.substring(f.length()));
-                else act.docStore.remove(k);
+                else act.docStore.discard(k);
             }
         } catch (Exception ignored) {
         }

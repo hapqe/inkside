@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Line style: solid, dashed, dotted -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="960"
+    android:viewportHeight="960"
+    android:tint="#FFFFFFFF">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M120,220h720v60h-720Z M120,450h200v60h-200Z M380,450h200v60h-200Z M640,450h200v60h-200Z M120,680h80v60h-80Z M280,680h80v60h-80Z M440,680h80v60h-80Z M600,680h80v60h-80Z M760,680h80v60h-80Z"/>
+</vector>

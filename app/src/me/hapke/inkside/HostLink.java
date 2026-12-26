@@ -133,7 +133,7 @@ final class HostLink {
                     }
                 } catch (Exception e) {
                     if (error == null) {
-                        error = "no answer — check this tablet's internet connection, "
+                        error = "no answer — check this device's internet connection, "
                                 + "and that the computer is running";
                     }
                 }

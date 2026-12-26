@@ -103,6 +103,30 @@ final class FavoritesStore {
         return "color:" + index;
     }
 
+    /** A brush of the pen (or the highlighter, tape or shapes), by its saved key. */
+    static String brushId(int brush) {
+        return "brush:" + CodeCanvasView.BRUSH_KEYS[brush];
+    }
+
+    /** The brush a {@link #brushId} names, or −1. */
+    static int brushFromId(String id) {
+        if (id == null || !id.startsWith("brush:")) return -1;
+        String key = id.substring("brush:".length());
+        for (int i = 0; i < CodeCanvasView.BRUSH_KEYS.length; i++) {
+            if (CodeCanvasView.BRUSH_KEYS[i].equals(key)) return i;
+        }
+        return -1;
+    }
+
+    /** A saved selection (a sticker in the library), placed on the page when picked. */
+    static String stickerId(String id) {
+        return "sticker:" + id;
+    }
+
+    static boolean isStickerId(String id) {
+        return id != null && id.startsWith("sticker:");
+    }
+
     static String fileId(String path) {
         return "file:" + normalizePath(path);
     }
@@ -145,6 +169,17 @@ final class FavoritesStore {
         if (!on) positions.remove(id);
         persist();
         if (added) notifyAdded(id);
+    }
+
+    /** The favorites that are {@code dir} itself or lie inside it. */
+    synchronized java.util.List<String> fileIdsUnder(String dir) {
+        String d = normalizePath(dir);
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String id : ids) {
+            String p = pathFromFileId(id);
+            if (p != null && (p.equals(d) || p.startsWith(d + "/"))) out.add(id);
+        }
+        return out;
     }
 
     /** Keep a favorite (and its radial spot) when its file is renamed or moved. */

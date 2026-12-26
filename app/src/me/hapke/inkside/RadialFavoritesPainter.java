@@ -25,6 +25,8 @@ final class RadialFavoritesPainter {
         final int swatchColor;
         /** Offset from the menu center in dp; null → evenly spaced on the default ring. */
         float[] offsetDp;
+        /** A brush favorite: drawn as a stroke of that brush rather than its icon; −1 otherwise. */
+        int brush = -1;
 
         Item(String id, String label, int iconRes, int swatchColor) {
             this.id = id;
@@ -82,6 +84,17 @@ final class RadialFavoritesPainter {
         return best;
     }
 
+    /** Draws a short stroke of a brush, centred at (cx, cy) in a square of {@code size}. */
+    interface BrushDrawer {
+        void draw(Canvas c, int brush, int color, float cx, float cy, float size);
+    }
+
+    private BrushDrawer brushDrawer;
+
+    void setBrushDrawer(BrushDrawer d) {
+        brushDrawer = d;
+    }
+
     private final Context appContext;
     private final Paint discPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -100,12 +113,13 @@ final class RadialFavoritesPainter {
     private float density = 1f;
     private boolean tipWasInHub = true;
 
-    private int colorSurfaceHigh = 0xFF2A2A32;
-    private int colorPrimaryContainer = 0xFF3F4A8A;
-    private int colorOnPrimaryContainer = 0xFFE8EAF6;
-    private int colorOnSurface = 0xFFE6E1E9;
-    private int colorOnSurfaceVariant = 0xFFCAC4D0;
-    private int colorOutline = 0xFF49454F;
+    // The current theme until applyColors says otherwise.
+    private int colorSurfaceHigh = ThemeConfig.current().surfaceContainerHighest;
+    private int colorPrimaryContainer = ThemeConfig.current().primaryContainer;
+    private int colorOnPrimaryContainer = ThemeConfig.current().onPrimaryContainer;
+    private int colorOnSurface = ThemeConfig.current().onSurface;
+    private int colorOnSurfaceVariant = ThemeConfig.current().onSurfaceVariant;
+    private int colorOutline = ThemeConfig.current().outlineVariant;
 
     private static final float SCALE_IDLE = 1f;
     private static final float SCALE_HOT = 1.28f;
@@ -181,9 +195,6 @@ final class RadialFavoritesPainter {
         return dp(14);
     }
 
-    private float pickPastR() {
-        return dp(42);
-    }
 
     private void ensureScales() {
         int n = items.size();
@@ -244,7 +255,7 @@ final class RadialFavoritesPainter {
         float bestD = Float.MAX_VALUE;
         for (int i = 0; i < n; i++) {
             float[] p = iconPos(i, n, orbit);
-            float hitR = dp(16) * slack * (i == highlight ? SCALE_HOT : SCALE_IDLE);
+            float hitR = dp(CHIP_DP * 0.8f) * slack * (i == highlight ? SCALE_HOT : SCALE_IDLE);
             float d = (float) Math.hypot(x - p[0], y - p[1]);
             if (d <= hitR && d < bestD) {
                 bestD = d;
@@ -330,9 +341,10 @@ final class RadialFavoritesPainter {
 
     /**
      * The menu is drawn this much larger than its layout's dp (offsets, chips, hit areas
-     * and the hub all scale together), so the buttons are easy to hit with a pen or finger.
+     * and the hub all scale together): a little, so it stays compact under the pen and
+     * still easy to hit.
      */
-    private static final float MENU_SCALE = 1.45f;
+    private static final float MENU_SCALE = 1.1f;
 
     private float dp(float v) {
         return v * density * MENU_SCALE;
@@ -396,7 +408,22 @@ final class RadialFavoritesPainter {
 
             Item item = items.get(i);
             int tint = hi || visual > 1.06f ? colorOnPrimaryContainer : colorOnSurfaceVariant;
-            if (item.iconRes == 0) {
+            if (item.brush >= 0 && brushDrawer != null) {
+                // A brush shows what it draws: a short stroke of it, in its colour.
+                canvas.save();
+                android.graphics.Path clip = new android.graphics.Path();
+                clip.addCircle(ix, iy, half * 0.86f, android.graphics.Path.Direction.CW);
+                canvas.clipPath(clip);
+                brushDrawer.draw(canvas, item.brush, item.swatchColor, ix, iy, btn);
+                canvas.restore();
+                if (hi) {
+                    iconPaint.setStyle(Paint.Style.STROKE);
+                    iconPaint.setStrokeWidth(dp(1.5f));
+                    iconPaint.setColor(tint);
+                    canvas.drawCircle(ix, iy, half, iconPaint);
+                    iconPaint.setStyle(Paint.Style.FILL);
+                }
+            } else if (item.iconRes == 0) {
                 float sw = half * 0.55f;
                 iconPaint.setStyle(Paint.Style.FILL);
                 iconPaint.setColor(item.swatchColor);

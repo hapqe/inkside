@@ -235,3 +235,33 @@ export function searchPdf(pages, query, limit = 200) {
   }
   return hits;
 }
+
+/**
+ * One page's runs as readable text: lines in reading order, a blank line where the gap
+ * between lines is larger than a normal line space, and a space where words sit apart.
+ */
+export function pageText(runs) {
+  let out = "";
+  let prev = null;
+  for (const r of runs) {
+    if (r.w == null) {
+      // A line-end marker from the PDF.
+      if (!out.endsWith("\n")) out += "\n";
+      prev = null;
+      continue;
+    }
+    if (prev) {
+      const dy = r.y - prev.y;
+      if (Math.abs(dy) > prev.h * 0.5) {
+        out = out.replace(/[ \t]+$/, "");
+        if (!out.endsWith("\n")) out += "\n";
+        if (dy > prev.h * 1.9) out += "\n";
+      } else if (!/\s$/.test(out) && r.x - (prev.x + prev.w) > prev.h * 0.12) {
+        out += " ";
+      }
+    }
+    out += r.s;
+    prev = r;
+  }
+  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}

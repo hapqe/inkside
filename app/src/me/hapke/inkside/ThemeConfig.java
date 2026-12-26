@@ -116,8 +116,9 @@ final class ThemeConfig {
      * Inkside Paper, Sage and Rose (the website's; Paper is the default), then
      * Moss, Ink, Rosé Pine (main / moon / dawn), Tokyo Night, Catppuccin Mocha,
      * GitHub Dark and Daylight, then Nord, Dracula, Gruvbox, One Dark, Solarized,
-     * Kanagawa, Everforest, Ayu Mirage, Monokai Pro, Synthwave, Espresso, Midnight OLED
-     * (dark) and Catppuccin Latte, GitHub Light, Solarized Light, Gruvbox Light,
+     * Kanagawa, Everforest, Ayu Mirage, Monokai Pro, Synthwave, Espresso, Midnight OLED,
+     * the true-black ones (Black Jade, Cherry, Amber, Orchid, Ice, Pure Black) (dark)
+     * and Catppuccin Latte, GitHub Light, Solarized Light, Gruvbox Light,
      * Everforest Light, Sakura and Mint (light). {@code APP_THEMES[0]} is the default
      * wherever no theme is chosen; everything else refers to themes by id.
      * Legacy ids ({@code midnight}, {@code ink}, {@code tokenite}, …) map in {@link #appThemeById}.
@@ -313,6 +314,51 @@ final class ThemeConfig {
                     0xFF1A1A20, 0xFF35353F, 0xFF000000,
                     0xFF14357A, 0xFF1A1A20, 0xFF3A3115, 0xFF451A20,
                     codeDark("midnight-oled", 0xFF000000, 0xFFC08BFF, 0xFF6EE7A0, 0xFFFFA36B, 0xFF7C7C89, 0xFFF2F2F5)),
+            // ---- Black: true-black surfaces and canvas, one accent each (2026-11-12) ----
+            // Containers step up only slightly from black, tinted toward the accent, so the
+            // chrome stays as dark as Ink and Midnight OLED while selections still show.
+            new AppTheme(
+                    "black-jade", "Black Jade", false,
+                    0xFF000000, 0xFF0A0F0C, 0xE6111A15, 0xFF1A2620,
+                    0xFFEAF7EF, 0xFF97A89E, 0xFF4ADE80, 0xFF14532D, 0xFFDCFCE7,
+                    0xFF14201A, 0xFF2C3B33, 0xFF000000,
+                    0xFF0F3D22, 0xFF111813, 0xFF2E2A10, 0xFF3A1518,
+                    codeDark("black-jade", 0xFF000000, 0xFF4ADE80, 0xFFFDE68A, 0xFFFCA5A5, 0xFF6F7F75, 0xFFEAF7EF)),
+            new AppTheme(
+                    "black-cherry", "Black Cherry", false,
+                    0xFF000000, 0xFF100A0C, 0xE61A1115, 0xFF27191F,
+                    0xFFF9ECEF, 0xFFAD979E, 0xFFFF6B81, 0xFF7A1530, 0xFFFFE0E6,
+                    0xFF22151A, 0xFF3D2A31, 0xFF000000,
+                    0xFF5A1024, 0xFF181013, 0xFF2E2A10, 0xFF3A1518,
+                    codeDark("black-cherry", 0xFF000000, 0xFFFF6B81, 0xFFA7F3D0, 0xFFFDBA74, 0xFF85737A, 0xFFF9ECEF)),
+            new AppTheme(
+                    "black-amber", "Black Amber", false,
+                    0xFF000000, 0xFF0F0C07, 0xE618140C, 0xFF262014,
+                    0xFFFBF3E6, 0xFFAFA393, 0xFFFFB547, 0xFF6B4100, 0xFFFFEBC7,
+                    0xFF201A10, 0xFF3D3424, 0xFF000000,
+                    0xFF4F3000, 0xFF17130C, 0xFF33280C, 0xFF3A1518,
+                    codeDark("black-amber", 0xFF000000, 0xFFFFB547, 0xFFB5E3A1, 0xFFFF8F70, 0xFF857C6E, 0xFFFBF3E6)),
+            new AppTheme(
+                    "black-orchid", "Black Orchid", false,
+                    0xFF000000, 0xFF0C0A11, 0xE615111D, 0xFF211A2D,
+                    0xFFF3EEFB, 0xFFA59DB4, 0xFFC49BFF, 0xFF4C2A85, 0xFFF1E6FF,
+                    0xFF1C1626, 0xFF372E46, 0xFF000000,
+                    0xFF3A2066, 0xFF141019, 0xFF2E2A10, 0xFF3A1518,
+                    codeDark("black-orchid", 0xFF000000, 0xFFC49BFF, 0xFF86EFAC, 0xFFFDBA74, 0xFF7B7389, 0xFFF3EEFB)),
+            new AppTheme(
+                    "black-ice", "Black Ice", false,
+                    0xFF000000, 0xFF080D0F, 0xE60F171A, 0xFF172428,
+                    0xFFE9F6F8, 0xFF93A6AA, 0xFF5CE1E6, 0xFF0E4F55, 0xFFD5FBFC,
+                    0xFF121D20, 0xFF2A3A3E, 0xFF000000,
+                    0xFF0A3B40, 0xFF0F1618, 0xFF2E2A10, 0xFF3A1518,
+                    codeDark("black-ice", 0xFF000000, 0xFF5CE1E6, 0xFFFDE68A, 0xFFF9A8D4, 0xFF6E8084, 0xFFE9F6F8)),
+            new AppTheme(
+                    "black-mono", "Pure Black", false,
+                    0xFF000000, 0xFF0C0C0C, 0xE6151515, 0xFF222222,
+                    0xFFF5F5F5, 0xFFA3A3A3, 0xFFE5E5E5, 0xFF3A3A3A, 0xFFFFFFFF,
+                    0xFF1C1C1C, 0xFF363636, 0xFF000000,
+                    0xFF2C2C2C, 0xFF141414, 0xFF2E2A10, 0xFF3A1518,
+                    codeDark("black-mono", 0xFF000000, 0xFFFFFFFF, 0xFFBDBDBD, 0xFFD4D4D4, 0xFF737373, 0xFFE5E5E5)),
             new AppTheme(
                     "catppuccin-latte", "Catppuccin Latte", true,
                     0xFFEFF1F5, 0xFFE6E9EF, 0xE6DCE0E8, 0xFFCCD0DA,
@@ -436,6 +482,36 @@ final class ThemeConfig {
             }
         }
         return APP_THEMES[0].code;
+    }
+
+    /**
+     * The theme in use: the one place every component takes its colours from. Set before any
+     * view is built ({@link #loadSaved}) and on every theme change ({@link MainActivity#applyAppTheme}),
+     * so a colour field initialised from it starts in the right theme, never in a placeholder.
+     * Components that keep their own colour fields initialise them from here, never from literals:
+     * a forgotten re-theme then still shows the theme the app started in, not some fixed palette.
+     */
+    private static volatile AppTheme current = APP_THEMES[0];
+
+    static AppTheme current() {
+        return current;
+    }
+
+    static void setCurrent(AppTheme theme) {
+        current = theme != null ? theme : APP_THEMES[0];
+    }
+
+    /** The theme saved in the app's preferences, made {@link #current()}; for each activity's onCreate. */
+    static AppTheme loadSaved(android.content.Context ctx) {
+        String id = null;
+        try {
+            id = ctx.getSharedPreferences(MainActivity.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                    .getString("appThemeId", null);
+        } catch (Exception ignored) {
+        }
+        AppTheme t = id != null ? appThemeById(id) : current;
+        setCurrent(t);
+        return current;
     }
 
     private ThemeConfig() {}

@@ -35,9 +35,16 @@ cannot use it.
 ## Sync
 
 `GET /sync/manifest` → `{files:[{path, size, mtimeMs}]}`: every document the tablet should
-mirror (hidden folders other than `.artifacts`, dependency folders and files over 25 MB are left
-out). `POST /file/write-binary` accepts `mtimeMs` to keep the sender's timestamp, so a copy is not
+mirror (hidden folders other than `.artifacts`, dependency folders are left out; a file over 64 MB
+is listed with `tooLarge`). `POST /file/write-binary` accepts `mtimeMs` to keep the sender's timestamp, so a copy is not
 mistaken for an edit. Deletes go through `POST /fs/delete` (to the trash).
+
+The list has an `ETag`. A device that sends it back as `If-None-Match` gets `304` when nothing
+changed, and with `X-Inkside-Manifest-Base: <etag>` as well only what did:
+`{delta: true, base, changed: [{path, size, mtimeMs}], removed: [path], count}` (`count` is the length
+of the whole list, to check the result against), or the whole list when the host no longer knows that
+one. A workspace that cannot be read in full answers `503`, never a shorter list: a device takes a
+missing file for a deleted one.
 
 ## Files
 

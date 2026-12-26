@@ -18,9 +18,9 @@ import org.json.JSONObject;
  * Renders mixed markdown/LaTeX text to a bitmap via an offscreen WebView + KaTeX.
  */
 final class LatexRenderer {
-    private int cardBg = 0xFF1C1B1F;
+    private int cardBg = ThemeConfig.current().surfaceContainerHighest;
     /** Theme text colour, for renders that do not ask for their own. */
-    private int themeFg = 0xFFE8EAED;
+    private int themeFg = ThemeConfig.current().onSurface;
     private static final int LAYOUT_WIDTH = 520;
     private static final int MAX_HEIGHT = 2000;
     /**
@@ -135,6 +135,11 @@ final class LatexRenderer {
             } catch (Throwable ignored) {
             }
             webView.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                    return WebRendererGone.handle(view, detail);
+                }
+
                 @Override
                 public void onPageFinished(WebView view, String url) {
                     ready = true;

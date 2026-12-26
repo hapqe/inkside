@@ -26,9 +26,25 @@
       width: 100%;
       max-width: 100%;
       box-sizing: border-box;
-      padding: 4px 2px 2px;
+      padding: calc(4px + var(--top-inset, 0px)) 2px 2px;
       background: transparent;
     }
+    ::selection { background: var(--selection); }
+    /* The side panel is a page of its own: reading size and a margin. The floating chat is
+       narrower and keeps the compact form. */
+    @media (min-width: 340px) {
+      html, body { font-size: 15px; line-height: 1.6; }
+      #log { padding-left: 8px; padding-right: 8px; }
+    }
+    /* The side panel's round buttons float over the top of the thread: text scrolling
+       up fades out under them instead of running through them. */
+    #topFade {
+      display: none; position: fixed; left: 0; right: 0; top: 0; z-index: 30;
+      height: calc(var(--top-inset, 0px) + 14px);
+      background: linear-gradient(to bottom, var(--surface-container, #14141A) 60%, transparent);
+      pointer-events: none;
+    }
+    html.top-inset #topFade { display: block; }
     .msg {
       margin: 0 0 12px;
       max-width: 100%;
@@ -58,47 +74,79 @@
       border-radius: 0;
       box-shadow: none;
     }
-    .msg.warn {
-      background: var(--warn-bg, #3F3A1F);
+    .attach-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .attach-list:first-child { margin-top: 0; }
+    .attach-img { margin: 0; max-width: 160px; border-radius: 10px; overflow: hidden;
+      border: 1px solid rgba(128,128,128,.35); background: rgba(128,128,128,.12); }
+    .attach-img img { display: block; width: 100%; max-height: 140px; object-fit: cover; background: #fff; }
+    .attach-img figcaption { padding: 3px 8px; font-size: 11px; opacity: .75;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .attach-file { padding: 4px 10px; border-radius: 8px; font-size: 12px;
+      background: rgba(128,128,128,.18); }
+    /* Notes from the app (not the agent): a compact tinted line, a dot in the note's colour. */
+    .msg.warn, .msg.error, .msg.system {
+      display: flex; align-items: baseline; gap: 8px;
+      width: fit-content; max-width: 100%;
+      padding: 7px 12px; border-radius: 12px;
+      margin: 0 0 10px;
     }
-    .msg.error {
-      background: var(--error-bg, #3F1D24);
+    .msg.warn { background: var(--warn-bg, #3F3A1F); }
+    .msg.error { background: var(--error-bg, #3F1D24); }
+    .msg.system { padding: 2px; }
+    .msg.warn::before, .msg.error::before {
+      content: ""; flex: none; width: 6px; height: 6px; border-radius: 999px;
+      transform: translateY(-2px);
+      background: var(--warn-fg, #FBBF24);
     }
+    .msg.error::before { background: var(--error-fg, #FCA5A5); }
+    .msg.warn .body, .msg.error .body, .msg.system .body { font-size: 13px; line-height: 1.4; min-width: 0; }
+    .msg.system .body { color: var(--muted, #A1A1AA); }
     .msg.tool {
       /* Legacy transcripts only — live steps live inside .msg.agent */
       display: none;
     }
     .msg.tool .who { display: none; }
+    /* Who wrote it is told by the shape; the label stays for screen readers. */
     .who {
-      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-weight: 700; margin-bottom: 6px;
-      letter-spacing: 0.04em; font-size: 10px; text-transform: uppercase;
-      color: var(--muted, #A1A1AA);
+      position: absolute; width: 1px; height: 1px; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap;
     }
-    .msg.you .who { display: none; }
-    .msg.agent .who { display: none; }
-    .who.warn { color: var(--warn-fg, #FBBF24); }
-    .who.error { color: var(--error-fg, #FCA5A5); }
     .body {
       color: var(--fg, #F4F4F5);
       font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-size: 14px;
+      font-size: inherit;
     }
     .msg.agent .body {
       color: var(--fg, #F4F4F5);
     }
+    /* What the agent did on the way to the answer: a quiet list beside a rule. */
     .agent-steps {
-      margin: 0 0 0.6em;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      margin: 0 0 0.7em;
+      padding-left: 10px;
+      border-left: 2px solid var(--outline, #3F3F46);
       font-size: 12px;
       line-height: 1.45;
       color: var(--muted, #A1A1AA);
     }
     .agent-steps:empty { display: none; }
     .agent-step {
-      padding: 1px 0;
+      padding: 1.5px 0;
       color: var(--muted, #A1A1AA);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
+    .agent-steps.open .agent-step { white-space: normal; }
+    /* A long run shows its latest steps; the rest are one tap away. */
+    .agent-steps:not(.open) .agent-step:nth-last-child(n+4) { display: none; }
+    .steps-toggle {
+      display: block; margin: 0 0 1px -6px; padding: 3px 6px;
+      font: 500 12px/1.45 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: var(--muted, #A1A1AA); background: transparent; border: 0; border-radius: 6px;
+      -webkit-user-select: none; user-select: none;
+    }
+    .steps-toggle:hover, .steps-toggle:active { background: var(--highest, #2C2C34); }
+    /* A reply the app wrote in the agent's place: stopped, interrupted, failed. */
+    .agent-note { font-size: 13px; color: var(--muted, #A1A1AA); }
+    .agent-note.error { color: var(--error-fg, #FCA5A5); }
     .agent-answer {
       color: var(--fg, #F4F4F5);
     }
@@ -115,8 +163,7 @@
       padding: 3px 6px calc(3px + env(safe-area-inset-bottom, 0px));
       background: transparent;
       border: 0;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11px;
+      font-size: 12px;
       line-height: 1.3;
       color: var(--muted, #A1A1AA);
       pointer-events: none;
@@ -150,17 +197,27 @@
     }
     .activity-label {
       color: var(--muted, #A1A1AA);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 12px;
     }
+    /* Waiting for the first words: a light passes over the label. */
+    .agent-answer .activity-label {
+      font-size: inherit;
+      background: linear-gradient(90deg, var(--muted, #A1A1AA) 35%, var(--fg, #F4F4F5) 50%, var(--muted, #A1A1AA) 65%) 0 0 / 250% 100%;
+      -webkit-background-clip: text; background-clip: text;
+      -webkit-text-fill-color: transparent;
+      animation: actShimmer 2s linear infinite;
+    }
+    @keyframes actShimmer { from { background-position: 100% 0; } to { background-position: -66% 0; } }
     @keyframes actPulse { 0%, 100% { transform: scale(0.7); opacity: 0.35; } 50% { transform: scale(1); opacity: 1; } }
     @media (prefers-reduced-motion: reduce) {
       .activity-pulse, #activityBar .activity-pulse { animation: none; opacity: 0.7; }
+      .agent-answer .activity-label { animation: none; }
+      .msg.arrive, #log.swap, .msg-actions { animation: none !important; }
     }
     .body > :last-child { margin-bottom: 0; }
-    .body p { margin: 0.45em 0; }
+    .body p { margin: 0.6em 0; }
     .body h1, .body h2, .body h3, .body h4, .body h5, .body h6 {
-      color: var(--fg, #F4F4F5); font-weight: 700; line-height: 1.25; margin: 0.75em 0 0.35em;
+      color: var(--fg, #F4F4F5); font-weight: 700; line-height: 1.3; margin: 1.1em 0 0.4em;
     }
     .body h1 { font-size: 1.35em; }
     .body h2 { font-size: 1.2em; }
@@ -170,8 +227,8 @@
     .body em { font-style: italic; }
     .body del { opacity: 0.75; }
     .body a { color: var(--primary, #C4B5FD); }
-    .body ul, .body ol { margin: 0.4em 0; padding-left: 1.35em; }
-    .body li { margin: 0.15em 0; }
+    .body ul, .body ol { margin: 0.5em 0; padding-left: 1.45em; }
+    .body li { margin: 0.25em 0; }
     .body blockquote {
       margin: 0.5em 0; padding: 0.15em 0 0.15em 0.75em;
       border-left: 2px solid var(--outline, #3F3F46); color: var(--muted, #A1A1AA);
@@ -181,7 +238,9 @@
     }
     .body code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.92em; background: var(--code-bg, #14141A); padding: 0.1em 0.35em; border-radius: 4px;
+      /* A tint, not a theme colour: several themes use the panel's own fill for code. */
+      font-size: 0.92em; background: rgba(128, 128, 128, 0.16); padding: 0.1em 0.35em; border-radius: 5px;
+      -webkit-box-decoration-break: clone; box-decoration-break: clone;
       color: var(--fg, #F4F4F5);
     }
     .body pre {
@@ -193,15 +252,74 @@
       background: transparent; padding: 0; font-size: 0.9em; color: var(--fg, #F4F4F5);
       white-space: pre;
     }
+    /* A code block: its language and Copy above the code, which scrolls on its own. */
+    .code-block {
+      margin: 0.75em 0; border: 1px solid var(--outline, #3F3F46); border-radius: 12px;
+      background: var(--code-bg, #14141A); overflow: hidden; max-width: 100%;
+    }
+    .code-block pre { border: 0; border-radius: 0; margin: 0; padding: 2px 14px 12px; background: transparent; }
+    .code-head {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 40px; padding: 0 4px 0 14px;
+      font: 500 12px/1 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--muted, #A1A1AA);
+      -webkit-user-select: none; user-select: none;
+    }
+    html.sketch .code-block { border: 2px solid var(--fg); }
+    .tk { color: var(--code-keyword, inherit); }
+    .ts { color: var(--code-string, inherit); }
+    .tn { color: var(--code-number, inherit); }
+    .tc { color: var(--code-comment, inherit); }
+    /* Under a reply: copy it, have it read, ask again. Quiet icon buttons. */
+    .msg-actions {
+      display: flex; gap: 0; margin: 4px 0 0 -10px;
+      -webkit-user-select: none; user-select: none;
+      animation: actionsIn 200ms ease-out both;
+    }
+    @keyframes actionsIn { from { opacity: 0; } to { opacity: 1; } }
+    .msg.live .msg-actions { display: none; }
+    .msg-actions [data-act="again"] { display: none; }
+    .msg.agent.last .msg-actions [data-act="again"] { display: inline-flex; }
+    .icon-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      min-width: 38px; height: 36px; padding: 0 10px; border: 0; border-radius: 999px;
+      background: transparent; color: var(--muted, #A1A1AA);
+      font: 500 12px/1 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      transition: transform 90ms cubic-bezier(0.2, 0, 0, 1), background 120ms;
+    }
+    .icon-btn .icon { width: 18px; height: 18px; fill: currentColor; flex: none; }
+    .icon-btn:active { background: var(--hover, transparent); }
+    /* Pen and mouse only: a finger would leave the hover behind. */
+    @media (hover: hover), (any-hover: hover) and (pointer: fine) {
+      .icon-btn:hover, #starters button:hover { background: var(--hover, transparent); }
+    }
+    .icon-btn:active { transform: scale(0.94); }
+    .icon-btn.done, .icon-btn.on { color: var(--primary, #D0BCFF); }
+    /* Scrolled up: one tap back to the newest text. */
+    #toEnd {
+      position: fixed; left: 50%; bottom: 12px; z-index: 35; margin-left: -20px;
+      width: 40px; height: 40px; min-width: 0; padding: 0;
+      background: var(--highest, #2C2C34); color: var(--fg, #F4F4F5);
+      border: 1px solid var(--outline, #3F3F46);
+      opacity: 0; visibility: hidden; transform: translateY(8px) scale(0.9); pointer-events: none;
+      transition: opacity 160ms, visibility 160ms, transform 160ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    #toEnd.on { opacity: 1; visibility: visible; transform: none; pointer-events: auto; }
+    #toEnd .icon { width: 22px; height: 22px; }
+    html.sketch #toEnd { border: 2px solid var(--fg); box-shadow: 3px 3px 0 var(--fg); }
+    /* Another chat opened: its thread fades in instead of snapping. */
+    #log.swap { animation: actionsIn 180ms ease-out both; }
     .body table {
       border-collapse: collapse; margin: 0.5em 0; font-size: 0.95em;
       display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
     }
     .body th, .body td {
-      border: 1px solid var(--outline, #3F3F46); padding: 4px 6px; text-align: left;
+      border: 0; border-bottom: 1px solid var(--outline, #3F3F46);
+      padding: 5px 14px 5px 0; text-align: left;
       white-space: nowrap;
     }
-    .body th { background: var(--agent-bg, #26262F); }
+    .body th { font-weight: 600; color: var(--muted, #A1A1AA); font-size: 0.92em; }
+    .body tr:last-child td { border-bottom: 0; }
     .katex-display {
       margin: 0.65em 0; overflow-x: auto; overflow-y: hidden;
       -webkit-overflow-scrolling: touch; max-width: 100%;
@@ -209,53 +327,72 @@
     }
     .katex { font-size: 1.08em; }
     .math-src { display: inline; }
-    .live-chunk > :first-child { margin-top: 0.45em; }
+    /* The same spacing while it is written as when it is done: nothing jumps at the end. */
+    .agent-answer > :first-child { margin-top: 0; }
+    .agent-answer > :last-child { margin-bottom: 0; }
+    .live-done:empty + .live-tail > :first-child { margin-top: 0; }
     .live-done > .live-chunk:first-child > :first-child { margin-top: 0; }
     .math-src.display { display: block; }
+    /* Nothing in the thread may make the chat itself scroll sideways: wide things wrap,
+       shrink or scroll inside themselves (pre, tables, display maths, .math-src.wide). */
+    #log { overflow-x: clip; overflow-clip-margin: 6px; }
+    .msg, .body { min-width: 0; }
+    .body img, .body video, .body canvas { max-width: 100%; height: auto; }
+    .body iframe { max-width: 100%; }
+    .msg.warn > *, .msg.error > *, .msg.system > * { min-width: 0; }
+    .body a, .body code, .math-error { overflow-wrap: anywhere; }
+    .katex-display > .katex { max-width: 100%; }
+    /* An inline formula too wide for its line becomes its own little scroll box. */
+    .math-src.wide {
+      display: block; max-width: 100%; overflow-x: auto; overflow-y: hidden;
+      -webkit-overflow-scrolling: touch; padding: 2px 0;
+    }
     /* Pen hover, like the native buttons. */
-    .artifact-open:hover { background: var(--surface-container-high, #24242C); }
+    .artifact-save:not([disabled]):hover { background: var(--surface-container-high, #24242C); }
     a:hover { text-decoration: underline; }
-    .math-error {
-      color: var(--error-fg, #FCA5A5); font-family: ui-monospace, monospace; font-size: 0.9em;
+    .math-error, .katex-error {
+      color: var(--error-fg, #FCA5A5) !important; font-family: ui-monospace, monospace; font-size: 0.9em;
       white-space: pre-wrap;
     }
+    /*
+     * A visualization is an element of the reply, like a formula: no card, no frame, no border.
+     * Its frame is as tall as the figure (the kit reports it); its controls are the app's own,
+     * above the composer, while it is on screen.
+     */
     .artifact-card {
-      border: 1px solid var(--outline, #3F3F46);
-      border-radius: 16px; background: var(--code-bg, #14141A);
-      padding: 10px 12px 6px; margin: 8px 0;
+      border: 0; border-radius: 0; background: transparent;
+      padding: 0; margin: 10px 0 6px;
       position: relative;
     }
     .artifact-frame {
-      width: 100%; height: 280px; min-height: 140px; max-height: 85vh;
-      border: 0; border-radius: 10px; background: var(--surface, #fff);
+      width: 100%; height: 280px; min-height: 80px;
+      border: 0; border-radius: 0; background: transparent;
       display: block;
     }
-    .artifact-params { margin-bottom: 6px; }
-    /* Inkside themes (html.sketch): the website's look, an ink border and a hard offset shadow. */
-    html.sketch .artifact-card { border: 2px solid var(--fg); box-shadow: 4px 4px 0 var(--fg); }
-    html.sketch .artifact-open {
-      border: 2px solid var(--fg); background: var(--surface, #fff);
-      box-shadow: 3px 3px 0 var(--fg); font-weight: 600;
-      transition: transform 120ms ease, box-shadow 120ms ease;
+    /* Inkside themes (html.sketch): the text pill takes the ink weight; the figure stays unboxed. */
+    html.sketch .artifact-save { font-weight: 600; }
+    .artifact-actions { display: flex; justify-content: flex-start; margin-top: 2px; }
+    /* The text pill (M3 text button), like the retry and edit actions. */
+    .artifact-save {
+      display: inline-flex; align-items: center; gap: 8px;
+      font: 500 14px/1 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      height: 40px; padding: 0 12px; margin-left: -12px; border-radius: 999px;
+      border: 0; background: transparent;
+      color: var(--primary, #D0BCFF); cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+      transition: transform 90ms cubic-bezier(0.2, 0, 0, 1), background 120ms;
     }
-    html.sketch .artifact-open:hover { background: var(--surface, #fff); }
-    html.sketch .artifact-open:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--fg); }
-    .artifact-actions { display: flex; justify-content: flex-end; margin-top: 4px; }
-    .artifact-open {
-      font-size: 13px; font-weight: 500; min-height: 36px; padding: 0 16px; border-radius: 999px;
-      border: 0;
-      background: var(--highest, #2C2C34);
-      color: var(--fg, #F4F4F5); cursor: pointer;
-      transition: transform 90ms cubic-bezier(0.2, 0, 0, 1);
-    }
-    .artifact-open:active { transform: scale(0.95); }
-    /* New messages land like the app's cards: rise, a touch of overshoot, settle. */
+    .artifact-save:not([disabled]):active { transform: scale(0.95); }
+    .artifact-save .icon { width: 18px; height: 18px; fill: currentColor; flex: none; }
+    /* Saved: it is in visualizations/ now; the pill stays as a quiet note, not a button. */
+    .artifact-save[disabled] { color: var(--muted, #A1A1AA); cursor: default; }
+    /* New messages rise into place. */
     @keyframes msg-land {
-      0% { opacity: 0; transform: translateY(10px) scale(0.97); }
+      0% { opacity: 0; transform: translateY(8px); }
       45% { opacity: 1; }
       100% { opacity: 1; transform: none; }
     }
-    .msg.arrive { animation: msg-land 320ms cubic-bezier(0.05, 0.7, 0.1, 1) both; }
+    .msg.arrive { animation: msg-land 220ms cubic-bezier(0.2, 0, 0, 1) both; }
     /* An empty chat: a quiet hint in the middle of the pane. */
     #emptyHint {
       display: none;
@@ -270,19 +407,94 @@
       color: var(--fg, #E6E1E9);
     }
     body.empty #emptyHint { display: flex; }
-    #emptyHint .title { font-size: 16px; opacity: 0.75; margin-bottom: 6px; }
-    #emptyHint .sub { font-size: 13px; opacity: 0.5; max-width: 260px; }
+    #emptyHint .title { font-size: 20px; font-weight: 600; line-height: 1.3; margin-bottom: 6px; }
+    #emptyHint .sub { font-size: 14px; color: var(--muted, #A1A1AA); max-width: 280px; }
+    /* Ways to begin: a tap puts the words in the composer, nothing is sent. */
+    #starters { display: none; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 20px; max-width: 340px; }
+    #starters.on { display: flex; }
+    #starters button {
+      pointer-events: auto; height: 40px; padding: 0 16px; border-radius: 999px;
+      border: 1px solid var(--outline, #3F3F46); background: transparent; color: var(--fg, #F4F4F5);
+      font: 500 14px/1 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; -webkit-tap-highlight-color: transparent;
+    }
+    #starters button:active { background: var(--hover, transparent); }
+    html.sketch #starters button { border: 2px solid var(--fg); font-weight: 600; }
     .msg.you.arrive { transform-origin: 100% 100%; }
     .msg.agent.arrive { transform-origin: 0 100%; }
+    /* Under a reply that failed: send the same message again. */
+    #retryRow { margin: -4px 0 12px; display: flex; align-items: center; gap: 10px; }
+    #retryRow .label { font-size: 12px; color: var(--error-fg, #FCA5A5); }
+    /* The same text pill as the edit actions and the artifact's Save. */
+    #retryRow button {
+      flex: none; font: 500 14px/1 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      height: 40px; padding: 0 16px; border: 0; border-radius: 999px;
+      background: transparent; color: var(--primary, #D0BCFF);
+      -webkit-tap-highlight-color: transparent;
+    }
+    #retryRow button { display: inline-flex; align-items: center; gap: 8px; padding: 0 16px 0 12px; }
+    #retryRow button .icon { width: 18px; height: 18px; fill: currentColor; flex: none; }
+    #retryRow button:hover, #retryRow button:active {
+      background-image: linear-gradient(rgba(128,128,128,.16), rgba(128,128,128,.16));
+    }
+    /* Below the thread: room for a message just sent to sit at the top of the pane while
+       its answer grows under it (sized by syncTurnSpacer). */
+    #turnSpacer { flex: none; height: 0; }
+    /* Editing a sent message in its own bubble: the text becomes a field (outlined like a
+       focused field), the app's text and filled buttons under it; what sending replaces fades. */
+    .msg.you.editing { width: 82%; box-shadow: inset 0 0 0 2px var(--primary, #D0BCFF); }
+    .msg.you.editing .edit-field {
+      display: block; width: 100%; box-sizing: border-box; margin: 0; padding: 0;
+      border: 0; outline: 0; resize: none; overflow: hidden; background: transparent;
+      color: var(--fg, #F4F4F5); caret-color: var(--primary, #D0BCFF);
+      font: inherit;
+    }
+    .msg.you.editing .attach-list { margin-top: 8px; opacity: .8; }
+    .edit-actions {
+      scroll-margin-bottom: 8px;
+      display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+      margin: -4px 0 12px;
+    }
+    .edit-actions .label {
+      flex: 1 1 auto; min-width: 0; font-size: 12px; line-height: 1.35;
+      color: var(--muted, #A1A1AA); text-align: right;
+    }
+    .edit-actions button {
+      flex: none; font: 500 14px/1 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      height: 40px; padding: 0 16px; border: 0; border-radius: 999px;
+      background: transparent; color: var(--primary, #D0BCFF);
+      -webkit-tap-highlight-color: transparent;
+    }
+    .edit-actions button.filled {
+      padding: 0 24px;
+      background: var(--primary-container, #4F378B); color: var(--on-primary-container, #EADDFF);
+    }
+    .edit-actions button:hover, .edit-actions button:active {
+      background-image: linear-gradient(rgba(128,128,128,.16), rgba(128,128,128,.16));
+    }
+    html.sketch .msg.you.editing { box-shadow: inset 0 0 0 2px var(--fg); }
+    html.sketch .edit-actions button.filled {
+      border: 2px solid var(--fg); box-shadow: 3px 3px 0 var(--fg); font-weight: 600;
+      transition: transform 120ms ease, box-shadow 120ms ease;
+    }
+    html.sketch .edit-actions button.filled:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--fg); }
+    .after-edit { opacity: .4; }
   </style>
 </head>
 <body>
+<div id="topFade"></div>
 <div id="activityBar"></div>
   <div id="log"></div>
+  <div id="turnSpacer"></div>
   <div id="emptyHint">
-    <div class="title">No messages yet</div>
-    <div class="sub">Ask about what is on your page, or ask for a hint on a task.</div>
+    <div class="title">What are you working on?</div>
+    <div class="sub">Ask about your page, or for a hint on a task.</div>
+    <div id="starters">
+      <button data-start="Explain this page to me.">Explain this page</button>
+      <button data-start="Give me a hint, without the solution.">Give me a hint</button>
+      <button data-start="Quiz me on this page.">Quiz me</button>
+    </div>
   </div>
+  <button id="toEnd" class="icon-btn" aria-label="Scroll to the newest message"></button>
   <script src="katex.min.js"></script>
   <script src="mhchem.min.js"></script>
   <script src="marked.min.js"></script>
@@ -297,7 +509,10 @@
     syncEmptyHint();
     const MATH_OPEN = '\uE000';
     const MATH_CLOSE = '\uE001';
+    const CODE_OPEN = '\uE002';
+    const CODE_CLOSE = '\uE003';
     const LIVE_RENDER_MS = 80;
+    const LIVE_TICK_MS = 40;
 
     let liveRenderTimer = null;
     let livePendingText = null;
@@ -346,6 +561,7 @@
       }
       const tag = el.tagName.toLowerCase();
       if (tag === 'br') return '\n';
+      if (el.classList && (el.classList.contains('code-head') || el.classList.contains('msg-actions'))) return '';
       if (tag === 'pre') return '\n' + el.textContent.replace(/\n$/, '') + '\n';
       let inner = '';
       el.childNodes.forEach(c => { inner += nodeToSource(c); });
@@ -432,6 +648,13 @@
       let s = String(src == null ? '' : src);
 
       s = s.replace(/```(?:math|latex|tex)\s*\r?\n([\s\S]*?)```/gi, (_, body) => put(body, true));
+
+      // Code is not maths: `echo $A $B` or a fenced shell script must keep its dollars.
+      const code = [];
+      const keep = (m) => CODE_OPEN + (code.push(m) - 1) + CODE_CLOSE;
+      s = s.replace(/(^|\n)([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$)/g,
+        (m, nl) => nl + keep(m.slice(nl.length)));
+      s = s.replace(/(`+)(?:[^`]|[^`][\s\S]*?[^`])\1(?!`)/g, keep);
       s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, body) => put(body, true));
       s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, body) => put(body, true));
       s = s.replace(/\\\(([\s\S]+?)\\\)/g, (_, body) => put(body, false));
@@ -447,6 +670,18 @@
         return pre + put(body, false);
       });
 
+      // A formula can hold an environment pulled out before it ($U = \begin{pmatrix}…\end{pmatrix}$):
+      // give each slot its own TeX back, or KaTeX would see the placeholder and fail.
+      const slotRe = new RegExp(MATH_OPEN + '(\\d+)' + MATH_CLOSE, 'g');
+      const restore = (tex, depth) => depth > 8 ? tex : tex.replace(slotRe, (m, i) => {
+        const inner = slots[Number(i)];
+        return inner ? restore(inner.tex, depth + 1) : '';
+      });
+      slots.forEach(slot => {
+        if (slot.tex.indexOf(MATH_OPEN) >= 0) slot.tex = restore(slot.tex, 0);
+      });
+
+      s = s.replace(new RegExp(CODE_OPEN + '(\\d+)' + CODE_CLOSE, 'g'), (_, i) => code[Number(i)] || '');
       return { text: s, slots };
     }
 
@@ -507,7 +742,113 @@
       return html;
     }
 
+    /** Inline formulas that stick out past their message get their own scroll box. */
+    function markWideMath(root) {
+      if (!root || !root.querySelectorAll) return;
+      const list = root.matches && root.matches('.math-src:not(.display)') ? [root] : [];
+      root.querySelectorAll('.math-src:not(.display):not(.wide)').forEach(el => list.push(el));
+      list.forEach(el => {
+        // A table scrolls as a whole; its cells' formulas stay inline.
+        if (el.closest('td, th')) return;
+        const box = el.closest('.body') || log;
+        const right = box.getBoundingClientRect().right + 1;
+        const rects = el.getClientRects();
+        for (let i = 0; i < rects.length; i++) {
+          if (rects[i].right > right) { el.classList.add('wide'); break; }
+        }
+      });
+    }
+    let wideMathQueued = null;
+    new MutationObserver(muts => {
+      const added = wideMathQueued || [];
+      muts.forEach(m => m.addedNodes.forEach(n => { if (n.nodeType === 1) added.push(n); }));
+      if (wideMathQueued || !added.length) return;
+      wideMathQueued = added;
+      requestAnimationFrame(() => {
+        const nodes = wideMathQueued;
+        wideMathQueued = null;
+        nodes.forEach(n => { if (n.isConnected) markWideMath(n); });
+      });
+    }).observe(log, { childList: true, subtree: true });
+    window.addEventListener('resize', () => markWideMath(log));
+
+    const COPY_ICON = 'M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 ' +
+      '56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-520q0-17 11.5-28.5T160-720q17 0 28.5 11.5T200-680v520h400' +
+      'q17 0 28.5 11.5T640-120q0 17-11.5 28.5T600-80H200Z';
+    const CHECK_ICON = 'm382-354 339-339q12-12 28-12t28 12q12 12 12 28.5T777-636L410-268q-12 12-28 12t-28-12L182-440q-12-12-11.5-28.5' +
+      'T183-497q12-12 28.5-12t28.5 12l142 143Z';
+    const READ_ICON = 'M560-131v-82q90-26 145-100t55-168q0-94-55-168T560-749v-82q124 28 202 125.5T840-481q0 127-78 224.5T560-131Z' +
+      'M120-360v-240h160l200-200v640L280-360H120Zm440 40v-322q47 22 73.5 66t26.5 96q0 51-26.5 94.5T560-320ZM400-606l-86 86H200v80h114l86 86v-252Z';
+    const STOP_ICON = 'M240-320v-320q0-33 23.5-56.5T320-720h320q33 0 56.5 23.5T720-640v320q0 33-23.5 56.5T640-240H320q-33 0-56.5-23.5T240-320Z';
+    const DOWN_ICON = 'M440-314v-446q0-17 11.5-28.5T480-800q17 0 28.5 11.5T520-760v446l196-196q12-12 28-11.5t28 12.5q11 12 11.5 28T772-453' +
+      'L508-189q-6 6-13 8.5t-15 2.5q-8 0-15-2.5t-13-8.5L188-453q-11-11-11-27.5t11-28.5q12-12 28.5-12t28.5 12l195 195Z';
+    /** A Material Symbols icon, like the app's own. */
+    function iconSvg(d) {
+      return '<svg class="icon" viewBox="0 -960 960 960" aria-hidden="true"><path d="' + d + '"/></svg>';
+    }
+
+    const LANG_NAMES = { js: 'JavaScript', javascript: 'JavaScript', jsx: 'JavaScript', ts: 'TypeScript', typescript: 'TypeScript',
+      tsx: 'TypeScript', py: 'Python', python: 'Python', sh: 'Shell', bash: 'Shell', zsh: 'Shell', shell: 'Shell', cpp: 'C++', 'c++': 'C++',
+      c: 'C', cs: 'C#', java: 'Java', kt: 'Kotlin', kotlin: 'Kotlin', rs: 'Rust', rust: 'Rust', go: 'Go', jl: 'Julia', julia: 'Julia',
+      html: 'HTML', css: 'CSS', json: 'JSON', sql: 'SQL', yaml: 'YAML', yml: 'YAML', matlab: 'MATLAB', md: 'Markdown', markdown: 'Markdown' };
+    const HASH_LANGS = /^(py|python|sh|bash|zsh|shell|jl|julia|yaml|yml|r|ruby|rb|toml|makefile)$/;
+    const SLASH_LANGS = /^(js|javascript|jsx|ts|typescript|tsx|c|cpp|c\+\+|cs|java|kt|kotlin|rs|rust|go|swift|scala|php|json|css|glsl)$/;
+    const CODE_WORDS = new Set(('abstract and as async await bool boolean break case catch char class const constexpr continue def default ' +
+      'del delete do done double elif else elseif elsif end enum except export extends extern false False fi final finally float fn for ' +
+      'from func function global goto if impl implements import in instanceof int interface is lambda let long loop match mod module mut ' +
+      'mutable namespace new nil None nonlocal not null nullptr of operator or override package pass private protected pub public raise ' +
+      'return self short signed sizeof static struct super switch template then this throw throws trait true True try type typedef typeof ' +
+      'undefined union unsigned use using val var virtual void volatile when where while with yield').split(' '));
+    const SQL_WORDS = /^(select|from|where|join|left|right|inner|outer|on|group|by|order|having|insert|into|values|update|set|delete|create|table|index|drop|alter|and|or|not|null|as|distinct|limit|union|primary|key|foreign|references|in|is|like|between|case|when|then|else|end)$/i;
+
+    /** Code coloured by a small tokenizer: comments, strings, numbers, keywords. */
+    function highlightCode(src, lang) {
+      const sql = lang === 'sql', matlab = lang === 'matlab';
+      const hash = HASH_LANGS.test(lang), slash = SLASH_LANGS.test(lang);
+      if ((!sql && !matlab && !hash && !slash) || src.length > 20000) return esc(src);
+      const comment = hash ? '#[^\\n]*' : sql ? '--[^\\n]*' : matlab ? '%[^\\n]*' : '\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?(?:\\*\\/|$)';
+      // In MATLAB and Julia ' is also a transpose: only a quote that closes on its line counts.
+      const strings = (hash ? '"{3}[\\s\\S]*?(?:"{3}|$)|\'{3}[\\s\\S]*?(?:\'{3}|$)|' : '') +
+        '"(?:\\\\.|[^"\\\\\\n])*"?|' + (/^(jl|julia|matlab|rs|rust)$/.test(lang) ? '' : "'(?:\\\\.|[^'\\\\\\n])*'?|") +
+        (/^(js|javascript|jsx|ts|typescript|tsx|go)$/.test(lang) ? '`(?:\\\\.|[^`\\\\])*`?|' : '');
+      const re = new RegExp('(' + comment + ')|(' + strings + '(?!))|(\\b\\d[\\w.]*)|([A-Za-z_$][\\w$]*)', 'g');
+      let out = '', at = 0, m;
+      while ((m = re.exec(src))) {
+        if (!m[0]) { re.lastIndex++; continue; }
+        const kind = m[1] ? 'tc' : m[2] ? 'ts' : m[3] ? 'tn'
+          : (sql ? SQL_WORDS.test(m[4]) : CODE_WORDS.has(m[4])) ? 'tk' : '';
+        if (!kind) continue;
+        out += esc(src.slice(at, m.index)) + '<span class="' + kind + '">' + esc(m[0]) + '</span>';
+        at = m.index + m[0].length;
+      }
+      return out + esc(src.slice(at));
+    }
+
+    function dressCode(root) {
+      root.querySelectorAll('pre > code').forEach(function (code) {
+        const pre = code.parentElement;
+        if (pre.parentElement && pre.parentElement.classList.contains('code-block')) return;
+        const m = /(?:^|\s)language-(\S+)/.exec(code.className);
+        const lang = m ? m[1].toLowerCase() : '';
+        code.innerHTML = highlightCode(code.textContent, lang);
+        const box = document.createElement('div');
+        box.className = 'code-block';
+        const head = document.createElement('div');
+        head.className = 'code-head';
+        head.innerHTML = '<span>' + esc(LANG_NAMES[lang] || lang || 'Code') + '</span>' +
+          (canCopy() ? '<button class="icon-btn" data-act="copy-code" aria-label="Copy code">' + iconSvg(COPY_ICON) + 'Copy</button>' : '');
+        pre.replaceWith(box);
+        box.appendChild(head);
+        box.appendChild(pre);
+      });
+    }
+
+    function canCopy() {
+      try { return !!(window.AndroidBridge && AndroidBridge.copyText); } catch (e) { return false; }
+    }
+
     function hydrateCards(root) {
+      dressCode(root);
       root.querySelectorAll('.artifact-card[data-artifact]').forEach(el => {
         if (!el.querySelector('.artifact-frame')) {
           const path = el.getAttribute('data-artifact') || '';
@@ -536,12 +877,106 @@
       return who;
     }
 
+    /** Height of what floats over the top of the thread (set by the app), in CSS px. */
+    function topInset() {
+      return parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--top-inset')) || 0;
+    }
+
+    /*
+     * A message just sent goes to the top of the pane and stays there: its answer is written
+     * under it, downwards, and nothing scrolls while it streams. The spacer under the thread
+     * makes the room for that; it shrinks as the answer fills the pane, so the page never
+     * moves under the reader. Kept until the next send, or until another transcript is shown.
+     */
+    const turnSpacer = document.getElementById('turnSpacer');
+    let turnAnchor = null;
+    /** How far into the anchor the pane's top sits (a very long message shows its end). */
+    let turnAnchorShift = 0;
+    /*
+     * While true the turn is held at the top: if the page ever got shorter under it (the
+     * answer re-rendered shorter for a moment, steps folded) and the browser pulled the
+     * scroll down, it goes straight back before anything is painted. The reader's own
+     * scroll (a touch or the wheel) lets go of it.
+     */
+    let turnHeld = false;
+    /** The smooth scroll that brings the turn up is still under way. */
+    let turnSettling = false;
+    let turnSettleTimer = null;
+
+    /** Position in the page, ignoring transforms (the arrival animation moves the bubble). */
+    function docTop(el) {
+      let y = 0;
+      for (; el; el = el.offsetParent) y += el.offsetTop;
+      return y;
+    }
+    function anchorGap() { return 10 + topInset(); }
+
+    function syncTurnSpacer() {
+      if (turnAnchor && !turnAnchor.isConnected) turnAnchor = null;
+      if (!turnAnchor) {
+        if (turnSpacer.style.height !== '0px') turnSpacer.style.height = '0px';
+        return;
+      }
+      const below = docTop(log) + log.offsetHeight - (docTop(turnAnchor) + turnAnchorShift);
+      // The body's bottom padding only comes and goes with the activity bar: leave it out,
+      // or every time the bar hides the page would get shorter and the turn slide down.
+      const need = Math.max(0, Math.ceil(window.innerHeight - anchorGap() - below));
+      if (turnSpacer.style.height !== need + 'px') turnSpacer.style.height = need + 'px';
+      holdTurn();
+    }
+
+    function turnTop() {
+      return Math.max(0, docTop(turnAnchor) + turnAnchorShift - anchorGap());
+    }
+
+    /** Puts the held turn back at the top if the page moved it down. */
+    function holdTurn() {
+      if (!turnHeld || turnSettling || !turnAnchor) return;
+      const y = turnTop();
+      if (window.pageYOffset < y - 1) window.scrollTo(0, y);
+    }
+
+    function letGoOfTurn() {
+      turnHeld = false;
+    }
+    window.addEventListener('touchstart', letGoOfTurn, { passive: true });
+    window.addEventListener('wheel', letGoOfTurn, { passive: true });
+    window.addEventListener('scrollend', function () {
+      if (!turnSettling) return;
+      turnSettling = false;
+      holdTurn();
+    });
+
+    /** Puts {@code msg} (just sent) at the top of the pane for the turn it starts. */
+    function anchorTurn(msg) {
+      turnAnchor = msg;
+      turnAnchorShift = Math.max(0, msg.offsetHeight - Math.round(window.innerHeight * 0.4));
+      turnHeld = true;
+      turnSettling = true;
+      clearTimeout(turnSettleTimer);
+      // Fallback for a WebView without scrollend.
+      turnSettleTimer = setTimeout(function () { turnSettling = false; holdTurn(); }, 900);
+      syncTurnSpacer();
+      window.scrollTo({ top: turnTop(), behavior: 'smooth' });
+    }
+
+    function clearTurnAnchor() {
+      turnAnchor = null;
+      turnHeld = false;
+      syncTurnSpacer();
+    }
+
+    if (window.ResizeObserver) new ResizeObserver(syncTurnSpacer).observe(log);
+    window.addEventListener('resize', syncTurnSpacer);
+
     function pinStreamToMessage(msgEl) {
       if (!msgEl) return;
+      // A turn the user started: their message holds the top, the answer only grows below.
+      if (turnAnchor) { syncTurnSpacer(); return; }
       if (streamScrollPinned && streamAnchorMsg === msgEl) return;
       streamAnchorMsg = msgEl;
       streamScrollPinned = true;
-      const y = msgEl.getBoundingClientRect().top + window.pageYOffset - 10;
+      const y = msgEl.getBoundingClientRect().top + window.pageYOffset - 10 - topInset();
       window.scrollTo(0, Math.max(0, y));
     }
 
@@ -558,8 +993,31 @@
       return null;
     }
 
+    /**
+     * A step as the computer names it, made readable: "mcp__docs__read_pdf" is "Read pdf",
+     * and a file is its name, not its whole path on the computer.
+     */
+    function prettyStep(text) {
+      return String(text == null ? '' : text)
+        // Steps saved before the computer named the extension.
+        .replace(/\bmcp__extensions__run\b/g, 'Extension: run')
+        .replace(/\bmcp__extensions__list\b/g, 'Extensions: list')
+        .replace(/\bmcp__[A-Za-z0-9-]+?__([A-Za-z0-9_]+)/g, function (_, tool) {
+          const words = tool.replace(/_+/g, ' ').trim();
+          return words.charAt(0).toUpperCase() + words.slice(1);
+        })
+        .replace(/(?<![:\w.~\/])\/(?:[^\s\/"']+\/)+([^\s\/"']+)/g, '$1');
+    }
+
+    /** What the agent is doing, in the reader's words; the computer's own states are "Thinking". */
+    function activityWords(state) {
+      if (!state || /^(working|requesting|asking( the)? agent|thinking|starting|initiali[sz]ing|streaming|running)$/i.test(state)) return 'Thinking';
+      const words = prettyStep(state);
+      return words.charAt(0).toUpperCase() + words.slice(1);
+    }
+
     function cleanStepLabel(text) {
-      return String(text == null ? '' : text).replace(/^[✓✗]\s*/, '').trim();
+      return prettyStep(String(text == null ? '' : text).replace(/^[✓✗]\s*/, '').trim());
     }
 
     function ensureAgentStructure(msg) {
@@ -602,27 +1060,87 @@
         return;
       }
       answerEl._live = null;
-      answerEl.innerHTML = formatBodyAndHydrate(raw);
+      const note = noticeHtml(raw);
+      answerEl.innerHTML = note != null ? note : formatBodyAndHydrate(raw);
     }
+
+    /**
+     * Replies the app writes when there is none from the agent — "(stopped)",
+     * "(interrupted — send again)", "error: …" — shown as a quiet note, not as prose.
+     */
+    function noticeHtml(raw) {
+      const t = String(raw == null ? '' : raw).trim();
+      if (!t || t.length > 600) return null;
+      let m = /^(?:Agent error|error): ([\s\S]+)$/.exec(t);
+      if (m) return '<div class="agent-note error">' + esc(m[1].trim()) + '</div>';
+      m = /^\(((?:stopped|interrupted|not sent|cancelled|error|finished)\b[^\n]*)\)$/.exec(t);
+      if (!m) return null;
+      const text = m[1].charAt(0).toUpperCase() + m[1].slice(1);
+      return '<div class="agent-note' + (/^error/.test(m[1]) ? ' error' : '') + '">' + esc(text) + '</div>';
+    }
+
+    const STEPS_SHOWN = 3;
+
+    /** Past the latest few steps, a toggle names how many more there are. */
+    function syncStepsToggle(stepsEl) {
+      if (!stepsEl) return;
+      const hidden = stepsEl.querySelectorAll('.agent-step').length - STEPS_SHOWN;
+      let t = stepsEl.querySelector('.steps-toggle');
+      if (hidden <= 0) {
+        if (t) t.remove();
+        stepsEl.classList.remove('open');
+        return;
+      }
+      if (!t) {
+        t = document.createElement('button');
+        t.className = 'steps-toggle';
+        stepsEl.insertBefore(t, stepsEl.firstChild);
+      }
+      t.textContent = stepsEl.classList.contains('open')
+        ? 'Hide earlier steps'
+        : hidden + (hidden === 1 ? ' earlier step' : ' earlier steps');
+    }
+    document.addEventListener('click', function (e) {
+      const t = e.target && e.target.closest ? e.target.closest('.steps-toggle') : null;
+      if (!t) return;
+      t.parentElement.classList.toggle('open');
+      syncStepsToggle(t.parentElement);
+    });
 
     /**
      * Where streamed text can be cut into "finished" and "still being written": the
      * last blank line that is not inside an open ``` fence or $$ … $$ block.
      */
     function stableSplit(raw) {
-      let fence = false, display = false, lastSafe = 0;
+      let fence = false, display = false, bracket = false, envs = 0, lastSafe = 0;
       for (let i = 0; i < raw.length; i++) {
         if (raw.startsWith('```', i)) { fence = !fence; i += 2; continue; }
-        if (!fence && raw.startsWith('$$', i)) { display = !display; i += 1; continue; }
-        if (!fence && !display && raw[i] === '\n' && raw[i + 1] === '\n') lastSafe = i + 2;
+        if (fence) continue;
+        if (raw.startsWith('$$', i)) { display = !display; i += 1; continue; }
+        if (raw.startsWith('\\[', i)) { bracket = true; i += 1; continue; }
+        if (raw.startsWith('\\]', i)) { bracket = false; i += 1; continue; }
+        if (raw.startsWith('\\begin{', i)) { envs++; i += 6; continue; }
+        if (raw.startsWith('\\end{', i)) { envs = Math.max(0, envs - 1); i += 4; continue; }
+        if (!display && !bracket && envs === 0 && raw[i] === '\n' && raw[i + 1] === '\n') lastSafe = i + 2;
       }
       return lastSafe;
+    }
+
+    /** Bold or code still being written shows as bold or code, not as its bare markers. */
+    function closeOpenMarks(tail) {
+      if (/^[ \t]*(```|~~~)/m.test(tail)) return tail;
+      const line = tail.slice(tail.lastIndexOf('\n') + 1);
+      if ((line.match(/`/g) || []).length % 2) return /`$/.test(line) ? tail.slice(0, -1) : tail + '`';
+      if (((line.replace(/`[^`]*`/g, '').match(/\*\*/g)) || []).length % 2) {
+        return /\*\*$/.test(line) ? tail.slice(0, -2) : tail.replace(/\s+$/, '') + '**';
+      }
+      return tail;
     }
 
     /**
      * Live answer with maths already typeset: finished paragraphs are rendered once,
      * as they complete, and appended (never re-rendered); only the paragraph still
-     * being written is shown as plain text until its blank line arrives.
+     * being written is rendered again as it grows.
      */
     function renderLiveChunked(answerEl, raw) {
       let st = answerEl._live;
@@ -632,7 +1150,6 @@
         st = { src: '', done: document.createElement('div'), tail: document.createElement('div') };
         st.done.className = 'live-done';
         st.tail.className = 'live-tail';
-        st.tail.style.whiteSpace = 'pre-wrap';
         answerEl.appendChild(st.done);
         answerEl.appendChild(st.tail);
         answerEl._live = st;
@@ -651,7 +1168,17 @@
         }
         st.src = stable;
       }
-      st.tail.textContent = raw.slice(cut);
+      // The paragraph being written is typeset too, as far as it goes (a formula still
+      // open stays as typed). An embed waits for its paragraph to end: re-rendering it on
+      // every update would reload its frame.
+      const tail = raw.slice(cut);
+      if (tail.indexOf('[[') >= 0) {
+        st.tail.style.whiteSpace = 'pre-wrap';
+        st.tail.textContent = tail;
+      } else {
+        st.tail.style.whiteSpace = '';
+        st.tail.innerHTML = formatBodyAndHydrate(closeOpenMarks(tail));
+      }
     }
 
     function setAgentAnswerContentSynced(answerEl, text, opts) {
@@ -659,8 +1186,295 @@
       if (typeof syncActivityBar === 'function') syncActivityBar();
     }
 
+    const REFRESH_ICON = 'M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-70q0-17 ' +
+      '11.5-28.5T760-800q17 0 28.5 11.5T800-760v200q0 17-11.5 28.5T760-520H560q-17 0-28.5-11.5T520-560q0-17 ' +
+      '11.5-28.5T560-600h128q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q68 0 124.5-34.5T692-338q8-14 ' +
+      '22.5-19.5t29.5-.5q16 5 23 21t-1 30q-41 71-112 113.5T480-160Z';
+
+    /** A retry button after the last message, while the last send failed. */
+    function showRetry(on) {
+      const old = document.getElementById('retryRow');
+      if (old) old.remove();
+      if (!on) return;
+      const row = document.createElement('div');
+      row.id = 'retryRow';
+      const label = document.createElement('span');
+      label.className = 'label';
+      label.textContent = 'Did not go through';
+      const btn = document.createElement('button');
+      // Material Symbols Rounded "refresh", like the app's own icons.
+      btn.innerHTML = '<svg class="icon" viewBox="0 -960 960 960" aria-hidden="true"><path d="' + REFRESH_ICON + '"/></svg>' +
+        '<span>Retry</span>';
+      btn.addEventListener('click', function () {
+        if (window.AndroidBridge && AndroidBridge.retryFailedSend) AndroidBridge.retryFailedSend();
+      });
+      row.appendChild(label);
+      row.appendChild(btn);
+      log.appendChild(row);
+      if (!turnAnchor) window.scrollTo(0, document.body.scrollHeight);
+    }
+
+    /**
+     * Your sent messages. A tap on one opens its menu (the app's own: Edit, Resend, Read aloud,
+     * Copy). A reply has its actions in a row under it instead (syncReplyActions).
+     * Edit turns the bubble into a field; sending it replaces that message and everything
+     * after it. Messages are named by how many of yours come after them (the app's
+     * transcript and this view list them in the same order).
+     */
+    function canEditMessages() {
+      try {
+        return !!(window.AndroidBridge && AndroidBridge.showMessageMenu && AndroidBridge.canEditMessages
+          && AndroidBridge.canEditMessages());
+      } catch (e) { return false; }
+    }
+    function youMessages() { return Array.prototype.slice.call(log.querySelectorAll('.msg.you')); }
+    function youAfterCount(msg) {
+      const all = youMessages();
+      const i = all.indexOf(msg);
+      return i < 0 ? -1 : all.length - 1 - i;
+    }
+    /** The app can read a message aloud (its menu: Read aloud, Stop reading, Copy). */
+    function canReadAloud() {
+      try { return !!(window.AndroidBridge && AndroidBridge.showReadMenu); } catch (e) { return false; }
+    }
+
+    /** The row under each finished reply; the newest one can also be asked for again. */
+    function syncReplyActions() {
+      if (!canCopy()) return;
+      const all = log.querySelectorAll('.msg.agent');
+      const lastMsg = log.querySelectorAll('.msg.you, .msg.agent');
+      const newest = lastMsg.length ? lastMsg[lastMsg.length - 1] : null;
+      all.forEach(function (msg) {
+        const answer = msg.querySelector('.agent-answer');
+        const real = !!answer && answer.childNodes.length > 0 && !answer.querySelector('.activity, .agent-note');
+        let row = msg.querySelector('.msg-actions');
+        if (!real) { if (row) row.remove(); msg.classList.remove('last'); return; }
+        if (!row) {
+          row = document.createElement('div');
+          row.className = 'msg-actions';
+          row.innerHTML =
+            '<button class="icon-btn" data-act="copy" aria-label="Copy">' + iconSvg(COPY_ICON) + '</button>' +
+            '<button class="icon-btn" data-act="read" aria-label="Read aloud">' + iconSvg(READ_ICON) + '</button>' +
+            '<button class="icon-btn" data-act="again" aria-label="Try again">' + iconSvg(REFRESH_ICON) + '</button>';
+          msg.appendChild(row);
+        }
+        msg.classList.toggle('last', msg === newest && canEditMessages() && youMessages().length > 0);
+      });
+      paintReading();
+    }
+
+    /** The reply being read aloud (its button is Stop then), and the one just asked for. */
+    let speaking = false, readingMsg = null, readAsked = null;
+    function paintReading() {
+      if (speaking && (!readingMsg || !readingMsg.isConnected)) readingMsg = findLastAgentMsg();
+      log.querySelectorAll('.msg-actions [data-act="read"]').forEach(function (b) {
+        const on = speaking && b.closest('.msg') === readingMsg;
+        if (b.classList.contains('on') === on) return;
+        b.classList.toggle('on', on);
+        b.innerHTML = iconSvg(on ? STOP_ICON : READ_ICON);
+        b.setAttribute('aria-label', on ? 'Stop reading' : 'Read aloud');
+      });
+    }
+    /** The app: a reading in this chat began or ended. */
+    window.inkSpeaking = function (on) {
+      speaking = !!on;
+      if (on) { readingMsg = readAsked; readAsked = null; }
+      paintReading();
+    };
+
+    /** A copy button says it worked: a tick for a moment. */
+    function showDone(btn) {
+      const was = btn.innerHTML;
+      if (btn.classList.contains('done')) return;
+      btn.classList.add('done');
+      btn.innerHTML = iconSvg(CHECK_ICON) + (btn.getAttribute('data-act') === 'copy-code' ? 'Copied' : '');
+      setTimeout(function () { btn.classList.remove('done'); btn.innerHTML = was; }, 1600);
+    }
+    log.addEventListener('click', function (e) {
+      const btn = e.target && e.target.closest ? e.target.closest('.icon-btn[data-act]') : null;
+      if (!btn || !window.AndroidBridge) return;
+      const act = btn.getAttribute('data-act');
+      if (act === 'copy-code') {
+        const code = btn.closest('.code-block').querySelector('pre');
+        AndroidBridge.copyText(code.textContent.replace(/\n$/, ''));
+        showDone(btn);
+        return;
+      }
+      const msg = btn.closest('.msg');
+      const all = Array.prototype.slice.call(log.querySelectorAll('.msg.agent'));
+      const after = all.length - 1 - all.indexOf(msg);
+      if (act === 'read' && !btn.classList.contains('on')) readAsked = msg;
+      AndroidBridge.replyAction(act === 'read' && btn.classList.contains('on') ? 'stop' : act, after);
+      if (act === 'copy') showDone(btn);
+    });
+
+    // ---- Back to the newest text ----
+    const toEnd = document.getElementById('toEnd');
+    toEnd.innerHTML = iconSvg(DOWN_ICON);
+    function belowPane() {
+      return docTop(log) + log.offsetHeight - (window.pageYOffset + window.innerHeight);
+    }
+    function syncToEnd() { toEnd.classList.toggle('on', belowPane() > 160 && !inlineEdit); }
+    let atEnd = true;
+    window.addEventListener('scroll', function () { atEnd = belowPane() < 24; syncToEnd(); }, { passive: true });
+    window.addEventListener('resize', function () {
+      // The keyboard opened over the message being edited: it and its buttons stay in view.
+      if (inlineEdit && inlineEdit.row) inlineEdit.row.scrollIntoView({ block: 'end' });
+      // The keyboard opened over the newest text: it stays in view.
+      const below = belowPane();
+      if (atEnd && !turnHeld && !inlineEdit && below > 0) window.scrollTo(0, window.pageYOffset + below + 8);
+      syncToEnd();
+    });
+    if (window.ResizeObserver) new ResizeObserver(syncToEnd).observe(log);
+    toEnd.addEventListener('click', function () {
+      letGoOfTurn();
+      window.scrollTo({ top: Math.max(0, window.pageYOffset + belowPane() + 8), behavior: 'smooth' });
+    });
+
+    // ---- Ways to begin (the main chat only: the floating ones are too small) ----
+    function syncStarters() {
+      let on = false;
+      try { on = canEditMessages() && !!AndroidBridge.fillComposer; } catch (e) { /* older app */ }
+      document.getElementById('starters').classList.toggle('on', on);
+    }
+    syncStarters();
+    document.getElementById('starters').addEventListener('click', function (e) {
+      const text = e.target && e.target.getAttribute ? e.target.getAttribute('data-start') : null;
+      if (text) AndroidBridge.fillComposer(text);
+    });
+    log.addEventListener('click', function (e) {
+      const t = e.target;
+      if (!t || !t.closest || inlineEdit) return;
+      const msg = t.closest('.msg.you');
+      if (!msg) return;
+      if (t.closest('a, button, iframe, textarea, input, img, details, summary, .attach-img, .agent-steps, .steps-toggle, .artifact-card')) return;
+      const sel = window.getSelection && window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      const dpr = window.devicePixelRatio || 1;
+      const x = e.clientX * dpr, y = e.clientY * dpr;
+      const after = youAfterCount(msg);
+      if (after < 0) return;
+      // The main chat's menu has Edit and Resend too; elsewhere a message can be read and copied.
+      if (canEditMessages()) AndroidBridge.showMessageMenu(after, x, y);
+      else if (canReadAloud()) AndroidBridge.showReadMenu('you', after, x, y);
+    });
+
+    /** The edit open in a bubble: {msg, after, body (its HTML before), field, row}, or null. */
+    let inlineEdit = null;
+
+    function fitEditField(field) {
+      field.style.height = 'auto';
+      field.style.height = field.scrollHeight + 'px';
+    }
+
+    /** Opens your message ({@code after} of yours follow it) for editing, holding {@code text}. */
+    function beginInlineEdit(after, text) {
+      endInlineEdit();
+      const all = youMessages();
+      const msg = all[all.length - 1 - after];
+      if (!msg) return;
+      const b = msg.querySelector('.body');
+      if (!b) return;
+      const attach = b.querySelector('.attach-list');
+      inlineEdit = { msg: msg, after: after, body: b.innerHTML };
+      noteInlineEdit(true);
+      msg.classList.add('editing');
+      for (let el = msg.nextElementSibling; el; el = el.nextElementSibling) el.classList.add('after-edit');
+
+      const field = document.createElement('textarea');
+      field.className = 'edit-field';
+      field.rows = 1;
+      field.value = String(text == null ? '' : text);
+      field.setAttribute('aria-label', 'Edit message');
+      field.addEventListener('input', function () { fitEditField(field); });
+      field.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') { e.preventDefault(); endInlineEdit(); }
+        else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendInlineEdit(); }
+      });
+      b.innerHTML = '';
+      b.appendChild(field);
+      if (attach) b.appendChild(attach);
+
+      const row = document.createElement('div');
+      row.className = 'edit-actions';
+      if (msg.nextElementSibling) {
+        const label = document.createElement('span');
+        label.className = 'label';
+        label.textContent = 'Sending replaces the answers after it';
+        row.appendChild(label);
+      }
+      const cancel = document.createElement('button');
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', function () { endInlineEdit(); });
+      const send = document.createElement('button');
+      send.className = 'filled';
+      send.textContent = 'Send';
+      send.addEventListener('click', sendInlineEdit);
+      row.appendChild(cancel);
+      row.appendChild(send);
+      msg.insertAdjacentElement('afterend', row);
+      inlineEdit.field = field;
+      inlineEdit.row = row;
+
+      fitEditField(field);
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(field.value.length, field.value.length);
+      row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+
+    /** Tells the app an edit is open (Android back then closes it, not the chat). */
+    function noteInlineEdit(open) {
+      try {
+        if (window.AndroidBridge && AndroidBridge.inlineEditChanged) AndroidBridge.inlineEditChanged(!!open);
+      } catch (e) { /* older app */ }
+    }
+
+    function sendInlineEdit() {
+      if (!inlineEdit || !window.AndroidBridge || !AndroidBridge.sendEditedMessage) return;
+      AndroidBridge.sendEditedMessage(inlineEdit.after, inlineEdit.field.value);
+    }
+
+    /** Closes the edit open in a bubble, the message back as it was. */
+    function endInlineEdit() {
+      const ed = inlineEdit;
+      inlineEdit = null;
+      if (ed) noteInlineEdit(false);
+      if (!ed || !ed.msg.isConnected) return;
+      const b = ed.msg.querySelector('.body');
+      if (b) b.innerHTML = ed.body;
+      ed.msg.classList.remove('editing');
+      if (ed.row) ed.row.remove();
+      log.querySelectorAll('.after-edit').forEach(function (el) { el.classList.remove('after-edit'); });
+    }
+
+    /** Your message: the text, then what went with it — images as previews, files as chips. */
+    function renderYouBody(b, text) {
+      const rest = [];
+      const items = [];
+      String(text == null ? '' : text).split('\n').forEach(function (line) {
+        let m = line.match(/^\[\[img:([^:\]]*):([A-Za-z0-9+\/=]+)\]\]$/);
+        if (m) { items.push({ img: m[2], name: m[1] }); return; }
+        m = line.match(/^(Attached|Reference|Learning goal|Folder): (.+)$/);
+        if (m) { items.push({ name: m[2], tag: m[1] === 'Attached' ? '' : m[1] }); return; }
+        rest.push(line);
+      });
+      const body = rest.join('\n').trim();
+      let html = body ? formatBodyAndHydrate(body) : '';
+      if (items.length) {
+        html += '<div class="attach-list">' + items.map(function (it) {
+          if (it.img) {
+            return '<figure class="attach-img"><img alt="" src="data:image/jpeg;base64,' + it.img + '">' +
+              '<figcaption>' + esc(it.name) + '</figcaption></figure>';
+          }
+          return '<span class="attach-file">' + (it.tag ? '<b>' + esc(it.tag) + '</b> ' : '') + esc(it.name) + '</span>';
+        }).join('') + '</div>';
+      }
+      b.innerHTML = html;
+    }
+
     function appendMessage(who, text, opts) {
       opts = opts || {};
+      showRetry(false);
       if (who === 'tool') {
         upsertAgentStep(text, opts.status || 'running');
         return findLastAgentMsg();
@@ -685,18 +1499,28 @@
             row.textContent = cleanStepLabel(s);
             parts.steps.appendChild(row);
           });
+          syncStepsToggle(parts.steps);
         }
         setAgentAnswerContent(parts.answer, text, {});
         if (!opts.restore) syncActivityBar();
       } else {
-        b.innerHTML = formatBodyAndHydrate(text);
+        if (who === 'you') renderYouBody(b, text);
+        else b.innerHTML = formatBodyAndHydrate(text);
+      }
+      if (!opts.restore) {
+        if (who === 'agent') wrap.classList.add('live');
+        syncReplyActions();
       }
       if (opts.restore) {
         /* batch restore — caller scrolls once */
+      } else if (who === 'you') {
+        endInlineEdit();
+        resetStreamScroll();
+        anchorTurn(wrap);
       } else if (who === 'agent' || opts.pinStream) {
         resetStreamScroll();
         pinStreamToMessage(wrap);
-      } else if (opts.scroll !== false) {
+      } else if (opts.scroll !== false && !turnAnchor) {
         window.scrollTo(0, document.body.scrollHeight);
       }
       return wrap;
@@ -710,7 +1534,7 @@
     function activityHtml(text) {
       const m = /^\u2026\s*(.*)$/.exec(String(text == null ? '' : text).trim());
       if (!m) return null;
-      const label = m[1].replace(/[.\u2026]+$/, '').trim() || 'working';
+      const label = activityWords(m[1].replace(/[.\u2026]+$/, '').trim());
       return '<span class="activity">' +
         '<span class="activity-pulse"></span>' +
         '<span class="activity-label">' + esc(label) + '</span>' +
@@ -750,6 +1574,7 @@
       row.textContent = label;
       if (running) row.setAttribute('data-running', '1');
       parts.steps.appendChild(row);
+      syncStepsToggle(parts.steps);
       pinStreamToMessage(msg);
     }
 
@@ -780,6 +1605,7 @@
       if (!activityLabelText || lastAgentShowsActivity()) {
         bar.classList.remove('on');
         document.body.classList.remove('has-activity');
+        holdTurn();
         return;
       }
       bar.innerHTML = '<span class="activity-pulse"></span>' +
@@ -792,7 +1618,7 @@
       const label = String(text == null ? '' : text)
         .replace(/^\u2026\s*/, '').replace(/[.\u2026]+$/, '').trim();
       if (!label) { clearAgentActivity(); return; }
-      activityLabelText = label;
+      activityLabelText = activityWords(label);
       syncActivityBar();
     }
 
@@ -803,18 +1629,41 @@
       bar.classList.remove('on');
       bar.innerHTML = '';
       document.body.classList.remove('has-activity');
+      holdTurn();
     }
+
+    /** What identifies the turn on top: the last of your messages, by its text. */
+    function lastYouText() {
+      const all = youMessages();
+      return all.length ? all[all.length - 1].textContent : null;
+    }
+
+    /** Which thread is on screen, by its first message: another one fades in. */
+    let shownThread = '';
 
     function setAll(raw) {
       resetStreamScroll();
+      inlineEdit = null;
+      // The same transcript redrawn (a reply caught up from the computer, say) keeps the turn
+      // on top where it is; another one opens at its end.
+      const keepTurn = turnAnchor && turnAnchor.isConnected && turnAnchor === youMessages().pop()
+        ? turnAnchor.textContent : null;
+      const keepY = window.pageYOffset;
+      turnAnchor = null;
       if (liveRenderTimer) {
         clearTimeout(liveRenderTimer);
         liveRenderTimer = null;
       }
       livePendingText = null;
+      liveShown = '';
       log.innerHTML = '';
-      if (!raw) return;
-      const parts = String(raw).split(/\n(?=(?:you|agent|tool|warn|error|system):)/);
+      if (!raw) { shownThread = ''; syncTurnSpacer(); return; }
+      // A label is a line of its own ("agent:"), as the app writes it: a reply that quotes
+      // "error: expected ';'" stays one message.
+      // Earlier builds could lose the line break between a reply and the step after it
+      // ("…done.tool:"); put it back where a sentence runs straight into the label.
+      raw = String(raw).replace(/([.!?:;)\]*`$\u2026])tool:\n/g, '$1\ntool:\n');
+      const parts = raw.split(/\n(?=(?:you|agent|tool|warn|error|system):(?:\n|$))/);
       let pendingSteps = [];
       let pendingAnswer = null;
       let haveAgent = false;
@@ -831,7 +1680,7 @@
       }
 
       for (const part of parts) {
-        const m = part.match(/^(you|agent|tool|warn|error|system):\n?([\s\S]*)$/);
+        const m = part.match(/^(you|agent|tool|warn|error|system):(?:\n|$)([\s\S]*)$/);
         const who = m ? m[1] : 'agent';
         const text = m ? m[2].replace(/\n$/, '') : part.trim();
         if (!m && !text) continue;
@@ -853,7 +1702,24 @@
         appendMessage(who, text, { restore: true });
       }
       flushAgent();
+      syncReplyActions();
       syncActivityBar();
+      const first = youMessages()[0];
+      const thread = first ? first.textContent : '';
+      if (thread !== shownThread) {
+        shownThread = thread;
+        log.classList.remove('swap');
+        void log.offsetWidth;
+        log.classList.add('swap');
+      }
+      if (keepTurn != null && lastYouText() === keepTurn) {
+        turnAnchor = youMessages().pop();
+        syncTurnSpacer();
+        window.scrollTo(0, keepY);
+        holdTurn();
+        return;
+      }
+      syncTurnSpacer();
       window.scrollTo(0, document.body.scrollHeight);
     }
 
@@ -867,14 +1733,20 @@
         liveRenderTimer = null;
       }
       livePendingText = null;
+      liveShown = '';
       let msg = findLastAgentMsg();
       if (!msg) {
-        appendMessage('agent', text);
+        appendMessage('agent', text).classList.remove('live');
+        syncReplyActions();
         resetStreamScroll();
         return;
       }
       const parts = ensureAgentStructure(msg);
+      // The turn is over: no step is still running.
+      parts.steps.querySelectorAll('[data-running]').forEach(r => r.removeAttribute('data-running'));
       setAgentAnswerContentSynced(parts.answer, text, {});
+      msg.classList.remove('live');
+      syncReplyActions();
       if (!streamScrollPinned) pinStreamToMessage(msg);
       resetStreamScroll();
     }
@@ -885,51 +1757,186 @@
         msg = appendMessage('agent', text, { pinStream: true, scroll: false });
         return;
       }
+      msg.classList.add('live');
       const parts = ensureAgentStructure(msg);
       setAgentAnswerContentSynced(parts.answer, text, { live: activityHtml(text) == null });
       pinStreamToMessage(msg);
     }
 
-    /** Live stream: throttled plain text; scroll pins to response start. */
+    /**
+     * Live stream: the text arrives in lumps and is written out evenly. Each tick shows a share
+     * of what is waiting (so a long backlog never lags behind), up to a word's end; ticks are
+     * further apart when the paragraph takes long to typeset.
+     */
     function updateLastAgentLive(text) {
       livePendingText = text;
-      if (liveRenderTimer) return;
-      liveRenderTimer = setTimeout(() => {
-        liveRenderTimer = null;
-        const t = livePendingText;
-        if (t == null) return;
-        applyLiveAgentHtml(t);
-      }, LIVE_RENDER_MS);
+      if (!liveRenderTimer) liveTick();
+    }
+
+    const calmMotion = window.matchMedia ? matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+    let liveShown = '';
+
+    /** What to show next on the way from {@code shown} to {@code full}. */
+    function nextLiveText(shown, full) {
+      if (!full.startsWith(shown) || /^\u2026/.test(full)) return full;
+      const left = full.length - shown.length;
+      const step = Math.max(3, Math.ceil(left / 5));
+      if (step >= left) return full;
+      let end = shown.length + step;
+      const word = full.slice(end).search(/\s/);
+      if (word >= 0 && word <= 24) end += word + 1;
+      return full.slice(0, end);
+    }
+
+    function liveTick() {
+      liveRenderTimer = null;
+      const full = livePendingText;
+      if (full == null || full === liveShown) return;
+      liveShown = calmMotion.matches ? full : nextLiveText(liveShown, full);
+      const t0 = performance.now();
+      applyLiveAgentHtml(liveShown);
+      const cost = performance.now() - t0;
+      const pace = calmMotion.matches ? LIVE_RENDER_MS : LIVE_TICK_MS;
+      liveRenderTimer = setTimeout(liveTick, Math.min(400, Math.max(pace, cost * 4)));
     }
 
     const ARTIFACT_FRAME_HEIGHT = 280;
 
-    function buildArtifactShell(path) {
-      const base = window.AndroidBridge ? AndroidBridge.artifactUrl(path || '') : '';
-      return '<div class="artifact-params"></div>' +
-        '<iframe class="artifact-frame" data-artifact-path="' + esc(path) +
-        '" style="height:' + ARTIFACT_FRAME_HEIGHT + 'px" src="' + esc(base) + '"></iframe>' +
-        '<div class="artifact-actions">' +
-        '<button class="artifact-open" data-open-artifact="' + esc(path) +
-        '">Open</button></div>';
+    /** The figure's address; ?chat=1 tells its kit it sits in the chat (controls, scroll, menus come here). */
+    function artifactSrc(path, fresh) {
+      let base = window.AndroidBridge ? AndroidBridge.artifactUrl(path || '') : '';
+      if (window.AndroidBridge) base += (base.indexOf('?') >= 0 ? '&' : '?') + 'chat=1';
+      if (fresh) base += (base.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
+      return base;
     }
 
-    // Open the visualization in the editor panel (rendered .viz view, never source).
-    document.addEventListener('click', function (e) {
-      const btn = e.target && e.target.closest ? e.target.closest('.artifact-open') : null;
-      if (!btn) return;
-      const path = btn.getAttribute('data-open-artifact') || '';
-      if (!path || !window.AndroidBridge || !AndroidBridge.openArtifact) return;
-      AndroidBridge.openArtifact(path);
-      btn.textContent = 'Opened';
-      setTimeout(function () { btn.textContent = 'Open'; }, 1600);
+    /*
+     * A visualization in a reply is not kept: it shows here and nowhere else until Save puts it
+     * under visualizations/ (the explorer, recent documents). Saved, the pill says so.
+     */
+    const SAVE_ICON = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V7l-4-4zm-5 16a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm3-10H5V5h10v4z"/></svg>';
+    const SAVED_ICON = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>';
+    function canSaveArtifacts() {
+      return !!(window.AndroidBridge && AndroidBridge.saveArtifact);
+    }
+    function artifactSaved(path) {
+      try { return !!(window.AndroidBridge && AndroidBridge.artifactSaved && AndroidBridge.artifactSaved(path)); }
+      catch (e) { return false; }
+    }
+    function saveButtonHtml(path, saved) {
+      return '<button class="artifact-save" data-save-artifact="' + esc(path) + '"' + (saved ? ' disabled' : '') + '>' +
+        (saved ? SAVED_ICON + 'Saved' : SAVE_ICON + 'Save') + '</button>';
+    }
+
+    function buildArtifactShell(path) {
+      const save = canSaveArtifacts() ? saveButtonHtml(path, artifactSaved(path)) : '';
+      return '<iframe class="artifact-frame" data-artifact-path="' + esc(path) +
+        '" style="height:' + ARTIFACT_FRAME_HEIGHT + 'px" src="' + esc(artifactSrc(path)) + '"></iframe>' +
+        (save ? '<div class="artifact-actions">' + save + '</div>' : '');
+    }
+
+    /*
+     * What a figure's kit (host/assets/artifact.js) tells the chat: its height, a finger landing
+     * on it, two fingers scrolling past it, a dropdown wanting its menu. Its controls are its
+     * own, drawn under it, and scroll with the reply.
+     */
+    function frameOf(win) {
+      const frames = document.querySelectorAll('iframe.artifact-frame');
+      for (let i = 0; i < frames.length; i++) if (frames[i].contentWindow === win) return frames[i];
+      return null;
+    }
+    // Two fingers on a figure: the chat scrolls by what they moved, and coasts on after.
+    let vizFling = 0;
+    function stopVizFling() { if (vizFling) { cancelAnimationFrame(vizFling); vizFling = 0; } }
+    function flingChat(v) {
+      stopVizFling();
+      if (!(Math.abs(v) > 0.1)) return;
+      let last = 0;
+      const step = t => {
+        if (last) {
+          const dt = Math.min(32, t - last);
+          window.scrollBy(0, -v * dt);
+          v *= Math.pow(0.995, dt);
+        }
+        last = t;
+        vizFling = Math.abs(v) > 0.02 ? requestAnimationFrame(step) : 0;
+      };
+      vizFling = requestAnimationFrame(step);
+    }
+    // The chat's own touch stops a coasting scroll, as a native one would.
+    document.addEventListener('pointerdown', stopVizFling, true);
+    // A dropdown's menu is the app's (M3Menu); its choice comes back through inkVizMenuPick.
+    let vizMenuFrame = null;
+    window.addEventListener('message', function (e) {
+      const m = e.data && e.data.inkside;
+      if (!m || typeof m !== 'object') return;
+      const f = frameOf(e.source);
+      if (!f) return;
+      if (m.type === 'state') return;
+      if (m.type === 'height') {
+        // As tall as the figure is: never cut (the chat scrolls past it, two fingers on it too),
+        // whatever the window's height (it shrinks while the keyboard is up).
+        const w = f.clientWidth || 320;
+        const h = Math.max(80, Math.min(+m.h || 0, Math.round(w * 4), 4000));
+        if (Math.abs((parseFloat(f.style.height) || 0) - h) > 1) f.style.height = h + 'px';
+      } else if (m.type === 'scroll') {
+        stopVizFling();
+        const dy = +m.dy;
+        if (isFinite(dy)) window.scrollBy(0, -dy);
+      } else if (m.type === 'fling') {
+        flingChat(+m.v || 0);
+      } else if (m.type === 'menu') {
+        const opts = Array.isArray(m.options) ? m.options : [];
+        if (!opts.length) return;
+        const r = f.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        let shown = false;
+        vizMenuFrame = f;
+        try {
+          shown = !!(window.AndroidBridge && AndroidBridge.showVizMenu &&
+            AndroidBridge.showVizMenu(JSON.stringify({ id: String(m.id), options: opts, value: m.value }),
+              (r.left + (+m.x || 0)) * dpr, (r.top + (+m.y || 0)) * dpr));
+        } catch (err) { shown = false; }
+        if (!shown) {
+          // No menu to be had (an older app): the pill steps to the next choice.
+          const at = opts.findIndex(o => o && o.value === m.value);
+          window.inkVizMenuPick(String(m.id), opts[(at + 1) % opts.length].value);
+        }
+      } else if (m.type === 'grab') {
+        // A finger on a figure turns or scrubs it: the panel must not take the drag sideways.
+        try { if (window.AndroidBridge && AndroidBridge.reportChatTouchScrollX) AndroidBridge.reportChatTouchScrollX(true); } catch (err) {}
+      }
     });
+    /** The app: a choice was made in a figure's dropdown menu. */
+    window.inkVizMenuPick = function (id, value) {
+      const f = vizMenuFrame;
+      if (!f || !f.isConnected || !f.contentWindow) return;
+      f.contentWindow.postMessage({ inkside: { type: 'set', id: id, value: value } }, '*');
+    };
+
+    // Save: the visualization gets its visualizations/*.viz entry. Every copy of it in the
+    // thread (the same figure may be embedded twice) shows Saved.
+    document.addEventListener('click', function (e) {
+      const btn = e.target && e.target.closest ? e.target.closest('.artifact-save') : null;
+      if (!btn || btn.disabled) return;
+      const path = btn.getAttribute('data-save-artifact') || '';
+      if (!path || !canSaveArtifacts()) return;
+      try { AndroidBridge.saveArtifact(path); } catch (err) { return; }
+      markArtifactSaved(path, true);
+    });
+    function markArtifactSaved(path, saved) {
+      document.querySelectorAll('.artifact-save').forEach(b => {
+        if (b.getAttribute('data-save-artifact') === path) b.outerHTML = saveButtonHtml(path, saved);
+      });
+    }
+    /** The app: saving failed, or the saved state changed elsewhere. */
+    window.inkArtifactSaved = markArtifactSaved;
 
     function refreshArtifactFrames() {
       document.querySelectorAll('.artifact-frame').forEach(frame => {
         const path = frame.getAttribute('data-artifact-path');
-        const base = window.AndroidBridge ? AndroidBridge.artifactUrl(path || '') : frame.src.split('?')[0];
-        frame.src = base + (base.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
+        frame.src = window.AndroidBridge ? artifactSrc(path, true)
+          : frame.src.split('?')[0] + '?t=' + Date.now();
       });
     }
 
@@ -940,8 +1947,9 @@
       wrap.innerHTML = '<div class="who">Viz</div><div class="body"><div class="artifact-card" data-artifact="' +
         esc(path) + '">' + buildArtifactShell(path) + '</div></div>';
       log.appendChild(wrap);
-      window.scrollTo(0, document.body.scrollHeight);
+      if (!turnAnchor) window.scrollTo(0, document.body.scrollHeight);
     }
+
   </script>
 </body>
 </html>

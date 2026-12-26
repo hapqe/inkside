@@ -119,6 +119,7 @@ final class CanvasDrops {
         if ("textfield".equals(path)) {
             act.canvas.addTextField(worldX, worldY);
             act.persistence.scheduleSave();
+            act.textTools.onTextBoxDrawn();
             return;
         }
         String lower = path.toLowerCase();
@@ -132,7 +133,8 @@ final class CanvasDrops {
             return;
         }
         if (lower.endsWith(".viz")) {
-            act.codeEditor.openVizFile(path);
+            // Dropped on the page: it goes there, live, like an image would.
+            act.artifacts.placeVizOnPage(path, new float[] {worldX, worldY});
             return;
         }
         act.codeEditor.openScriptEditor(path);

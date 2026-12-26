@@ -265,7 +265,7 @@ final class PdfExport {
             nameRow.addView(ext);
             col.addView(act.settingsPanel.settingsGroup("Save as",
                     act.settingsPanel.settingsBlock(R.drawable.ic_description, "File name",
-                            "Saved to Downloads/Inkside on this tablet", nameRow)));
+                            "Saved to Downloads/Inkside on this device", nameRow)));
 
             footer.removeAllViews();
             footer.addView(textButton("Cancel", this::close));

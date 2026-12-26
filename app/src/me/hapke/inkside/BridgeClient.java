@@ -45,9 +45,34 @@ public final class BridgeClient implements Workspace {
          */
         default void onTool(String name, String detail, String status, String message) {}
 
+        /**
+         * {@link #onTool} with {@code say}: what voice mode says if the step takes a while
+         * ({@code {en, de}}, null when there is nothing worth saying or the computer is older).
+         */
+        default void onTool(String name, String detail, String status, String message, JSONObject say) {
+            onTool(name, detail, status, message);
+        }
+
         void onDone(ChatResult result);
 
         void onError(String message);
+
+        /**
+         * The link dropped (timeout, reset, Wi-Fi hand-over) rather than the computer answering
+         * with an error: the run may well go on there. Defaults to {@link #onError}.
+         */
+        default void onConnectionLost(String message) {
+            onError(message);
+        }
+
+        /**
+         * Main thread, first on a reattach: the session as the computer has it — {@code text},
+         * {@code statusMessage} and {@code steps} (tool steps, {message,status}). Return true when
+         * handled; false gets it as an ordinary delta and status instead.
+         */
+        default boolean onSnapshot(JSONObject snapshot) {
+            return false;
+        }
     }
 
     public static final class FileEntry {
@@ -117,11 +142,18 @@ public final class BridgeClient implements Workspace {
         public final String status;
         public final String text;
         public final String error;
+        /** The computer held the message back: {@link #text} is its explanation, not an answer. */
+        public final boolean gated;
 
         ChatResult(String status, String text, String error) {
+            this(status, text, error, false);
+        }
+
+        ChatResult(String status, String text, String error, boolean gated) {
             this.status = status;
             this.text = text;
             this.error = error;
+            this.gated = gated;
         }
     }
 
@@ -155,6 +187,54 @@ public final class BridgeClient implements Workspace {
 
         /** The agent wants to see the canvas (kind "info" or "pages"); answer with postCaptureResult. */
         default void onCaptureRequest(JSONObject request) {}
+
+        /** The agent wants an extension's action run here; answer with postExtensionResult. */
+        default void onExtensionCall(JSONObject call) {}
+
+        /** The push channel is (re)connected: whatever it carried meanwhile was missed. */
+        default void onEventsConnected() {}
+
+        /** A lent microphone's loudness or failure for a dictation here ({@link LentMic}). */
+        default void onMicEvent(JSONObject event) {}
+    }
+
+    /** What is installed on this device ({@link Extensions}): {device, name, extensions}. */
+    public void registerExtensions(JSONObject body) {
+        io.execute(() -> {
+            try {
+                postJson("/extensions/register", body);
+            } catch (Exception e) {
+                // A computer from before extensions: nothing to tell it.
+            }
+        });
+    }
+
+
+    /** Answer an extension call: {id, ok, message, data, error}. */
+    public void postExtensionResult(JSONObject body) {
+        io.execute(() -> {
+            try {
+                postJson("/extensions/result", body);
+            } catch (Exception e) {
+                android.util.Log.w("BridgeClient", "extension result not delivered: " + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * An extension call is still under way (say, waiting for the user to sign in): the
+     * computer keeps waiting for its answer. A computer from before this ignores it.
+     */
+    public void postExtensionProgress(String id) {
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("id", id);
+                postJson("/extensions/progress", body);
+            } catch (Exception e) {
+                // Older computer (404) or not reachable: it queues the call as before.
+            }
+        });
     }
 
     /** Answer a capture request (screenshots for the agent). */
@@ -169,11 +249,7 @@ public final class BridgeClient implements Workspace {
     }
 
     // Concurrent chat streams each occupy a worker for the whole NDJSON lifetime.
-    private final ExecutorService io = Executors.newFixedThreadPool(8, r -> {
-        Thread t = new Thread(r, "cc-bridge-io");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService io = Pools.create("cc-bridge-io", 8);
     private final Handler main = new Handler(Looper.getMainLooper());
     /** Written from the UI thread (settings), read on the io worker threads. */
     private volatile String baseUrl;
@@ -210,11 +286,19 @@ public final class BridgeClient implements Workspace {
         return token;
     }
 
+    /**
+     * This installation's name for itself ({@link ExtensionStore#deviceId}), sent with every
+     * request: a computer with several devices then runs an extension where the chat is.
+     */
+    volatile String deviceId;
+
     /** Every request goes through here so the token is never forgotten. */
     private HttpURLConnection open(String url) throws java.io.IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         String t = token;
         if (t != null && !t.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + t);
+        String d = deviceId;
+        if (d != null && !d.isEmpty()) c.setRequestProperty("X-Inkside-Device", d);
         return c;
     }
 
@@ -284,11 +368,15 @@ public final class BridgeClient implements Workspace {
         eventsListener = listener;
         if (eventsWanted) return;
         eventsWanted = true;
-        io.execute(this::eventsLoop);
+        final int run = eventsRun.incrementAndGet();
+        io.execute(() -> eventsLoop(run));
     }
 
     public void stopEvents() {
         eventsWanted = false;
+        // The loop that runs now ends for good, also when the next one starts before it noticed:
+        // it used to go on beside the new one, each keeping a connection and one of the io threads.
+        eventsRun.incrementAndGet();
         HttpURLConnection c = eventsConn;
         eventsConn = null;
         if (c != null) {
@@ -299,26 +387,44 @@ public final class BridgeClient implements Workspace {
         }
     }
 
-    private void eventsLoop() {
-        while (eventsWanted) {
+    private final java.util.concurrent.atomic.AtomicInteger eventsRun = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** 2 s, then longer (to 30 s) while the computer stays away, give or take a fifth. */
+    static long reconnectGap(int failed) {
+        long gap = Math.min(30_000L, 2_000L << Math.min(4, Math.max(0, failed)));
+        return gap * 4 / 5 + (long) (Math.random() * gap * 2 / 5);
+    }
+
+    private boolean eventsLive(int run) {
+        return eventsWanted && eventsRun.get() == run;
+    }
+
+    private void eventsLoop(int run) {
+        int failed = 0;
+        while (eventsLive(run)) {
             HttpURLConnection c = null;
             try {
                 c = open(baseUrl + "/events");
                 c.setConnectTimeout(12000);
-                c.setReadTimeout(0); // long-lived
+                // Long-lived, but the host pings every 20s: a longer silence is a dead link
+                // (it would otherwise hang until the OS gives up, missing every event).
+                c.setReadTimeout(EVENTS_READ_TIMEOUT_MS);
                 c.setRequestMethod("GET");
                 c.setRequestProperty("Accept", "text/event-stream");
                 eventsConn = c;
+                // Stopped while this was being set up: nobody would close it.
+                if (!eventsLive(run)) return;
                 int code = c.getResponseCode();
                 if (code >= 400) {
                     throw new Exception("HTTP " + code);
                 }
                 InputStream stream = c.getInputStream();
+                failed = 0;
                 BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
                 String event = "message";
                 StringBuilder data = new StringBuilder();
                 String line;
-                while (eventsWanted && (line = br.readLine()) != null) {
+                while (eventsLive(run) && (line = br.readLine()) != null) {
                     if (line.isEmpty()) {
                         if (data.length() > 0) {
                             dispatchSseEvent(event, data.toString());
@@ -337,7 +443,7 @@ public final class BridgeClient implements Workspace {
                 }
             } catch (Exception e) {
                 EventsListener l = eventsListener;
-                if (eventsWanted && l != null) {
+                if (eventsLive(run) && l != null) {
                     String msg = e.getMessage() == null ? "events disconnected" : e.getMessage();
                     main.post(() -> l.onEventsError(msg));
                 }
@@ -350,9 +456,9 @@ public final class BridgeClient implements Workspace {
                 }
                 if (eventsConn == c) eventsConn = null;
             }
-            if (!eventsWanted) break;
+            if (!eventsLive(run)) break;
             try {
-                Thread.sleep(2000);
+                Thread.sleep(reconnectGap(failed++));
             } catch (InterruptedException ie) {
                 break;
             }
@@ -362,6 +468,10 @@ public final class BridgeClient implements Workspace {
     private void dispatchSseEvent(String event, String dataJson) {
         EventsListener l = eventsListener;
         if (l == null) return;
+        if ("hello".equals(event)) {
+            main.post(l::onEventsConnected);
+            return;
+        }
         if ("files".equals(event)) {
             java.util.List<String> dirs = new java.util.ArrayList<>();
             try {
@@ -372,6 +482,22 @@ public final class BridgeClient implements Workspace {
             } catch (Exception ignored) {
             }
             main.post(() -> l.onFilesChanged(dirs));
+            return;
+        }
+        if ("extension".equals(event)) {
+            try {
+                JSONObject o = new JSONObject(dataJson);
+                main.post(() -> l.onExtensionCall(o));
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+        if ("mic".equals(event)) {
+            try {
+                JSONObject o = new JSONObject(dataJson);
+                main.post(() -> l.onMicEvent(o));
+            } catch (Exception ignored) {
+            }
             return;
         }
         if ("capture".equals(event)) {
@@ -630,28 +756,167 @@ public final class BridgeClient implements Workspace {
         final String path;
         final long size;
         final long mtimeMs;
+        /** Over the computer's sync limit: listed so it is not taken for deleted, never moved. */
+        final boolean tooLarge;
 
-        RemoteFile(String path, long size, long mtimeMs) {
+        RemoteFile(String path, long size, long mtimeMs, boolean tooLarge) {
             this.path = path;
             this.size = size;
             this.mtimeMs = mtimeMs;
+            this.tooLarge = tooLarge;
         }
     }
 
     /** Blocking: every document on the computer (see the host's /sync/manifest). */
-    public List<RemoteFile> syncManifestSync() throws Exception {
-        JSONArray arr = getJson("/sync/manifest").optJSONArray("files");
+    /**
+     * The last manifest and its ETag, for the computer it came from. Sync asks every 8 s and the
+     * answer (~350 KB of JSON for a few thousand files) is nearly always the same: with the ETag
+     * the bridge answers 304 and nothing is downloaded or parsed.
+     */
+    private final Object manifestLock = new Object();
+    private String manifestFrom;
+    private String manifestEtag;
+    private List<RemoteFile> manifestFiles;
+
+    /** The list takes the computer well under a second; a dead link must not hold sync for long. */
+    private static final int MANIFEST_READ_MS = 45_000;
+
+    private static List<RemoteFile> remoteFiles(JSONArray arr) {
         List<RemoteFile> out = new ArrayList<>();
-        if (arr == null) return out;
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
-            if (o != null) out.add(new RemoteFile(o.optString("path"), o.optLong("size"), o.optLong("mtimeMs")));
+            if (o != null) out.add(new RemoteFile(o.optString("path"), o.optLong("size"), o.optLong("mtimeMs"),
+                    o.optBoolean("tooLarge", false)));
+        }
+        return out;
+    }
+
+    /** {@code before} with what the computer says changed since; null when the result is not as long as its list. */
+    static List<RemoteFile> applyManifestDelta(List<RemoteFile> before, JSONObject delta) {
+        JSONArray changed = delta.optJSONArray("changed"), removed = delta.optJSONArray("removed");
+        if (changed == null || removed == null) return null;
+        java.util.Map<String, RemoteFile> fresh = new java.util.HashMap<>();
+        for (RemoteFile f : remoteFiles(changed)) fresh.put(f.path, f);
+        java.util.Set<String> gone = new java.util.HashSet<>();
+        for (int i = 0; i < removed.length(); i++) gone.add(removed.optString(i));
+        List<RemoteFile> out = new ArrayList<>(before.size() + fresh.size());
+        for (RemoteFile f : before) {
+            if (gone.contains(f.path)) continue;
+            RemoteFile now = fresh.remove(f.path);
+            out.add(now != null ? now : f);
+        }
+        out.addAll(fresh.values());
+        return out.size() == delta.optInt("count", -1) ? out : null;
+    }
+
+    public List<RemoteFile> syncManifestSync() throws Exception {
+        String from = baseUrl + "\n" + token;
+        String etag = null;
+        List<RemoteFile> cached = null;
+        synchronized (manifestLock) {
+            if (from.equals(manifestFrom)) {
+                etag = manifestEtag;
+                cached = manifestFiles;
+            }
+        }
+        HttpURLConnection c = open(baseUrl + "/sync/manifest");
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(MANIFEST_READ_MS);
+        c.setRequestMethod("GET");
+        if (etag != null && cached != null) {
+            c.setRequestProperty("If-None-Match", etag);
+            // Another list than that one: only what changed since, please (~100 bytes, not 395 KB).
+            c.setRequestProperty("X-Inkside-Manifest-Base", etag);
+        }
+        if (c.getResponseCode() == HttpURLConnection.HTTP_NOT_MODIFIED) {
+            c.disconnect();
+            if (cached != null) return cached;
+            // Nothing to fall back on (cannot happen without the header): ask again in full.
+            c = open(baseUrl + "/sync/manifest");
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(MANIFEST_READ_MS);
+        }
+        String newEtag = c.getHeaderField("ETag");
+        JSONObject answer = readResponse(c);
+        List<RemoteFile> out;
+        if (answer.optBoolean("delta", false)) {
+            out = cached != null && etag.equals(answer.optString("base")) ? applyManifestDelta(cached, answer) : null;
+            if (out == null) {
+                // Does not fit what is here: the whole list next, and nothing decided on this one.
+                synchronized (manifestLock) {
+                    manifestFrom = null;
+                    manifestEtag = null;
+                    manifestFiles = null;
+                }
+                throw new java.io.IOException("the computer's file list did not add up; asking again");
+            }
+        } else {
+            // No list is not an empty list: taking it for one would read as everything deleted.
+            JSONArray arr = answer.optJSONArray("files");
+            if (arr == null) throw new java.io.IOException("the computer sent no file list");
+            out = remoteFiles(arr);
+        }
+        out = java.util.Collections.unmodifiableList(out);
+        synchronized (manifestLock) {
+            manifestFrom = newEtag != null ? from : null;
+            manifestEtag = newEtag;
+            manifestFiles = newEtag != null ? out : null;
         }
         return out;
     }
 
     /** Blocking: stores {@code data} at {@code path} with the given timestamp, replacing what is there. */
     public void syncPushSync(String path, byte[] data, long mtimeMs) throws Exception {
+        syncPushSync(path, data, mtimeMs, false);
+    }
+
+    /**
+     * The computer's copy is not the one sync decided on (the agent or another device changed
+     * it meanwhile), so it was left as it is.
+     */
+    static final class ChangedOnComputer extends Exception {
+        ChangedOnComputer(String path) {
+            super(path + " changed on the computer during sync; left for the next pass");
+        }
+    }
+
+    /** What sync expects the computer to have: nothing there. */
+    static final long[] EXPECT_ABSENT = {-1L};
+
+    public void syncPushSync(String path, byte[] data, long mtimeMs, boolean keepPrevious) throws Exception {
+        syncPushSync(path, data, mtimeMs, keepPrevious, null);
+    }
+
+    static String sha256Hex(byte[] data) {
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(data);
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte b : d) sb.append(String.format(java.util.Locale.ROOT, "%02x", b));
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return null;
+        }
+    }
+
+    private static String expectJson(long[] expect) {
+        if (expect == null) return "";
+        if (expect.length == 1) return ",\"expect\":{\"absent\":true}";
+        return ",\"expect\":{\"size\":" + expect[0] + ",\"mtimeMs\":" + expect[1] + "}";
+    }
+
+    /**
+     * @param keepPrevious the computer keeps the copy this replaces in its trash: it is the other
+     *     side of a conflict, so it may hold ink this one does not.
+     */
+    /**
+     * @param expect what the computer must still have for this to replace it: {size, mtime}
+     *     of its copy, {@link #EXPECT_ABSENT}, or null for no check. Otherwise
+     *     {@link ChangedOnComputer} and nothing is written. The content goes with its checksum:
+     *     the computer writes nothing that arrived damaged.
+     */
+    public void syncPushSync(String path, byte[] data, long mtimeMs, boolean keepPrevious, long[] expect)
+            throws Exception {
+        String sha = sha256Hex(data);
         // Gzipped: ink is JSON and shrinks to a fraction on the way (the host inflates it).
         // The body is streamed: building it as base64 string, JSON string and bytes made
         // three more copies of a document's ink (each over 10MB) and ran the heap out.
@@ -664,7 +929,10 @@ public final class BridgeClient implements Workspace {
         c.setRequestProperty("Content-Encoding", "gzip");
         try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(c.getOutputStream())) {
             String head = "{\"path\":" + JSONObject.quote(path)
-                    + ",\"mtimeMs\":" + mtimeMs + ",\"base64\":\"";
+                    + ",\"mtimeMs\":" + mtimeMs + (keepPrevious ? ",\"keepPrevious\":true" : "")
+                    + (sha != null ? ",\"sha256\":\"" + sha + "\"" : "")
+                    + expectJson(expect)
+                    + ",\"base64\":\"";
             gz.write(head.getBytes(StandardCharsets.UTF_8));
             try (android.util.Base64OutputStream b64 = new android.util.Base64OutputStream(gz,
                     android.util.Base64.NO_WRAP | android.util.Base64.NO_CLOSE)) {
@@ -672,16 +940,98 @@ public final class BridgeClient implements Workspace {
             }
             gz.write("\"}".getBytes(StandardCharsets.UTF_8));
         }
+        if (c.getResponseCode() == 409) {
+            drainQuietly(c);
+            throw new ChangedOnComputer(path);
+        }
         readResponse(c);
+    }
+
+    /**
+     * Sends {@code data} as a patch on {@code base}, the copy both sides last agreed on: only the
+     * bytes between what the two share at the start and at the end travel (the host checks the
+     * base and the result against their checksums). Handwriting is added at the end of the
+     * strokes, so a minute of writing is a few KB; a long document used to go up whole, 10-20 MB,
+     * about once a minute while it was written in.
+     *
+     * @return false when it is not worth it, or the computer cannot take it as a patch (another
+     *     copy there, a host from before patches): send the file whole then
+     * @throws ChangedOnComputer as {@link #syncPushSync} does
+     */
+    public boolean syncPatchSync(String path, byte[] base, byte[] data, long mtimeMs, boolean keepPrevious,
+                                 long[] expect) throws Exception {
+        int n = Math.min(base.length, data.length);
+        int prefix = 0;
+        while (prefix < n && base[prefix] == data[prefix]) prefix++;
+        int suffix = 0;
+        while (suffix < n - prefix && base[base.length - 1 - suffix] == data[data.length - 1 - suffix]) suffix++;
+        int middle = data.length - prefix - suffix;
+        if (middle > data.length / 4) return false;
+        String sha = sha256Hex(data), baseSha = sha256Hex(base);
+        if (sha == null || baseSha == null) return false;
+        HttpURLConnection c = open(baseUrl + "/file/patch-binary");
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(150000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        c.setRequestProperty("Content-Encoding", "gzip");
+        try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(c.getOutputStream())) {
+            String head = "{\"path\":" + JSONObject.quote(path)
+                    + ",\"mtimeMs\":" + mtimeMs + (keepPrevious ? ",\"keepPrevious\":true" : "")
+                    + ",\"sha256\":\"" + sha + "\",\"baseSha256\":\"" + baseSha + "\""
+                    + ",\"baseSize\":" + base.length + ",\"prefix\":" + prefix + ",\"suffix\":" + suffix
+                    + expectJson(expect)
+                    + ",\"middle\":\"";
+            gz.write(head.getBytes(StandardCharsets.UTF_8));
+            try (android.util.Base64OutputStream b64 = new android.util.Base64OutputStream(gz,
+                    android.util.Base64.NO_WRAP | android.util.Base64.NO_CLOSE)) {
+                b64.write(data, prefix, middle);
+            }
+            gz.write("\"}".getBytes(StandardCharsets.UTF_8));
+        }
+        int code = c.getResponseCode();
+        if (code == 409) {
+            drainQuietly(c);
+            throw new ChangedOnComputer(path);
+        }
+        // 412: not the base there; 400: did not come out as sent; 404: a host without patches.
+        if (code == 412 || code == 400 || code == 404) {
+            drainQuietly(c);
+            return false;
+        }
+        readResponse(c);
+        return true;
+    }
+
+    private static void drainQuietly(HttpURLConnection c) {
+        try (InputStream in = c.getErrorStream()) {
+            if (in != null) while (in.read(new byte[4096]) >= 0) { /* drain */ }
+        } catch (Exception ignored) {
+        }
+        c.disconnect();
     }
 
     /** Blocking: the computer moves {@code path} to its trash. A file already gone is fine. */
     public void syncDeleteSync(String path) throws Exception {
+        syncDeleteSync(path, null);
+    }
+
+    /** As above, only while the computer's copy is still {expect = size, mtime}. */
+    public void syncDeleteSync(String path, long[] expect) throws Exception {
         JSONObject body = new JSONObject();
         body.put("path", path);
+        if (expect != null && expect.length == 2) {
+            JSONObject e = new JSONObject();
+            e.put("size", expect[0]);
+            e.put("mtimeMs", expect[1]);
+            body.put("expect", e);
+        }
         try {
             postJson("/fs/delete", body);
         } catch (Exception e) {
+            String m0 = String.valueOf(e.getMessage());
+            if (m0.contains("changed on this computer")) throw new ChangedOnComputer(path);
             String m = String.valueOf(e.getMessage());
             if (!m.contains("not found") && !m.contains("404")) throw e;
         }
@@ -738,54 +1088,11 @@ public final class BridgeClient implements Workspace {
         });
     }
 
-    /** Which provider the Mac's Claude Code will use for the next run. */
-    public void getAgentProvider(Callback<JSONObject> cb) {
-        io.execute(() -> {
-            try {
-                JSONObject o = getJson("/improve/provider");
-                main.post(() -> cb.onSuccess(o));
-            } catch (Exception e) {
-                main.post(() -> cb.onError(e.getMessage()));
-            }
-        });
-    }
-
-    /**
-     * Switch the Mac's Claude Code provider ("claude" or "deepseek"). Applies to
-     * the next run — anything already in flight keeps the CLI it started with.
-     */
-    public void setAgentProvider(String provider, Callback<JSONObject> cb) {
-        io.execute(() -> {
-            try {
-                JSONObject body = new JSONObject();
-                body.put("provider", provider != null ? provider : "");
-                JSONObject o = postJson("/improve/provider", body);
-                main.post(() -> cb.onSuccess(o));
-            } catch (Exception e) {
-                main.post(() -> cb.onError(e.getMessage()));
-            }
-        });
-    }
-
     /** Provider, chosen model, and the models the bridge offers for chat runs. */
     public void getAgentSettings(Callback<JSONObject> cb) {
         io.execute(() -> {
             try {
                 JSONObject o = getJson("/agent/settings");
-                main.post(() -> cb.onSuccess(o));
-            } catch (Exception e) {
-                main.post(() -> cb.onError(e.getMessage()));
-            }
-        });
-    }
-
-    /** Pick the model ("haiku", "sonnet", "opus") for the bridge's next runs. */
-    public void setAgentModel(String model, Callback<JSONObject> cb) {
-        io.execute(() -> {
-            try {
-                JSONObject body = new JSONObject();
-                body.put("model", model != null ? model : "");
-                JSONObject o = postJson("/agent/model", body);
                 main.post(() -> cb.onSuccess(o));
             } catch (Exception e) {
                 main.post(() -> cb.onError(e.getMessage()));
@@ -815,7 +1122,7 @@ public final class BridgeClient implements Workspace {
             try {
                 JSONObject body = new JSONObject();
                 body.put("chatId", chatId == null ? "default" : chatId);
-                streamNdjson("/chat/follow", body, listener, 900_000);
+                streamNdjson("/chat/follow", body, listener, CHAT_READ_TIMEOUT_MS);
             } catch (Exception e) {
                 String msg = e.getMessage() != null ? e.getMessage() : String.valueOf(e);
                 main.post(() -> listener.onError(msg));
@@ -858,19 +1165,87 @@ public final class BridgeClient implements Workspace {
             String history,
             String project,
             ChatStreamListener listener) {
+        chatStream(chatId, message, openFile, images, documents, history, project, null, listener);
+    }
+
+    /**
+     * {@code turnId} names the turn: sent again with the same id (the link dropped), the
+     * computer follows the run it already has instead of starting another.
+     */
+    public void chatStream(
+            String chatId,
+            String message,
+            String openFile,
+            JSONArray images,
+            JSONArray documents,
+            String history,
+            String project,
+            String turnId,
+            ChatStreamListener listener) {
+        chatStream(chatId, message, openFile, images, documents, history, project, turnId, null, null, listener);
+    }
+
+    /** {@code model}/{@code effort}: who answers this chat (the computer picks the provider). */
+    public void chatStream(
+            String chatId,
+            String message,
+            String openFile,
+            JSONArray images,
+            JSONArray documents,
+            String history,
+            String project,
+            String turnId,
+            String model,
+            String effort,
+            ChatStreamListener listener) {
+        chatStream(chatId, message, openFile, images, documents, history, project, turnId, model, effort, null, listener);
+    }
+
+    /**
+     * {@code edit}: this message replaces one sent earlier — {@code {text, after}}, the old
+     * message's text and how many messages came after it. The computer takes the agent's
+     * conversation back to just before it.
+     */
+    public void chatStream(
+            String chatId,
+            String message,
+            String openFile,
+            JSONArray images,
+            JSONArray documents,
+            String history,
+            String project,
+            String turnId,
+            String model,
+            String effort,
+            JSONObject edit,
+            ChatStreamListener listener) {
+        // Taken now: the next message may be sent with another style before this one is built.
+        final boolean shortReply = shortAnswers;
+        final boolean spokenReply = spoken;
+        final JSONObject professorNow = professor;
+        professor = null;
         io.execute(() -> {
             try {
                 JSONObject body = new JSONObject();
                 body.put("message", message != null ? message : "");
                 if (chatId != null && !chatId.isEmpty()) body.put("chatId", chatId);
+                if (turnId != null && !turnId.isEmpty()) body.put("turnId", turnId);
                 if (openFile != null) body.put("openFile", openFile);
                 body.put("images", images != null ? images : new JSONArray());
                 body.put("documents", documents != null ? documents : new JSONArray());
                 if (history != null && !history.isEmpty()) body.put("history", history);
                 if (project != null && !project.isEmpty()) body.put("project", project);
+                if (model != null && !model.isEmpty()) body.put("model", model);
+                if (effort != null && !effort.isEmpty()) body.put("effort", effort);
+                if (edit != null) body.put("edit", edit);
                 // Learning Mode is global: every message says whether it is on.
                 body.put("learningMode", learningMode);
                 body.put("allowPageView", allowPageView);
+                // Short answers (ShortAnswers); "spoken": voice mode will read the reply aloud.
+                if (shortReply) body.put("short", true);
+                if (spokenReply) body.put("spoken", true);
+                // Professor mode: the board, what was drawn, what the user did (ProfessorMode).
+                if (professorNow != null) body.put("professor", professorNow);
                 StudyLog log = studyLog;
                 if (log != null) body.put("studyWeek", log.weekReport(project));
                 streamNdjson("/chat/stream", body, listener);
@@ -892,6 +1267,22 @@ public final class BridgeClient implements Workspace {
     /** Settings → AI: whether the agent may look at the user's pages; sent with every message. */
     private volatile boolean allowPageView = true;
 
+    /** Short answers and voice mode for the next {@link #chatStream} (set just before it). */
+    private volatile boolean shortAnswers;
+    private volatile boolean spoken;
+
+    public void setReplyStyle(boolean shortAnswers, boolean spoken) {
+        this.shortAnswers = shortAnswers;
+        this.spoken = spoken;
+    }
+
+    /** Professor mode: what goes with the next {@link #chatStream} (set just before it), or null. */
+    private volatile JSONObject professor;
+
+    public void setProfessor(JSONObject payload) {
+        this.professor = payload;
+    }
+
     public void setAllowPageView(boolean on) {
         allowPageView = on;
     }
@@ -910,6 +1301,35 @@ public final class BridgeClient implements Workspace {
                 if (cb != null) main.post(() -> cb.onSuccess(o));
             } catch (Exception e) {
                 if (cb != null) main.post(() -> cb.onError(e.getMessage()));
+            }
+        });
+    }
+
+    /** The computer's dictation words: {terms: [{term, heard: [...]}], max}. */
+    public void dictationTerms(Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject o = getJson("/dictation/terms");
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                main.post(() -> cb.onError(e.getMessage()));
+            }
+        });
+    }
+
+    /**
+     * Replaces the dictation words. Each entry is {term, heard} or a line the computer parses,
+     * "Quick Sort = quick sword, quick short". Answers the list as saved.
+     */
+    public void saveDictationTerms(org.json.JSONArray terms, Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("terms", terms);
+                JSONObject o = postJson("/dictation/terms", body);
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                main.post(() -> cb.onError(e.getMessage()));
             }
         });
     }
@@ -994,6 +1414,82 @@ public final class BridgeClient implements Workspace {
         });
     }
 
+    /** Delete one learning goal, or (empty goalId) all goals of a document. */
+    public void deleteLearningGoals(String project, String document, String goalId, Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("project", project != null ? project : "");
+                body.put("document", document);
+                body.put("goalId", goalId != null ? goalId : "");
+                JSONObject o = postJson("/learning/goals/delete", body);
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                main.post(() -> cb.onError(e.getMessage()));
+            }
+        });
+    }
+
+    /**
+     * Give the computer an Aqueduct (TU Wien AI gateway) API key; it checks the key with
+     * Aqueduct before keeping it. {@code key == null} removes the saved key. Answers with
+     * the new /agent/settings.
+     */
+    public void setAqueductKey(String key, Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                if (key != null) body.put("key", key);
+                JSONObject o = postJson(key != null ? "/agent/aqueduct-key" : "/agent/aqueduct-key/remove", body);
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                main.post(() -> cb.onError(e.getMessage()));
+            }
+        });
+    }
+
+    /**
+     * Claude login of the computer's Claude Code ({@code host/src/claudeLogin.mjs}):
+     * {@code status} answers {loggedIn, email, subscriptionType, …} (403: not this device's to
+     * change), {@code start} the address to sign in at and its id.
+     */
+    public void claudeLoginStatus(Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject o = getJson("/agent/claude-login");
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                main.post(() -> cb.onError(e.getMessage()));
+            }
+        });
+    }
+
+    public void claudeLoginStart(Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject o = postJson("/agent/claude-login/start", new JSONObject());
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                main.post(() -> cb.onError(e.getMessage()));
+            }
+        });
+    }
+
+    /** Hands the address claude.ai sent the in-app browser to back to the computer, which signs in with it. */
+    public void claudeLoginFinish(String id, String callbackUrl, Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("id", id);
+                body.put("callback", callbackUrl);
+                JSONObject o = postJson("/agent/claude-login/finish", body);
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                main.post(() -> cb.onError(e.getMessage()));
+            }
+        });
+    }
+
     /** Forget what the tutor recorded in one project; the others keep theirs. */
     public void resetLearning(String project, Callback<JSONObject> cb) {
         io.execute(() -> {
@@ -1033,8 +1529,27 @@ public final class BridgeClient implements Workspace {
 
     private void streamNdjson(String path, JSONObject body, ChatStreamListener listener)
             throws Exception {
-        // No idle gap limit: long Shell/simulations emit only heartbeats from the bridge.
-        streamNdjson(path, body, listener, 0);
+        streamNdjson(path, body, listener, CHAT_READ_TIMEOUT_MS);
+    }
+
+    /** The host pings a chat stream every 15s; four missed in a row is a dead link. */
+    private static final int CHAT_READ_TIMEOUT_MS = 60_000;
+    /** The host's /events heartbeat is 20s. */
+    private static final int EVENTS_READ_TIMEOUT_MS = 65_000;
+
+    /** The one stream following each chat; a new one closes the one before. */
+    private final java.util.concurrent.ConcurrentHashMap<String, HttpURLConnection> chatConns =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Closes the chat's stream, if any (its listener gets onConnectionLost). */
+    public void dropChatStream(String chatId) {
+        HttpURLConnection old = chatId != null ? chatConns.remove(chatId) : null;
+        if (old != null) {
+            try {
+                old.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void streamNdjson(
@@ -1042,8 +1557,16 @@ public final class BridgeClient implements Workspace {
             throws Exception {
         HttpURLConnection c = null;
         boolean finished = false;
+        final String chatKey = body.optString("chatId", "default");
         try {
             c = open(baseUrl + path);
+            HttpURLConnection prev = chatConns.put(chatKey, c);
+            if (prev != null && prev != c) {
+                try {
+                    prev.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
             c.setConnectTimeout(10000);
             // Gap *between* NDJSON events, not total run length — the bridge emits status
             // events throughout, so a longer silence means the link is dead.
@@ -1067,6 +1590,14 @@ public final class BridgeClient implements Workspace {
                 throw new Exception("HTTP " + code + " empty body");
             }
 
+            // A proxy in front of the computer (nginx over a tunnel) answers 502/503/504 when
+            // the computer is out of reach: that is the link, not a refusal. Whether the
+            // computer got the message is asked afterwards.
+            if (code == 502 || code == 503 || code == 504) {
+                String ct = c.getContentType() != null ? c.getContentType() : "";
+                if (!ct.contains("json")) throw new java.io.IOException("HTTP " + code + " from the way to the computer");
+            }
+
             // Non-NDJSON error bodies (e.g. plain JSON errors).
             String contentType = c.getContentType() != null ? c.getContentType() : "";
             if (code >= 400 && !contentType.contains("ndjson")) {
@@ -1088,6 +1619,7 @@ public final class BridgeClient implements Workspace {
                 String line;
                 String lastText = "";
                 String lastStatus = "";
+                boolean announced = false;
                 // Coalesce deltas: only the latest text is posted to the main thread
                 // so a busy UI never drops the tail by processing a stale queue.
                 final String[] pendingDelta = {null};
@@ -1108,19 +1640,23 @@ public final class BridgeClient implements Workspace {
                         continue;
                     }
                     String type = o.optString("type", "");
+                    if (!announced && code < 400 && "/chat/stream".equals(path)) {
+                        // The computer took the message: it is answered even if the app closes now.
+                        announced = true;
+                        if (!"done".equals(type) && !"error".equals(type)) BackgroundWork.messageSent(baseUrl, token, chatKey);
+                    }
                     if ("snapshot".equals(type)) {
                         // Sent first on a reattach: the session's state so far.
-                        String text = o.optString("text", "");
-                        if (!text.isEmpty()) {
-                            lastText = text;
-                            final String t = text;
-                            main.post(() -> listener.onDelta(t));
-                        }
-                        String msg = o.optString("statusMessage", "");
-                        if (!msg.isEmpty() && !msg.equals(lastStatus)) {
-                            lastStatus = msg;
-                            main.post(() -> listener.onStatus(msg));
-                        }
+                        final String text = o.optString("text", "");
+                        if (!text.isEmpty()) lastText = text;
+                        final String msg = o.optString("statusMessage", "");
+                        if (!msg.isEmpty()) lastStatus = msg;
+                        final JSONObject snap = o;
+                        main.post(() -> {
+                            if (listener.onSnapshot(snap)) return;
+                            if (!text.isEmpty()) listener.onDelta(text);
+                            if (!msg.isEmpty()) listener.onStatus(msg);
+                        });
                     } else if ("status".equals(type)) {
                         String msg = o.optString("message", "");
                         if (!msg.isEmpty() && !msg.equals(lastStatus)) {
@@ -1134,7 +1670,8 @@ public final class BridgeClient implements Workspace {
                         final String message = o.optString("message", name);
                         String statusMsg = o.optString("message", "");
                         if (!statusMsg.isEmpty()) lastStatus = statusMsg;
-                        main.post(() -> listener.onTool(name, detail, status, message));
+                        final JSONObject say = o.optJSONObject("say");
+                        main.post(() -> listener.onTool(name, detail, status, message, say));
                     } else if ("delta".equals(type)) {
                         String text = o.optString("text", "");
                         lastText = text;
@@ -1156,13 +1693,18 @@ public final class BridgeClient implements Workspace {
                         String err = o.has("error") && !o.isNull("error")
                                 ? o.optString("error", null)
                                 : null;
-                        ChatResult r = new ChatResult(status, text, err);
+                        ChatResult r = new ChatResult(status, text, err, o.optBoolean("gated", false));
                         finished = true;
                         main.post(() -> listener.onDone(r));
                     } else if ("error".equals(type)) {
                         String err = o.optString("error", "chat error");
                         finished = true;
                         main.post(() -> listener.onError(err));
+                    } else if ("extension".equals(type)) {
+                        // The agent runs an extension action here: it comes down the chat too,
+                        // for when the push channel is closed (the Quick chat). Runs once.
+                        final JSONObject call = o;
+                        main.post(() -> ExtensionCalls.handle(call, BridgeClient.this));
                     }
                 }
             }
@@ -1171,15 +1713,20 @@ public final class BridgeClient implements Workspace {
                 if (code >= 400) {
                     throw new Exception("HTTP " + code);
                 }
-                main.post(() -> listener.onError("chat stream ended without a result"));
+                main.post(() -> listener.onConnectionLost("chat stream ended without a result"));
             }
         } catch (Exception e) {
             if (!finished) {
                 String msg = e.getMessage() != null ? e.getMessage() : String.valueOf(e);
-                main.post(() -> listener.onError(msg));
+                // An IOException is the link; anything else is the computer saying no.
+                if (e instanceof java.io.IOException) main.post(() -> listener.onConnectionLost(msg));
+                else main.post(() -> listener.onError(msg));
             }
         } finally {
-            if (c != null) c.disconnect();
+            if (c != null) {
+                chatConns.remove(chatKey, c);
+                c.disconnect();
+            }
         }
     }
 
@@ -1244,21 +1791,133 @@ public final class BridgeClient implements Workspace {
 
     /** Blocking read for PDF editor thread. */
     public byte[] readFileBytesSync(String relPath) throws Exception {
-        HttpURLConnection c = open(baseUrl + "/file/binary?path=" + urlEncode(relPath));
+        return readVerifiedSync("/file/binary?path=" + urlEncode(relPath), relPath);
+    }
+
+    /**
+     * Blocking: the computer's copy of {@code relPath} with the size and time sync compares
+     * ({@code expect} of {@link #syncPushSync}), read from the ETag; {@code data} is null when
+     * the computer has no such file.
+     */
+    /**
+     * The file as sync saw it listed ({@code size}, {@code mtimeMs}); {@link ChangedOnComputer} when
+     * it was replaced since. Taken anyway, new content got the old time, and with one size by
+     * chance the two copies differed for good while both sides said "Up to date".
+     */
+    byte[] readListedSync(String relPath, long size, long mtimeMs) throws Exception {
+        String[] etag = new String[1];
+        byte[] data = readVerifiedSync("/file/binary?path=" + urlEncode(relPath), relPath, etag);
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:W/)?\"?(\\d+)-(\\d+)\"?")
+                .matcher(etag[0] != null ? etag[0].trim() : "");
+        // Without a tag (a proxy took it off) only the size can tell.
+        if (data.length != size || (m.matches() && Long.parseLong(m.group(2)) != mtimeMs)) throw new ChangedOnComputer(relPath);
+        return data;
+    }
+
+    public DumpMode.Copy readStampedSync(String relPath) throws Exception {
+        String[] etag = new String[1];
+        byte[] data;
+        try {
+            data = readVerifiedSync("/file/binary?path=" + urlEncode(relPath), relPath, etag);
+        } catch (Exception e) {
+            if ("HTTP 404".equals(e.getMessage())) return new DumpMode.Copy(null, -1L, -1L);
+            throw e;
+        }
+        java.util.regex.Matcher m = etag[0] != null
+                ? java.util.regex.Pattern.compile("(?:W/)?\"?(\\d+)-(\\d+)\"?").matcher(etag[0].trim()) : null;
+        if (m == null || !m.matches() || Long.parseLong(m.group(1)) != data.length) {
+            throw new java.io.IOException("no usable ETag for " + relPath);
+        }
+        return new DumpMode.Copy(data, data.length, Long.parseLong(m.group(2)));
+    }
+
+    /** GET of a file's bytes, checked against the size and checksum the computer sends. */
+    private byte[] readVerifiedSync(String route, String relPath) throws Exception {
+        return readVerifiedSync(route, relPath, null);
+    }
+
+    /** As above; {@code etagOut[0]} gets the answer's ETag. */
+    private byte[] readVerifiedSync(String route, String relPath, String[] etagOut) throws Exception {
+        HttpURLConnection c = open(baseUrl + route);
         c.setConnectTimeout(12000);
         c.setReadTimeout(120000);
         c.setRequestMethod("GET");
         int code = c.getResponseCode();
         InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
         if (stream == null) throw new Exception("HTTP " + code);
+        String wantSize = code < 400 ? c.getHeaderField("X-Inkside-Size") : null;
+        String wantSha = code < 400 ? c.getHeaderField("X-Inkside-Sha256") : null;
+        if (etagOut != null) etagOut[0] = code < 400 ? c.getHeaderField("ETag") : null;
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[16384];
         int n;
-        while ((n = stream.read(buf)) >= 0) bos.write(buf, 0, n);
-        stream.close();
-        c.disconnect();
+        try {
+            while ((n = stream.read(buf)) >= 0) bos.write(buf, 0, n);
+        } finally {
+            stream.close();
+            c.disconnect();
+        }
         if (code >= 400) throw new Exception("HTTP " + code);
-        return bos.toByteArray();
+        byte[] out = bos.toByteArray();
+        // A copy cut short or garbled on the way is never handed on: sync would write it.
+        if (wantSize != null && !wantSize.trim().equals(String.valueOf(out.length))) {
+            throw new java.io.IOException(relPath + " arrived incomplete (" + out.length + " of " + wantSize.trim() + " bytes)");
+        }
+        if (wantSha != null && !wantSha.isEmpty()) {
+            String got = sha256Hex(out);
+            if (got != null && !got.equalsIgnoreCase(wantSha.trim())) {
+                throw new java.io.IOException(relPath + " arrived damaged");
+            }
+        }
+        return out;
+    }
+
+    /**
+     * What changed in a document's ink since {@code base}, the copy this device has: the computer
+     * sends that when {@code base} is the copy its last upload replaced (another device wrote in
+     * the document; see the host's /file/patch). A long document came down whole, 10-20 MB, after
+     * every minute of writing on the other device.
+     *
+     * @return the new copy, checked against its size and checksum; null when there is no such
+     *     patch (read the file whole then)
+     */
+    public byte[] syncPullPatchSync(String path, byte[] base) throws Exception {
+        String baseSha = sha256Hex(base);
+        if (baseSha == null) return null;
+        HttpURLConnection c = open(baseUrl + "/file/patch?path=" + urlEncode(path) + "&baseSha256=" + baseSha);
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(120000);
+        c.setRequestMethod("GET");
+        if (c.getResponseCode() != 200) {
+            drainQuietly(c);
+            return null;
+        }
+        JSONObject o;
+        try (InputStream in = c.getInputStream()) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) >= 0) bos.write(buf, 0, n);
+            o = new JSONObject(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+        } finally {
+            c.disconnect();
+        }
+        int prefix = o.optInt("prefix", -1), suffix = o.optInt("suffix", -1);
+        long size = o.optLong("size", -1);
+        byte[] middle = android.util.Base64.decode(o.optString("middle", ""), android.util.Base64.NO_WRAP);
+        if (prefix < 0 || suffix < 0 || prefix + suffix > base.length
+                || (long) prefix + middle.length + suffix != size) return null;
+        byte[] out = new byte[(int) size];
+        System.arraycopy(base, 0, out, 0, prefix);
+        System.arraycopy(middle, 0, out, prefix, middle.length);
+        System.arraycopy(base, base.length - suffix, out, prefix + middle.length, suffix);
+        String got = sha256Hex(out);
+        return got != null && got.equalsIgnoreCase(o.optString("sha256", "")) ? out : null;
+    }
+
+    /** Blocking: a kept copy of a document's ink from the computer's trash (Earlier versions). */
+    public byte[] readTrashInkSync(String trashName) throws Exception {
+        return readVerifiedSync("/fs/trash/ink?name=" + urlEncode(trashName), trashName);
     }
 
     public void scriptMeta(String path, Callback<JSONObject> cb) {
@@ -1291,6 +1950,22 @@ public final class BridgeClient implements Workspace {
         });
     }
 
+    /**
+     * Pictures of handwriting read as Julia and run, in order ({@link InkMagic}).
+     * Body {blocks: [{id, image}], mode: "auto", extensions}; reply {blocks: [{id, kind, code,
+     * lead, note, reading, value, inline, error, extension, action, args}]}.
+     */
+    public void evaluateInk(JSONObject body, Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject o = postJson("/magic/julia", body);
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                main.post(() -> cb.onError(e.getMessage()));
+            }
+        });
+    }
+
     private JSONObject getJson(String path) throws Exception {
         HttpURLConnection c = open(baseUrl + path);
         c.setConnectTimeout(8000);
@@ -1312,6 +1987,168 @@ public final class BridgeClient implements Workspace {
             os.write(bytes);
         }
         return readResponse(c);
+    }
+
+    /** Voice mode was switched on: the computer loads its speech model ahead of the first reply. */
+    public void warmTts() {
+        io.execute(() -> {
+            try {
+                HttpURLConnection c = open(baseUrl + "/tts/voices?warm=1");
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(15000);
+                c.getResponseCode();
+                c.disconnect();
+            } catch (Exception ignored) {
+                // only a head start; the first reply loads the model otherwise
+            }
+        });
+    }
+
+    /**
+     * Voice mode: asks the computer to read {@code text} aloud and answers the open
+     * connection, its body the speech as it is made (16-bit mono PCM, rate in the
+     * {@code X-Sample-Rate} header; 204 when there is nothing to say). Blocking: call it
+     * off the main thread; disconnecting stops the speech on the computer too.
+     * <p>
+     * {@code lang} (may be null) is the language of what was read before ("german",
+     * "english"; the {@code X-Speech-Lang} header of the piece before), for a piece of a reply
+     * too short to tell on its own.
+     */
+    public HttpURLConnection openTts(String text, String voice, String lang) throws java.io.IOException {
+        HttpURLConnection c = open(baseUrl + "/tts");
+        c.setConnectTimeout(8000);
+        // The first reply after a bridge restart also loads the model.
+        c.setReadTimeout(90000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        byte[] body;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("text", text);
+            if (voice != null && !voice.isEmpty()) o.put("voice", voice);
+            if (lang != null && !lang.isEmpty()) o.put("lang", lang);
+            body = o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        } catch (org.json.JSONException e) {
+            throw new java.io.IOException(e);
+        }
+        c.setFixedLengthStreamingMode(body.length);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(body);
+        }
+        return c;
+    }
+
+    // ---- lent microphones (LentMic, LentMicService; host src/lentMic.mjs) ----
+
+    /** Microphones the owner's other devices lend right now: [{device, name, busy}]. */
+    public void micDevices(Callback<JSONArray> cb) {
+        io.execute(() -> {
+            try {
+                HttpURLConnection c = open(baseUrl + "/mic/devices");
+                c.setConnectTimeout(6000);
+                c.setReadTimeout(8000);
+                JSONArray arr = readResponse(c).optJSONArray("devices");
+                JSONArray out = arr == null ? new JSONArray() : arr;
+                main.post(() -> cb.onSuccess(out));
+            } catch (Exception e) {
+                String msg = e.getMessage() != null ? e.getMessage() : String.valueOf(e);
+                main.post(() -> cb.onError(msg));
+            }
+        });
+    }
+
+    /** Record on {@code device}'s microphone; answers {session, name} once it records. */
+    public void micStart(String device, String myName, Callback<JSONObject> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("device", device);
+                body.put("name", myName);
+                JSONObject o = postJson("/mic/start", body);
+                main.post(() -> cb.onSuccess(o));
+            } catch (Exception e) {
+                String msg = e.getMessage() != null ? e.getMessage() : String.valueOf(e);
+                main.post(() -> cb.onError(msg));
+            }
+        });
+    }
+
+    /** End a lent-microphone recording; with {@code transcribe} answers its words. */
+    public void micStop(String session, boolean transcribe, Callback<String> cb) {
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("session", session);
+                body.put("transcribe", transcribe);
+                String text = postJson("/mic/stop", body).optString("text", "");
+                if (cb != null) main.post(() -> cb.onSuccess(text));
+            } catch (Exception e) {
+                String msg = e.getMessage() != null ? e.getMessage() : String.valueOf(e);
+                if (cb != null) main.post(() -> cb.onError(msg));
+            }
+        });
+    }
+
+    /**
+     * The lending side's stream of "mic" events (start / stop / cancel). Blocking: the
+     * caller reads it on its own thread and reconnects.
+     */
+    HttpURLConnection openMicListen(String name) throws Exception {
+        HttpURLConnection c = open(baseUrl + "/mic/listen?name=" + urlEncode(name == null ? "" : name));
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(EVENTS_READ_TIMEOUT_MS);
+        c.setRequestMethod("GET");
+        c.setRequestProperty("Accept", "text/event-stream");
+        int code = c.getResponseCode();
+        if (code >= 400) {
+            c.disconnect();
+            throw new Exception("HTTP " + code);
+        }
+        return c;
+    }
+
+    /** Lending side (blocking): it records for {@code session}, or could not. */
+    void micAckSync(String session, boolean ok, String error) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("session", session);
+        body.put("ok", ok);
+        if (error != null) body.put("error", error);
+        postJson("/mic/ack", body);
+    }
+
+    /** Lending side (blocking): loudness 0..1. */
+    void micLevelSync(String session, float level) throws Exception {
+        HttpURLConnection c = open(baseUrl + "/mic/level");
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(4000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        JSONObject body = new JSONObject();
+        body.put("session", session);
+        body.put("level", Math.round(level * 100) / 100.0);
+        byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(bytes);
+        }
+        c.getResponseCode();
+        c.disconnect();
+    }
+
+    /** Lending side (blocking): the recording, after "stop". */
+    void micAudioSync(String session, byte[] audio, String mimeType) throws Exception {
+        HttpURLConnection c = open(baseUrl + "/mic/audio?session=" + urlEncode(session));
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(150000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", mimeType);
+        c.setFixedLengthStreamingMode(audio.length);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(audio);
+        }
+        readResponse(c);
     }
 
     /** Send a recording to the Mac's local speech model; answers the transcript. */
@@ -1466,12 +2303,15 @@ public final class BridgeClient implements Workspace {
      * {@code {files:[{path, pageCount, matches:[{page, snippet, start, length, rects}]}],
      * total, truncated}}; rects are fractions of the page as shown.
      */
-    public void searchPdfs(String query, String relPathOrNull, Callback<JSONObject> cb) {
+    public void searchPdfs(String query, String relPathOrNull, String folderOrNull, Callback<JSONObject> cb) {
         io.execute(() -> {
             try {
                 String q = "/pdf/search?q=" + urlEncode(query);
                 if (relPathOrNull != null && !relPathOrNull.isEmpty()) {
                     q += "&path=" + urlEncode(relPathOrNull);
+                }
+                if (folderOrNull != null && !folderOrNull.isEmpty()) {
+                    q += "&under=" + urlEncode(folderOrNull);
                 }
                 JSONObject o = getJson(q);
                 main.post(() -> cb.onSuccess(o));

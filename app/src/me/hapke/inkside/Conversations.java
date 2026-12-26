@@ -21,6 +21,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.webkit.WebView;
@@ -28,6 +29,7 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -52,6 +54,69 @@ final class Conversations {
     private final java.util.HashMap<String, Long> chatStreamLastBumpMs = new java.util.HashMap<>();
 
     private final Runnable chatBusyWatchdog = this::onChatBusyWatchdogTick;
+
+    /** What was sent in a turn that failed, so it can be sent again as it was. */
+    private static final class FailedSend {
+        final String msg;
+        final String openPath;
+        final JSONArray images;
+        final JSONArray documents;
+        /** Sent again because the computer never got it (the link was down). */
+        int resends;
+        /**
+         * Names this turn to the computer, the same on every resend of it: a resend the
+         * computer already has is followed instead of run twice, and a turn is told apart
+         * from an earlier one with the same words ("continue").
+         */
+        String turnId = java.util.UUID.randomUUID().toString();
+
+        FailedSend(String msg, String openPath, JSONArray images, JSONArray documents) {
+            this.msg = msg;
+            this.openPath = openPath;
+            this.images = images;
+            this.documents = documents;
+        }
+    }
+
+    /** The last failed send per chat; kept in memory only (attachments can be large). */
+    private final java.util.HashMap<String, FailedSend> failedSends = new java.util.HashMap<>();
+
+    /**
+     * The message each streaming chat sent, until its turn ends: when the link drops, it tells
+     * whether the computer got it (follow its run) or not (send it again once it can).
+     */
+    private final java.util.HashMap<String, FailedSend> inFlight = new java.util.HashMap<>();
+
+    /** A sent message being edited in the composer; null when none. */
+    private static final class EditingMessage {
+        final String chatId;
+        /** How many of the user's messages come after it. */
+        final int after;
+        /** Its text as sent (without attachment lines): how the computer finds the turn. */
+        final String originalText;
+
+        EditingMessage(String chatId, int after, String originalText) {
+            this.chatId = chatId;
+            this.after = after;
+            this.originalText = originalText;
+        }
+    }
+
+    private EditingMessage editing;
+
+    /**
+     * Per chat, the edit its last send carried ({text, after}) until that turn is answered:
+     * a retry or resend of it carries it again, so the agent forgets the old version even
+     * when the first attempt never reached the computer. The computer finds the old turn by
+     * its text, so asking again once it is gone changes nothing.
+     */
+    private final java.util.HashMap<String, JSONObject> pendingEdits = new java.util.HashMap<>();
+
+    /** Chats whose turn waits for the computer to be reachable again (see {@link #recheckSession}). */
+    private final java.util.HashSet<String> waitingForHost = new java.util.HashSet<>();
+
+    /** How often a message the computer never got is sent again by itself. */
+    private static final int MAX_RESENDS = 3;
 
     Conversations(MainActivity act) {
         this.act = act;
@@ -82,6 +147,9 @@ final class Conversations {
         }
     }
 
+    /** How long a message waits for the sync before it goes (see MainActivity#syncThen). */
+    private static final long CHAT_SYNC_WAIT_MS = 6_000L;
+
     /** Retained transcript per chat; see {@link #trimChatLog}. */
     private static final int MAX_CHAT_LOG_CHARS = 250_000;
 
@@ -97,27 +165,95 @@ final class Conversations {
      * Chat files another device wrote (names under chats/, from sync): new chats are added, a
      * known one takes the newer version, a deleted one goes. A chat streaming here is left alone.
      */
+    /** Chat files sync brought while their chat was answering: taken in once the turn ends. */
+    private final java.util.LinkedHashSet<String> pendingChatAdopt = new java.util.LinkedHashSet<>();
+
+    /**
+     * Takes in chat files sync brought (or removed). Nothing either device wrote is lost: a
+     * copy that continues the chat here replaces it; one this chat here continues is left
+     * for this one to go out over; a copy that went another way (both devices went on with
+     * the chat) stays as a chat of its own beside it. A copy that is the beginning of this
+     * one but newer was cut back on purpose on the other device (cleared), and is taken.
+     */
     void adoptChatFiles(java.util.List<String> pulled, java.util.List<String> deleted) {
         boolean changed = false;
         for (String name : pulled) {
             try {
                 java.io.File f = new java.io.File(act.chatsDir, name);
+                if (!f.isFile()) continue;
                 JSONObject o = new JSONObject(new String(LocalWorkspace.readAll(f), java.nio.charset.StandardCharsets.UTF_8));
                 String id = o.optString("id", "");
-                if (id.isEmpty() || streamingChatIds.contains(id)) continue;
+                if (id.isEmpty()) continue;
+                if (streamingChatIds.contains(id)) {
+                    pendingChatAdopt.add(name);
+                    continue;
+                }
+                pendingChatAdopt.remove(name);
                 ChatSession c = findChat(id);
                 long updated = o.optLong("updatedAt", 0);
+                String theirs = o.optString("log", "");
                 if (c == null) {
                     c = new ChatSession(id, o.optString("title", "Chat"));
                     act.chats.add(c);
-                } else if (updated <= c.updatedAt) {
-                    continue;
+                } else {
+                    String mine = c.log.toString();
+                    boolean take;
+                    ChatSync.Outcome what = ChatSync.decide(mine, c.updatedAt, theirs, updated,
+                            ChatSync.sameMeta(c, o.optString("title", c.title), o.optString("projectPath", ""),
+                                    o.optBoolean("pinned", false), o.has("model") ? o.optString("model", null) : null,
+                                    o.has("effort") ? o.optString("effort", null) : null));
+                    if (what == ChatSync.Outcome.SAME) {
+                        act.persistence.chatAdopted(c);
+                        continue;
+                    } else if (what == ChatSync.Outcome.TAKE) {
+                        take = true;
+                    } else if (theirs.equals(mine)) {
+                        take = false;
+                    } else if (mine.startsWith(theirs)) {
+                        // This one went on from where the other stopped: it stays (taking the other
+                        // would drop what was added here), with a title the other gave it since.
+                        if (updated > c.updatedAt) {
+                            c.title = o.optString("title", c.title);
+                            c.pinned = o.optBoolean("pinned", c.pinned);
+                        }
+                        take = false;
+                    } else if (what == ChatSync.Outcome.KEEP) {
+                        // Both went on, each its own way: one of the two keeps the chat and the other
+                        // becomes a chat of its own, on the device it came from. Both devices pick the
+                        // same one (see keepsChat), so it settles at once. Each used to keep its own,
+                        // as the newer, and copy the other's beside it: the two sent the chat back and
+                        // forth without end, with one more copy each time.
+                        take = false;
+                    } else {
+                        // The other one keeps the chat; this device's own goes on as a chat of its own.
+                        // Sync has written it to its file already when that is what was on disk
+                        // (RemoteSync#splitChat); the name is the same then.
+                        ChatSession own = new ChatSession(RemoteSync.splitChatId(c.id, mine), c.title + " (this device)");
+                        own.log.append(mine);
+                        own.updatedAt = c.updatedAt;
+                        own.projectPath = c.projectPath;
+                        own.pinned = c.pinned;
+                        own.model = c.model;
+                        own.effort = c.effort;
+                        if (findChat(own.id) == null) act.chats.add(own);
+                        take = true;
+                    }
+                    if (!take) {
+                        // What is on disk now is known; this chat's own version goes out next.
+                        act.persistence.chatDiskSeen(id);
+                        if (!theirs.equals(mine)) c.updatedAt = Math.max(c.updatedAt, updated) + 1;
+                        changed = true;
+                        continue;
+                    }
                 }
                 c.title = o.optString("title", c.title);
                 c.log.setLength(0);
-                c.log.append(o.optString("log", ""));
+                c.log.append(theirs);
                 c.updatedAt = updated > 0 ? updated : c.updatedAt;
                 c.projectPath = o.optString("projectPath", "");
+                c.pinned = o.optBoolean("pinned", false);
+                c.model = o.has("model") ? o.optString("model", null) : null;
+                c.effort = o.has("effort") ? o.optString("effort", null) : null;
                 act.persistence.chatAdopted(c);
                 changed = true;
                 if (id.equals(act.activeChatId)) loadChatIntoUi(c);
@@ -137,6 +273,41 @@ final class Conversations {
             refreshChatTabs();
             act.persistence.scheduleSave();
         }
+    }
+
+    /**
+     * Chat files no chat here comes from: sync brought them just before the app was closed, and
+     * the chats were never saved with them, so they were never shown (sync had them as done). Taken
+     * in now, the way a pull takes them. Empty ones are left out: every device keeps an empty chat
+     * per project, and taking in the others' only added clutter.
+     */
+    void adoptOrphanChatFiles() {
+        java.io.File[] files = act.chatsDir != null ? act.chatsDir.listFiles((d, n) -> n.endsWith(".json")) : null;
+        if (files == null) return;
+        java.util.List<String> orphans = new java.util.ArrayList<>();
+        for (java.io.File f : files) {
+            String id = f.getName().substring(0, f.getName().length() - 5);
+            if (findChat(id) != null) continue;
+            try {
+                JSONObject o = new JSONObject(new String(LocalWorkspace.readAll(f), java.nio.charset.StandardCharsets.UTF_8));
+                if (!o.optString("log", "").isEmpty() && id.equals(o.optString("id", ""))) orphans.add(f.getName());
+            } catch (Exception ignored) {
+                // Unreadable: left for sync to bring again.
+            }
+        }
+        if (orphans.isEmpty()) return;
+        android.util.Log.i(MainActivity.TAG, "taking in " + orphans.size() + " chats that were synced but never shown");
+        adoptChatFiles(orphans, java.util.Collections.emptyList());
+    }
+
+    /**
+     * Two versions of one chat that each went on their own way: whether {@code mine} is the one
+     * that keeps it. The same answer on both devices whatever their clocks: the longer one, and
+     * between two of one length, the one that sorts last.
+     */
+    static boolean keepsChat(String mine, String theirs) {
+        if (mine.length() != theirs.length()) return mine.length() > theirs.length();
+        return mine.compareTo(theirs) > 0;
     }
 
     ChatSession findChat(String id) {
@@ -176,10 +347,14 @@ final class Conversations {
     void syncActiveFromUi() {
         ChatSession cur = activeChat();
         if (cur == null) return;
-        cur.log.setLength(0);
-        cur.log.append(act.chatPlain);
+        // A save is not an edit: only a changed conversation counts as newer (and is sent again).
+        boolean changed = !cur.log.toString().contentEquals(act.chatPlain);
+        if (changed) {
+            cur.log.setLength(0);
+            cur.log.append(act.chatPlain);
+        }
         if (act.chatInput != null) cur.draft = act.chatInput.getText().toString();
-        cur.updatedAt = System.currentTimeMillis();
+        if (changed) cur.updatedAt = System.currentTimeMillis();
     }
 
     private void loadChatIntoUi(ChatSession c) {
@@ -192,6 +367,7 @@ final class Conversations {
             act.chatInput.setHint(act.chatIdleHint());
         }
         evalChatJs("setAll(" + JSONObject.quote(act.chatPlain.toString()) + ")");
+        syncRetryButton();
         if (act.miniChat != null) act.miniChat.setTitle(c.title);
         refreshChatTabs();
         syncAgentActivity();
@@ -224,7 +400,7 @@ final class Conversations {
         if (chatBelongsToActiveProject(active) && isEmptyChat(active)) keep = active;
         java.util.List<ChatSession> extra = new java.util.ArrayList<>();
         for (ChatSession c : act.chats) {
-            if (!chatBelongsToActiveProject(c) || !isEmptyChat(c)) continue;
+            if (!chatBelongsToActiveProject(c) || !isEmptyChat(c) || c.pinned) continue;
             if (c.draft != null && !c.draft.trim().isEmpty()) continue;
             if (keep == null) keep = c;
             else if (c != keep) extra.add(c);
@@ -262,6 +438,26 @@ final class Conversations {
         if (isChatStreaming(id)) {
             stopChatForId(id);
         }
+        // The assistant's chat is no project's: deleting it starts the conversation over
+        // (the next call of the assistant makes a fresh one) and leaves the project's chats alone.
+        ChatSession global = findChat(id);
+        if (isGlobal(global)) {
+            boolean wasActive = id.equals(act.activeChatId);
+            act.chats.remove(global);
+            act.bridge.resetAgent(id, new BridgeClient.Callback<Boolean>() {
+                @Override public void onSuccess(Boolean v) { /* ok */ }
+                @Override public void onError(String e) { /* ignore */ }
+            });
+            if (wasActive) {
+                act.activeChatId = null;
+                ensureDefaultChat();
+                loadChatIntoUi(findChat(act.activeChatId));
+            } else {
+                refreshChatTabs();
+            }
+            act.persistence.scheduleSave();
+            return;
+        }
         // Count this project's chats; always keep at least one.
         int workspaceCount = 0;
         String activeProj = act.activeProjectPath != null ? act.activeProjectPath : "";
@@ -286,6 +482,7 @@ final class Conversations {
             only.log.setLength(0);
             only.draft = "";
             only.title = "Chat";
+            only.pinned = false;
             only.updatedAt = System.currentTimeMillis();
             // Drop the agent session so the cleared UI starts a new conversation.
             act.bridge.resetAgent(only.id, new BridgeClient.Callback<Boolean>() {
@@ -319,85 +516,325 @@ final class Conversations {
         act.persistence.scheduleSave();
     }
 
+    /** Counts as a change to the chat, so the pin goes to the other devices with it. */
+    private void toggleChatPinned(ChatSession c) {
+        c.pinned = !c.pinned;
+        // Newer than the copies elsewhere, but it keeps its place by time.
+        c.updatedAt++;
+        refreshChatTabs();
+        act.persistence.scheduleSave();
+    }
+
     private void maybeUpdateChatTitle(String userMessage) {
         ChatSession cur = activeChat();
         if (cur == null) return;
         if (!"Chat".equals(cur.title) && !"New chat".equals(cur.title)) return;
         String t = userMessage == null ? "" : userMessage.trim().replace('\n', ' ');
         if (t.isEmpty()) return;
-        if (t.length() > 28) t = t.substring(0, 27) + "…";
+        t = t.replaceAll("\\s+", " ");
+        if (t.length() > 28) {
+            // Cut between words where one ends near the limit, not through a word.
+            String head = t.substring(0, 27);
+            int space = head.lastIndexOf(' ');
+            t = (space >= 14 ? head.substring(0, space) : head).trim() + "…";
+        }
         cur.title = t;
         refreshChatTabs();
+    }
+
+    /** What the chats drawer's search field holds; empty lists every chat. */
+    private String chatSearchQuery = "";
+    private Pattern chatSearchPattern;
+
+    void setChatSearch(String query) {
+        String q = query == null ? "" : query.trim().replaceAll("\\s+", " ");
+        if (q.equals(chatSearchQuery)) return;
+        chatSearchQuery = q;
+        chatSearchPattern = q.isEmpty() ? null : Pattern.compile(
+                Pattern.quote(q).replace(" ", "\\E\\s+\\Q"),
+                Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        refreshChatTabs();
+    }
+
+    /**
+     * A line of what a chat says around the search's first hit in it, the hit marked, or
+     * null when the chat does not mention it. A title match alone gives an empty line.
+     */
+    private CharSequence chatSearchSnippet(ChatSession c) {
+        if (chatSearchPattern == null) return null;
+        boolean inTitle = c.title != null && chatSearchPattern.matcher(c.title).find();
+        Matcher m = chatSearchPattern.matcher(c.log);
+        if (!m.find()) return inTitle ? "" : null;
+        int from = Math.max(0, m.start() - 40);
+        int to = Math.min(c.log.length(), m.end() + 90);
+        // Start and end at whole words, and say so when cut.
+        while (from > 0 && from < m.start() && !Character.isWhitespace(c.log.charAt(from - 1))) from++;
+        String before = (from > 0 ? "…" : "") + c.log.substring(from, m.start());
+        String hit = c.log.substring(m.start(), m.end());
+        String after = c.log.substring(m.end(), to) + (to < c.log.length() ? "…" : "");
+        // Read as text: markdown and LaTeX markup out, every run of space one space.
+        before = before.replaceAll("[*`$#]+", "").replaceAll("\\s+", " ");
+        hit = hit.replaceAll("\\s+", " ");
+        after = after.replaceAll("[*`$#]+", "").replaceAll("\\s+", " ");
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder(before);
+        int start = sb.length();
+        sb.append(hit);
+        sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), start, sb.length(), 0);
+        sb.setSpan(new android.text.style.ForegroundColorSpan(act.M3_PRIMARY), start, sb.length(), 0);
+        sb.append(after);
+        return sb;
+    }
+
+    /** What can be done with a chat: a long press on it in the drawer, a tap on its name at the top. */
+    void showChatMenu(ChatSession session, View anchor) {
+        new M3Menu(act)
+                .add(R.drawable.ic_edit, "Rename", () -> beginRename(session))
+                .add(R.drawable.ic_pin, session.pinned ? "Unpin" : "Pin", () -> toggleChatPinned(session))
+                .addDestructive(R.drawable.ic_delete, "Delete…", () -> new M3Dialog.Builder(act)
+                        .setMessage("Delete “" + session.title + "”?")
+                        .setPositiveButton("Delete", (d, w) -> deleteChat(session.id))
+                        .setNegativeButton("Cancel", null)
+                        .show())
+                .showUnder(anchor);
+    }
+
+    /** The chat whose name is a text field in the drawer at the moment. */
+    private String renamingChatId;
+
+    /** The name is edited where it stands: in the chat's row of the drawer. */
+    private void beginRename(ChatSession session) {
+        renamingChatId = session.id;
+        act.chatView.showForRename();
+    }
+
+    /** Puts the name back as it was; false when none was being edited. */
+    boolean cancelRename() {
+        if (renamingChatId == null) return false;
+        renamingChatId = null;
+        act.hideSoftKeyboard();
+        refreshChatTabs();
+        return true;
+    }
+
+    private void finishRename(ChatSession session, String name) {
+        if (!session.id.equals(renamingChatId)) return;
+        String t = name.trim().replaceAll("\\s+", " ");
+        if (!t.isEmpty() && !t.equals(session.title)) {
+            session.title = t;
+            // Newer than the copies elsewhere, so the name goes there, but it keeps its place by time.
+            session.updatedAt++;
+            if (act.miniChat != null && session.id.equals(act.activeChatId)) act.miniChat.setTitle(t);
+            act.persistence.scheduleSave();
+        }
+        cancelRename();
+    }
+
+    private View renameField(ChatSession session) {
+        android.widget.EditText f = new android.widget.EditText(act);
+        f.setText(session.title);
+        f.setSingleLine(true);
+        f.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        f.setTextColor(act.M3_ON_SURFACE);
+        f.setBackground(null);
+        f.setPadding(0, 0, 0, 0);
+        f.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        f.setContentDescription("Chat name");
+        f.setOnEditorActionListener((v, id, ev) -> {
+            finishRename(session, f.getText().toString());
+            return true;
+        });
+        f.setOnFocusChangeListener((v, has) -> {
+            // Tapped elsewhere: what was typed counts, as anywhere a name is edited in place.
+            if (!has) f.post(() -> finishRename(session, f.getText().toString()));
+        });
+        f.post(() -> {
+            f.requestFocus();
+            f.selectAll();
+            act.showSoftKeyboard(f);
+        });
+        return f;
+    }
+
+    /** "Today", "Yesterday", "Previous 7 days", "Previous 30 days", then the month. */
+    static String ageGroup(long at, long now) {
+        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+        java.time.LocalDate day = java.time.Instant.ofEpochMilli(at).atZone(zone).toLocalDate();
+        java.time.LocalDate today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate();
+        long days = java.time.temporal.ChronoUnit.DAYS.between(day, today);
+        if (days <= 0) return "Today";
+        if (days == 1) return "Yesterday";
+        if (days <= 7) return "Previous 7 days";
+        if (days <= 30) return "Previous 30 days";
+        return day.format(java.time.format.DateTimeFormatter.ofPattern(
+                day.getYear() == today.getYear() ? "MMMM" : "MMMM yyyy", java.util.Locale.ENGLISH));
+    }
+
+    private TextView groupLabel(String text) {
+        TextView t = new TextView(act);
+        t.setText(text);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTextColor(act.M3_ON_SURFACE_VARIANT);
+        t.setPadding(act.dp(MainActivity.SPACE_XL), act.dp(MainActivity.SPACE_XL + 4),
+                act.dp(MainActivity.SPACE_XL), act.dp(MainActivity.SPACE_MD));
+        return t;
+    }
+
+    private android.graphics.drawable.Drawable rowBackground(boolean active) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(act.dp(12));
+        bg.setColor(active ? act.M3_SURFACE_CONTAINER_HIGHEST | 0xFF000000 : 0x00000000);
+        return act.withHoverRipple(bg, false);
+    }
+
+    /** The first row of the drawer, where the other chat apps have it too. */
+    private View newChatRow() {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(act.dp(44));
+        row.setPadding(act.dp(MainActivity.SPACE_XL), 0, act.dp(MainActivity.SPACE_XL), 0);
+        row.setBackground(rowBackground(false));
+        ImageView icon = new ImageView(act);
+        icon.setImageResource(R.drawable.ic_chat_add);
+        icon.setColorFilter(new PorterDuffColorFilter(act.M3_ON_SURFACE, PorterDuff.Mode.SRC_IN));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(act.dp(20), act.dp(20));
+        ilp.rightMargin = act.dp(MainActivity.SPACE_XL);
+        row.addView(icon, ilp);
+        TextView t = new TextView(act);
+        t.setText("New chat");
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTextColor(act.M3_ON_SURFACE);
+        row.addView(t);
+        row.setOnClickListener(v -> {
+            createNewChat();
+            act.chatView.hideChatTabsOverlay();
+        });
+        return row;
     }
 
     void refreshChatTabs() {
         if (act.chatTabsRow == null) return;
         act.chatTabsRow.removeAllViews();
-        act.chatView.updateChatDragHeaderTitle();
+        act.chatView.updateChatTitle();
 
-        for (int i = 0; i < act.chats.size(); i++) {
-            final ChatSession session = act.chats.get(i);
-            if (!chatBelongsToActiveProject(session)) continue;
+        // Pinned chats first, then the rest; within each group the newest is on top. The
+        // chats that belong to no project (the assistant's, quick chats) are listed wherever
+        // you are, but in their place by time, not above everything. (act.chats itself is
+        // in no useful order: new chats go in front, synced ones at the end.)
+        java.util.List<ChatSession> listed = new java.util.ArrayList<>();
+        for (ChatSession c : act.chats) {
+            if (isGlobal(c) || chatBelongsToActiveProject(c)) listed.add(c);
+        }
+        java.util.Collections.sort(listed, Conversations::listOrder);
+        java.util.Map<ChatSession, CharSequence> snippets = new java.util.HashMap<>();
+        if (chatSearchPattern != null) {
+            for (int i = listed.size() - 1; i >= 0; i--) {
+                CharSequence snip = chatSearchSnippet(listed.get(i));
+                if (snip == null) listed.remove(i);
+                else snippets.put(listed.get(i), snip);
+            }
+            if (listed.isEmpty()) {
+                TextView none = new TextView(act);
+                none.setText("No chat here mentions “" + chatSearchQuery + "”");
+                none.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                none.setTextColor(act.M3_ON_SURFACE_VARIANT);
+                none.setPadding(act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_MD),
+                        act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_MD));
+                act.chatTabsRow.addView(none, MainActivity.matchWrap());
+            }
+        }
+        if (chatSearchPattern == null) act.chatTabsRow.addView(newChatRow(), MainActivity.matchWrap());
+        String group = null;
+        for (final ChatSession session : listed) {
+            if (chatSearchPattern == null) {
+                String g = session.pinned ? "Pinned" : ageGroup(session.updatedAt, System.currentTimeMillis());
+                if (!g.equals(group)) act.chatTabsRow.addView(groupLabel(g), MainActivity.matchWrap());
+                group = g;
+            }
             boolean active = session.id.equals(act.activeChatId);
             boolean streaming = isChatStreaming(session.id);
 
             LinearLayout tab = new LinearLayout(act);
             tab.setOrientation(LinearLayout.HORIZONTAL);
             tab.setGravity(Gravity.CENTER_VERTICAL);
-            tab.setPadding(act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_MD));
+            tab.setPadding(act.dp(MainActivity.SPACE_XL), act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_XL), act.dp(MainActivity.SPACE_MD));
             tab.setMinimumHeight(act.dp(44));
             tab.setClickable(true);
             tab.setFocusable(true);
             tab.setSoundEffectsEnabled(true);
-            GradientDrawable tabBg = new GradientDrawable();
-            tabBg.setCornerRadius(act.dp(10));
-            if (streaming) {
-                tabBg.setColor(act.M3_PRIMARY_CONTAINER);
-            } else if (active) {
-                tabBg.setColor(act.M3_SURFACE_CONTAINER);
-            } else {
-                tabBg.setColor(0x00000000);
-            }
-            tab.setBackground(tabBg);
+            tab.setBackground(rowBackground(active));
 
             if (streaming) {
                 ProgressBar spin = new ProgressBar(act);
                 spin.setIndeterminate(true);
                 if (Build.VERSION.SDK_INT >= 21) {
                     spin.getIndeterminateDrawable().setColorFilter(
-                            new PorterDuffColorFilter(act.M3_ON_PRIMARY_CONTAINER, PorterDuff.Mode.SRC_IN));
+                            new PorterDuffColorFilter(act.M3_PRIMARY, PorterDuff.Mode.SRC_IN));
                 }
-                LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(act.dp(14), act.dp(14));
-                spinLp.rightMargin = act.dp(MainActivity.SPACE_SM);
+                spin.setContentDescription("Answering");
+                LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(act.dp(16), act.dp(16));
+                spinLp.rightMargin = act.dp(MainActivity.SPACE_LG);
                 tab.addView(spin, spinLp);
+            }
+
+            if (session.id.equals(renamingChatId)) {
+                tab.addView(renameField(session), new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                tab.setClickable(false);
+                act.chatTabsRow.addView(tab, MainActivity.matchWrap());
+                continue;
             }
 
             TextView label = new TextView(act);
             label.setText(session.title);
-            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            label.setTypeface(Typeface.create(
-                    active || streaming ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
-            label.setTextColor(streaming
-                    ? act.M3_ON_PRIMARY_CONTAINER
-                    : (active ? act.M3_ON_SURFACE : act.M3_ON_SURFACE_VARIANT));
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            label.setTypeface(Typeface.create(active ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+            label.setTextColor(act.M3_ON_SURFACE);
             label.setSingleLine(true);
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            tab.addView(label, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            CharSequence snippet = snippets.get(session);
+            if (snippet != null && snippet.length() > 0) {
+                // Searching: what the chat said, under its title.
+                LinearLayout texts = new LinearLayout(act);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                texts.addView(label, MainActivity.matchWrap());
+                TextView snip = new TextView(act);
+                snip.setText(snippet);
+                snip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                snip.setTextColor(act.M3_ON_SURFACE_VARIANT);
+                snip.setMaxLines(2);
+                snip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                snip.setPadding(0, act.dp(2), 0, 0);
+                texts.addView(snip, MainActivity.matchWrap());
+                tab.addView(texts, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            } else {
+                tab.addView(label, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            }
+
+            if (session.pinned) {
+                ImageView pin = new ImageView(act);
+                pin.setImageResource(R.drawable.ic_pin);
+                pin.setColorFilter(new PorterDuffColorFilter(act.M3_ON_SURFACE_VARIANT, PorterDuff.Mode.SRC_IN));
+                pin.setContentDescription("Pinned");
+                LinearLayout.LayoutParams pinLp = new LinearLayout.LayoutParams(act.dp(16), act.dp(16));
+                pinLp.leftMargin = act.dp(MainActivity.SPACE_SM);
+                tab.addView(pin, pinLp);
+            }
 
             LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tabLp.bottomMargin = act.dp(MainActivity.SPACE_SM);
+            tabLp.bottomMargin = act.dp(MainActivity.SPACE_XS);
             tab.setOnClickListener(v -> {
                 switchChat(session.id);
                 act.chatView.hideChatTabsOverlay();
             });
             tab.setOnLongClickListener(v -> {
-                new M3Dialog.Builder(act)
-                        .setMessage("Delete “" + session.title + "”?")
-                        .setPositiveButton("Delete", (d, w) -> deleteChat(session.id))
-                        .setNegativeButton("Cancel", null)
-                        .show();
+                showChatMenu(session, v);
                 return true;
             });
             act.chatTabsRow.addView(tab, tabLp);
@@ -409,24 +846,52 @@ final class Conversations {
      * Any number of files of any type. Opened straight in the system file picker:
      * wrapped in a chooser, apps like Photos could take over and allow only one.
      */
-    void openAttachmentPicker(String role, boolean documentsOnly) {
+    void openAttachmentPicker(String role) {
         act.pendingAttachRole = role == null ? "" : role;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
-        if (documentsOnly) {
-            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
-                    "application/pdf", "text/*",
-                    "application/msword",
-                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    "application/vnd.openxmlformats-officedocument.presentationml.presentation"});
-        }
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         try {
             act.startActivityForResult(intent, MainActivity.REQ_PICK_ATTACHMENT);
         } catch (Exception e) {
             act.statusToast("No file picker available");
         }
+    }
+
+    /**
+     * A file from the workspace, handed to the chat by path (the explorer's "Use as reference" /
+     * "Use as learning goal"). Nothing is uploaded: the computer reads its synced copy. It rides
+     * along with the next message, which it can also be the whole of.
+     */
+    void attachWorkspaceFile(String path, String role) {
+        attachWorkspaceFile(path, role, false);
+    }
+
+    /** A file or a whole folder; a folder goes by path only, for the agent to look into. */
+    void attachWorkspaceFile(String path, String role, boolean isDir) {
+        if (path == null || path.isEmpty()) return;
+        while (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
+        if (!act.aiEnabled || !act.computers.hasHost()) {
+            act.snackbar("Needs a connected computer", false);
+            return;
+        }
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        for (int i = act.pendingAttachments.size() - 1; i >= 0; i--) {
+            if (path.equals(act.pendingAttachments.get(i).workspacePath)) act.pendingAttachments.remove(i);
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        String mime = isDir ? PendingAttachment.FOLDER_MIME
+                : lower.endsWith(".pdf") ? "application/pdf"
+                : lower.endsWith(".md") || lower.endsWith(".markdown") ? "text/markdown"
+                : lower.endsWith(".txt") || lower.endsWith(".tex") ? "text/plain"
+                : "application/octet-stream";
+        PendingAttachment a = new PendingAttachment(name, mime, null, false, false, path);
+        a.role = role == null ? "" : role;
+        act.pendingAttachments.add(a);
+        refreshAttachRow();
+        if (act.zenMode) act.zen.exitZenMode();
+        if (act.chatCollapsed) act.chatView.animateChatToExpanded(act.chatView.chatPanelWidth());
     }
 
     /** One picked file as an attachment; any type. Null when it is empty. */
@@ -442,57 +907,6 @@ final class Conversations {
         return new PendingAttachment(name, mimeType, bytes, image);
     }
 
-    /** What the tutor is asked when checking work: find the mistakes, keep the solving to me. */
-    private static final String CHECK_WORK_PROMPT =
-            "Check my work in the attached picture. Point out each mistake and where my "
-                    + "reasoning goes wrong, and give me a hint for each so I can fix it myself "
-                    + "- don't give me the full solution. If everything is right, say so briefly.";
-
-    /**
-     * Sends the selection, or else the whole current page, to the tutor to be checked.
-     * The page is rendered whole, not just the part on screen.
-     */
-    void checkMyWork() {
-        if (act.canvas == null || !act.canvas.hasDocument()) {
-            act.snackbar("Open a document first", false);
-            return;
-        }
-        if (!act.aiEnabled || !act.computers.hasHost()) {
-            act.snackbar("Checking work needs a connected computer", false);
-            return;
-        }
-        if (act.canvas.hasActiveSelection() || act.canvas.hasLassoRegion()) {
-            android.graphics.RectF bounds = act.canvas.getCaptureBoundsWorld();
-            byte[] png = bounds != null ? act.canvas.captureRegionPng(bounds, 1600) : null;
-            sendForChecking(png);
-            return;
-        }
-        int page = Math.max(0, act.canvas.currentPageIndex());
-        act.snackbar("Checking page " + (page + 1) + "\u2026", false);
-        act.canvas.renderPage(page, 1600, 2200, true, bmp -> act.runOnUiThread(() -> {
-            if (bmp == null) {
-                sendForChecking(null);
-                return;
-            }
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 92, bos);
-            bmp.recycle();
-            sendForChecking(bos.toByteArray());
-        }));
-    }
-
-    private void sendForChecking(byte[] png) {
-        if (png == null || png.length == 0) {
-            act.snackbar("Could not capture the page", false);
-            return;
-        }
-        act.pendingAttachments.add(new PendingAttachment("check-my-work.png", "image/png", png, true));
-        refreshAttachRow();
-        if (act.zenMode) act.zen.exitZenMode();
-        if (act.chatCollapsed) act.chatView.animateChatToExpanded(act.chatView.chatPanelWidth());
-        sendTextViaChat(CHECK_WORK_PROMPT);
-    }
-
     void addSelectionScreenshotToChat() {
         if (act.canvas == null) return;
         android.graphics.RectF bounds = act.canvas.getCaptureBoundsWorld();
@@ -505,7 +919,117 @@ final class Conversations {
         act.pendingAttachments.add(new PendingAttachment("selection.png", "image/png", png, true));
         refreshAttachRow();
         if (act.chatCollapsed) act.chatView.toggleChatCollapsed();
-        appendChat("warn", "selection screenshot added — send when ready");
+    }
+
+    /** Workspace path of a chat that belongs to no project but the whole workspace. */
+    static final String GLOBAL = ".";
+    /** The assistant's chat: the same id on every device, so sync keeps one conversation. */
+    static final String ASSISTANT_ID = "assistant";
+
+    /** A chat across all projects (the assistant's), run by the computer at the top of the workspace. */
+    /** The chat list's order: pinned above the others, newest on top in each group. */
+    static int listOrder(ChatSession a, ChatSession b) {
+        if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+        if (a.updatedAt != b.updatedAt) return Long.compare(b.updatedAt, a.updatedAt);
+        return a.id.compareTo(b.id);
+    }
+
+    static boolean isGlobal(ChatSession c) {
+        return c != null && GLOBAL.equals(c.projectPath);
+    }
+
+    /**
+     * The assistant's chat (Settings → Default apps → Digital assistant app, the "Quick chat"
+     * shortcut): made on first use. The transcript of the separate assistant window this
+     * replaced is taken over, so nothing said there is lost.
+     */
+    ChatSession assistantChat() {
+        ChatSession c = findChat(ASSISTANT_ID);
+        if (c != null) return c;
+        c = new ChatSession(ASSISTANT_ID, "Assistant");
+        c.projectPath = GLOBAL;
+        try {
+            java.io.File old = new java.io.File(Profiles.filesDir(act, Profiles.active(act)), "assistant_chat.txt");
+            if (old.isFile()) {
+                c.log.append(new String(java.nio.file.Files.readAllBytes(old.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+                //noinspection ResultOfMethodCallIgnored
+                old.delete();
+                act.getSharedPreferences(MainActivity.PREFS_NAME, android.content.Context.MODE_PRIVATE).edit()
+                        .remove("assistantChatId").remove("assistantPendingTurn").apply();
+            }
+        } catch (Exception ignored) {
+            // Nothing to take over.
+        }
+        act.chats.add(0, c);
+        return c;
+    }
+
+    /**
+     * Takes over the chats made in the Quick chat popup ({@link AssistActivity}) as chats of
+     * the workspace, so they sync and can be continued here; {@code openId} (its "Open in
+     * chat") is then opened in the chat panel, with {@code draft} in the input; an empty
+     * {@code openId} (the popup had no messages yet) opens the panel on the current chat. A chat whose
+     * reply is still on its way is followed on the computer like any running chat.
+     */
+    void importQuickChats(String openId, String draft) {
+        if (act.isDead() || act.chatInput == null) return;
+        // The transcript of the earlier single assistant chat, if still there, becomes a chat of its own.
+        if (new java.io.File(Profiles.filesDir(act, Profiles.active(act)), "assistant_chat.txt").isFile()) {
+            assistantChat();
+        }
+        boolean added = false;
+        boolean running = false;
+        for (AssistChat.Saved q : AssistChat.pending(act)) {
+            if (q.raw.trim().isEmpty()) {
+                AssistChat.taken(act, q);
+                continue;
+            }
+            ChatSession c = findChat(q.id);
+            if (c == null) {
+                c = new ChatSession(q.id, AssistChat.titleOf(q.raw));
+                c.projectPath = GLOBAL;
+                c.log.append(q.raw);
+                c.updatedAt = q.modified;
+                act.chats.add(0, c);
+                added = true;
+            } else if (!isChatStreaming(q.id) && q.modified > c.updatedAt
+                    && !c.log.toString().contentEquals(q.raw)) {
+                // Asked again in the popup after it was taken over once.
+                c.log.setLength(0);
+                c.log.append(q.raw);
+                c.updatedAt = q.modified;
+                if (q.id.equals(act.activeChatId)) {
+                    act.chatPlain.setLength(0);
+                    act.chatPlain.append(q.raw);
+                    evalChatJs("setAll(" + JSONObject.quote(act.chatPlain.toString()) + ")");
+                }
+                added = true;
+            }
+            if (q.busy) running = true;
+            AssistChat.taken(act, q);
+        }
+        // "Open in chat": that chat, or the open one when it was empty (or is gone).
+        ChatSession open = null;
+        if (openId != null) {
+            open = openId.isEmpty() ? null : findChat(openId);
+            if (open == null) open = findChat(act.activeChatId);
+        }
+        if (open != null) {
+            if (act.zenMode) act.zen.exitZenMode();
+            if (!open.id.equals(act.activeChatId)) {
+                syncActiveFromUi();
+                loadChatIntoUi(open);
+            }
+            if (draft != null && !draft.isEmpty() && act.chatInput.getText().length() == 0) {
+                act.chatInput.setText(draft);
+                act.chatInput.setSelection(draft.length());
+            }
+            if (act.chatCollapsed) act.chatView.animateChatToExpanded(act.chatView.chatPanelWidth());
+        } else if (added) {
+            refreshChatTabs();
+        }
+        if (added || open != null) act.persistence.scheduleSave();
+        if (running) resumeRunningSessions();
     }
 
     boolean chatBelongsToActiveProject(ChatSession c) {
@@ -531,7 +1055,7 @@ final class Conversations {
         }
         if (workspace != null) {
             if (act.activeChatId == null || findChat(act.activeChatId) == null
-                    || !chatBelongsToActiveProject(findChat(act.activeChatId))) {
+                    || (!chatBelongsToActiveProject(findChat(act.activeChatId)) && !isGlobal(findChat(act.activeChatId)))) {
                 loadChatIntoUi(workspace);
             } else {
                 refreshChatTabs();
@@ -548,6 +1072,8 @@ final class Conversations {
      */
     void sendTextViaChat(String msg) {
         if (act.chatInput == null || msg == null || msg.trim().isEmpty()) return;
+        // Never lost: when the save fails, the words wait in the composer.
+        if (appendInstead(msg, null, this::restoreToInput)) return;
         String keep = act.chatInput.getText() != null ? act.chatInput.getText().toString() : "";
         if (isActiveChatStreaming()) {
             act.chatInput.setText(keep.isEmpty() ? msg : keep + " " + msg);
@@ -681,12 +1207,86 @@ final class Conversations {
     static final String VISUALIZE_ASK =
             "\n\n(Answer this with an interactive visualization, embedded in the chat.)";
 
+    boolean attachRowHasContent() {
+        return !act.pendingAttachments.isEmpty() || act.offeredClipImage != null;
+    }
+
+    /** A square, rounded preview of an image, {@code sizeDp} wide; null if it cannot be read. */
+    private android.graphics.drawable.Drawable thumbnailDrawable(byte[] data, int sizeDp) {
+        try {
+            int px = act.dp(sizeDp);
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+            int sample = 1;
+            while (Math.min(o.outWidth, o.outHeight) / (sample * 2) >= px) sample *= 2;
+            o = new android.graphics.BitmapFactory.Options();
+            o.inSampleSize = sample;
+            android.graphics.Bitmap full = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            if (full == null) return null;
+            // Centre-cropped onto white, so ink on transparent stays readable.
+            android.graphics.Bitmap sq = android.graphics.Bitmap.createBitmap(px, px, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(sq);
+            c.drawColor(android.graphics.Color.WHITE);
+            float k = Math.max(px / (float) full.getWidth(), px / (float) full.getHeight());
+            float w = full.getWidth() * k, h = full.getHeight() * k;
+            c.drawBitmap(full, null, new android.graphics.RectF((px - w) / 2f, (px - h) / 2f, (px + w) / 2f, (px + h) / 2f),
+                    new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+            full.recycle();
+            android.graphics.drawable.BitmapDrawable bd = new android.graphics.drawable.BitmapDrawable(act.getResources(), sq);
+            bd.setBounds(0, 0, px, px);
+            return bd;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** The picture copied last (a screenshot or handwriting), waiting to be added to the message. */
+    private void addScreenshotOfferChip() {
+        TextView chip = new TextView(act);
+        chip.setText("Add from clipboard");
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        chip.setSingleLine(true);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setMinHeight(act.dp(40));
+        chip.setPadding(act.dp(MainActivity.SPACE_SM), 0, act.dp(MainActivity.SPACE_MD), 0);
+        chip.setContentDescription("Add what you copied to the message");
+        chip.setTextColor(act.M3_ON_PRIMARY_CONTAINER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(act.dp(8));
+        bg.setColor(act.M3_PRIMARY_CONTAINER);
+        android.graphics.drawable.Drawable thumb = thumbnailDrawable(act.offeredClipImage, 28);
+        if (thumb == null) {
+            thumb = act.getDrawable(R.drawable.ic_image).mutate();
+            thumb.setTint(act.M3_ON_PRIMARY_CONTAINER);
+            thumb.setBounds(0, 0, act.dp(18), act.dp(18));
+        }
+        chip.setCompoundDrawablesRelative(thumb, null, null, null);
+        chip.setCompoundDrawablePadding(act.dp(MainActivity.SPACE_SM));
+        chip.setBackground(act.withHoverRipple(bg, false));
+        chip.setOnClickListener(v -> {
+            byte[] png = act.offeredClipImage;
+            act.offeredClipImage = null;
+            if (png != null) {
+                act.pendingAttachments.add(new PendingAttachment(act.offeredClipName, "image/png", png, true));
+            }
+            refreshAttachRow();
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_SM));
+        act.attachRow.addView(chip, lp);
+    }
+
     void refreshAttachRow() {
+        act.chatView.syncSendLook();
         if (act.attachRow == null) return;
         act.attachRow.removeAllViews();
         if (act.attachScroll != null) {
-            act.attachScroll.setVisibility(act.pendingAttachments.isEmpty() ? View.GONE : View.VISIBLE);
+            act.attachScroll.setVisibility(attachRowHasContent() ? View.VISIBLE : View.GONE);
         }
+        if (act.offeredClipImage != null) addScreenshotOfferChip();
         for (int i = 0; i < act.pendingAttachments.size(); i++) {
             final int index = i;
             PendingAttachment a = act.pendingAttachments.get(i);
@@ -718,12 +1318,20 @@ final class Conversations {
             chip.setTextColor(fg);
             android.graphics.drawable.Drawable kind = act.getDrawable(a.script ? R.drawable.ic_script
                     : a.image ? R.drawable.ic_image
+                    : a.isFolder() ? R.drawable.ic_folder
                     : a.workspacePath != null ? R.drawable.ic_file : R.drawable.ic_pdf).mutate();
             kind.setTint(fg);
             kind.setBounds(0, 0, act.dp(18), act.dp(18));
             android.graphics.drawable.Drawable x = act.getDrawable(R.drawable.ic_close).mutate();
             x.setTint(fg);
             x.setBounds(0, 0, act.dp(16), act.dp(16));
+            if (a.image && a.data != null) {
+                android.graphics.drawable.Drawable thumb = thumbnailDrawable(a.data, 28);
+                if (thumb != null) {
+                    kind = thumb;
+                    chip.setMinHeight(act.dp(40));
+                }
+            }
             chip.setCompoundDrawablesRelative(kind, null, x, null);
             chip.setCompoundDrawablePadding(act.dp(MainActivity.SPACE_SM));
             chip.setBackground(act.withHoverRipple(bg, false));
@@ -738,29 +1346,441 @@ final class Conversations {
         }
     }
 
+    /** A small JPEG of an image attachment, base64, for the preview shown in the chat bubble. */
+    static String thumbnailBase64(byte[] data) {
+        if (data == null || data.length == 0) return null;
+        try {
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+            int sample = 1;
+            while (Math.max(o.outWidth, o.outHeight) / (sample * 2) >= 480) sample *= 2;
+            o = new android.graphics.BitmapFactory.Options();
+            o.inSampleSize = sample;
+            android.graphics.Bitmap full = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            if (full == null) return null;
+            float k = Math.min(1f, 240f / Math.max(full.getWidth(), full.getHeight()));
+            android.graphics.Bitmap small = k < 1f
+                    ? android.graphics.Bitmap.createScaledBitmap(full, Math.max(1, Math.round(full.getWidth() * k)),
+                            Math.max(1, Math.round(full.getHeight() * k)), true)
+                    : full;
+            // JPEG has no alpha: ink on transparent would go black.
+            android.graphics.Bitmap flat = android.graphics.Bitmap.createBitmap(small.getWidth(), small.getHeight(),
+                    android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(flat);
+            c.drawColor(android.graphics.Color.WHITE);
+            c.drawBitmap(small, 0, 0, null);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            flat.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, bos);
+            if (small != full) small.recycle();
+            full.recycle();
+            flat.recycle();
+            return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * The menu on one of the user's sent messages (tapped in the chat): edit it where it is,
+     * send it again, copy it. {@code x}/{@code y} are the tap in the chat view's pixels.
+     */
+    void showMessageMenu(int after, float x, float y) {
+        final String chatId = act.activeChatId;
+        final WebView web = act.chatWeb;
+        if (chatId == null || web == null || web.getWindowToken() == null) return;
+        ChatEdit.Found found = ChatEdit.find(chatLogPlain(chatId), after);
+        if (found == null) return;
+        final ChatResend.Turn turn = ChatResend.parseMessage(found.body);
+        M3Menu menu = new M3Menu(act);
+        menu.add(R.drawable.ic_edit, "Edit", () -> beginEditMessage(after));
+        menu.add(R.drawable.ic_send, "Resend", () -> resendMessage(after));
+        VoiceMode.get(act).addReadItems(menu, false, act.bridge, turn.text);
+        if (!turn.text.isEmpty()) {
+            menu.add(R.drawable.ic_copy, "Copy", () -> {
+                ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Message", turn.text));
+            });
+        }
+        int[] wl = new int[2];
+        web.getLocationOnScreen(wl);
+        menu.showAt(web, wl[0] + Math.min(Math.max(0f, x), web.getWidth()),
+                wl[1] + Math.min(Math.max(0f, y), web.getHeight()));
+    }
+
+    /**
+     * A message was tapped where it has no edit menu (a reply, or one of yours in the floating
+     * chat): its menu reads it aloud or copies it. {@code webId} names the web view ("main",
+     * "mini"); both show the chat on screen. {@code who} is "agent" or "you", {@code after}
+     * how many of that kind follow it.
+     */
+    void showReadMenu(String webId, String who, int after, float x, float y) {
+        final String chatId = act.activeChatId;
+        WebView web = "mini".equals(webId) && act.miniChat != null ? act.miniChat.webView() : act.chatWeb;
+        if (chatId == null || web == null || web.getWindowToken() == null) return;
+        String plain = chatLogPlain(chatId);
+        String text;
+        if ("agent".equals(who)) {
+            text = replyText(plain, after);
+        } else {
+            ChatEdit.Found found = ChatEdit.find(plain, after);
+            text = found != null ? ChatResend.parseMessage(found.body).text : null;
+        }
+        if (text == null) return;
+        final String said = text.trim();
+        M3Menu menu = new M3Menu(act);
+        VoiceMode.get(act).addReadItems(menu, false, act.bridge, said);
+        if (!said.isEmpty()) {
+            menu.add(R.drawable.ic_copy, "Copy", () -> {
+                ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Message", said));
+            });
+        }
+        if (menu.isEmpty()) return;
+        int[] wl = new int[2];
+        web.getLocationOnScreen(wl);
+        menu.showAt(web, wl[0] + Math.min(Math.max(0f, x), web.getWidth()),
+                wl[1] + Math.min(Math.max(0f, y), web.getHeight()));
+    }
+
+    /** The reply with {@code after} replies after it; "" while it is only a placeholder. */
+    private static String replyText(String plain, int after) {
+        String text = ChatEdit.findReply(plain, after);
+        return text != null && isStandIn(text.trim()) ? "" : text;
+    }
+
+    /** A button under a reply (see {@link ChatJsBridge.Host#replyAction}). */
+    void replyAction(String action, int after) {
+        VoiceMode voice = VoiceMode.get(act);
+        if ("stop".equals(action)) {
+            voice.stop();
+            return;
+        }
+        String chatId = act.activeChatId;
+        if (chatId == null) return;
+        String plain = chatLogPlain(chatId);
+        if ("again".equals(action)) {
+            // The newest question asked once more; its answer is replaced.
+            ChatEdit.Found found = after == 0 ? ChatEdit.find(plain, 0) : null;
+            if (found != null) sendEditedMessage(0, ChatResend.parseMessage(found.body).text);
+            return;
+        }
+        String text = replyText(plain, after);
+        if (text == null || text.trim().isEmpty()) return;
+        if ("copy".equals(action)) copyText(text.trim());
+        else if ("read".equals(action)) {
+            if (act.bridge == null) act.snackbar("Reading aloud needs your computer", false);
+            else voice.speakMessage(false, act.bridge, text.trim());
+        }
+    }
+
+    void copyText(String text) {
+        ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Message", text));
+    }
+
+    /** Opens one of the user's sent messages for editing in its own bubble. */
+    void beginEditMessage(int after) {
+        final String chatId = act.activeChatId;
+        if (chatId == null) return;
+        if (isChatStreaming(chatId)) {
+            act.snackbar("Wait for the answer (or stop it) before editing a message", false);
+            return;
+        }
+        ChatEdit.Found found = ChatEdit.find(chatLogPlain(chatId), after);
+        if (found == null) return;
+        ChatResend.Turn turn = ChatResend.parseMessage(found.body);
+        evalChatJs("beginInlineEdit(" + after + "," + JSONObject.quote(turn.text) + ")");
+        // The field in the bubble has the focus once the page has run that: bring the keyboard.
+        final WebView web = act.chatWeb;
+        if (web != null) web.postDelayed(() -> {
+            if (!act.isDead()) act.showSoftKeyboard(web);
+        }, 150);
+    }
+
+    /** Back: closes the edit open in a bubble of the main chat, the message as it was. */
+    boolean backFromEditMessage() {
+        if (!act.chatMessageEditing) return false;
+        act.chatMessageEditing = false;
+        evalChatJs("endInlineEdit()");
+        act.hideSoftKeyboard();
+        return true;
+    }
+
+    /**
+     * An edit made in the bubble was sent: {@code text} (with the message's images, from their
+     * previews) replaces that message and everything after it, in the chat and in what the
+     * agent remembers. The composer keeps whatever was being written there.
+     */
+    void sendEditedMessage(int after, String text) {
+        final String chatId = act.activeChatId;
+        if (chatId == null || act.chatInput == null) return;
+        if (isChatStreaming(chatId)) {
+            act.snackbar("Wait for the answer (or stop it) before editing a message", false);
+            return;
+        }
+        if (act.dictation.chatDictating()) {
+            act.snackbar("Finish dictating first", false);
+            return;
+        }
+        ChatEdit.Found found = ChatEdit.find(chatLogPlain(chatId), after);
+        if (found == null) {
+            evalChatJs("endInlineEdit()");
+            return;
+        }
+        ChatResend.Turn turn = ChatResend.parseMessage(found.body);
+        String t = text == null ? "" : text.trim();
+        if (t.isEmpty() && turn.images.isEmpty()) {
+            act.snackbar("Write something to send", false);
+            return;
+        }
+        evalChatJs("endInlineEdit()");
+        sendFromMessage(t, imageAttachments(turn), new EditingMessage(chatId, after, turn.text));
+        noteWhatDidNotGo(turn);
+    }
+
+    /**
+     * Sends one of the user's messages again, as a new message at the end of the chat. When
+     * it is the last one and its answer failed, the failed turn is retried in place instead.
+     */
+    void resendMessage(int after) {
+        final String chatId = act.activeChatId;
+        if (chatId == null || act.chatInput == null) return;
+        if (isChatStreaming(chatId)) {
+            act.snackbar("Wait for the answer (or stop it) before sending again", false);
+            return;
+        }
+        if (act.dictation.chatDictating()) {
+            act.snackbar("Finish dictating first", false);
+            return;
+        }
+        if (after == 0 && ChatResend.failedTurn(chatLogPlain(chatId)) != null) {
+            retryFailedSend();
+            return;
+        }
+        ChatEdit.Found found = ChatEdit.find(chatLogPlain(chatId), after);
+        if (found == null) return;
+        ChatResend.Turn turn = ChatResend.parseMessage(found.body);
+        if (turn.isEmpty()) {
+            act.snackbar(turn.lost.isEmpty() ? "Nothing to send again"
+                    : "Attach " + String.join(", ", turn.lost) + " again and send", false);
+            return;
+        }
+        sendFromMessage(turn.text, imageAttachments(turn), null);
+        noteWhatDidNotGo(turn);
+    }
+
+    /** A sent message's images, from the previews in its bubble, as attachments. */
+    private static java.util.List<PendingAttachment> imageAttachments(ChatResend.Turn turn) {
+        java.util.List<PendingAttachment> out = new java.util.ArrayList<>();
+        for (String[] img : turn.images) {
+            try {
+                byte[] data = Base64.decode(img[1], Base64.DEFAULT);
+                String name = img[0].toLowerCase(java.util.Locale.ROOT).matches(".*\\.(jpe?g)$")
+                        ? img[0] : img[0] + ".jpg";
+                out.add(new PendingAttachment(name, "image/jpeg", data, true));
+            } catch (Exception ignored) {
+                // a preview that does not decode is left out
+            }
+        }
+        return out;
+    }
+
+    private void noteWhatDidNotGo(ChatResend.Turn turn) {
+        if (!turn.lost.isEmpty()) {
+            act.snackbar("Sent without " + String.join(", ", turn.lost)
+                    + " \u2014 attach it again if the agent needs it", false);
+        } else if (!turn.images.isEmpty()) {
+            act.snackbar("Images went again as their previews", false);
+        }
+    }
+
+    /**
+     * Sends {@code text} with {@code attachments} as if typed in the composer (replacing a
+     * message when {@code edit} is set), then gives the composer back what it held.
+     */
+    private void sendFromMessage(String text, java.util.List<PendingAttachment> attachments,
+            EditingMessage edit) {
+        String draft = act.chatInput.getText().toString();
+        java.util.List<PendingAttachment> draftAttachments = new java.util.ArrayList<>(act.pendingAttachments);
+        act.pendingAttachments.clear();
+        act.pendingAttachments.addAll(attachments);
+        act.chatInput.setText(text);
+        editing = edit;
+        try {
+            sendChat();
+        } finally {
+            editing = null;
+            act.chatInput.setText(draft);
+            act.chatInput.setSelection(draft.length());
+            act.pendingAttachments.clear();
+            act.pendingAttachments.addAll(draftAttachments);
+            refreshAttachRow();
+        }
+    }
+
+    /**
+     * When {@code msg} is the command "add this to xyz.md" ({@link AppendCommand}), appends
+     * what it says to that file (in the active chat's project, else found or made there) and
+     * returns true: the message goes nowhere near the chat. {@code clear} (may be null) empties
+     * where it was typed once it is on its way; should the save fail, {@code restore} gets the
+     * message back. A command with nothing to add stays where it was typed.
+     */
+    boolean appendInstead(String msg, Runnable clear, java.util.function.Consumer<String> restore) {
+        if (extensionCommandInstead(msg, clear)) return true;
+        if (countInstead(msg, clear, restore)) return true;
+        AppendCommand.Parsed p = AppendCommand.parse(msg);
+        if (p == null) return false;
+        String fileName = AppendCommand.fileName(p.name);
+        if (p.content.isEmpty()) {
+            act.snackbar("Nothing to add to " + fileName + " — say what goes in it", false);
+            return true;
+        }
+        ChatSession chat = activeChat();
+        String project = chat != null && chat.projectPath != null && !chat.projectPath.isEmpty()
+                ? chat.projectPath
+                : act.activeProjectPath;
+        File root = Profiles.localWorkspaceRoot(act);
+        File lock = new File(act.getNoBackupFilesDir(), "append-command.lock");
+        if (clear != null) clear.run();
+        AppendCommand.saveLater(root, project, p, lock, (file, error) -> {
+            if (file != null) LocalWorkspace.changedOutside(root);
+            act.runOnUiThread(() -> {
+                if (act.isDead()) return;
+                if (error != null) {
+                    android.util.Log.w("InksideAppend", "could not append to " + fileName, error);
+                    // Nothing was lost: the text goes back where it was typed.
+                    if (restore != null) restore.accept(msg);
+                    act.snackbar("Could not add to " + fileName + ": " + error.getMessage(), true);
+                } else if (file != null) {
+                    act.snackbar("Added to " + AppendCommand.relPath(root, file), false);
+                }
+            });
+        });
+        return true;
+    }
+
+    /**
+     * When {@code msg} is an extension's chat command ({@link ExtensionCommands}: "noise",
+     * "stop" while its sound plays), runs its action here and shows what it says; true then,
+     * and the message goes nowhere near the chat.
+     */
+    private boolean extensionCommandInstead(String msg, Runnable clear) {
+        ExtensionCommands.Hit hit = ExtensionCommands.find(act, msg);
+        if (hit == null) return false;
+        if (clear != null) clear.run();
+        String name = hit.ext.name;
+        ExtensionCalls.runHere(act, hit.ext.id, hit.command.action, hit.args, (ok, message, data) ->
+                act.runOnUiThread(() -> {
+                    if (act.isDead()) return;
+                    String text = message != null && !message.isEmpty() ? message : (ok ? name + ": done" : name + " failed");
+                    act.snackbar(ok ? text : name + ": " + text, !ok);
+                }));
+        return true;
+    }
+
+    /**
+     * When {@code msg} is a counter command ({@link CountCommand}: "count a", "count a++",
+     * "count a += 3", "count a = 5"), carries it out on counters.md at the top of the workspace
+     * and shows the count; true then, and the message goes nowhere near the chat.
+     */
+    private boolean countInstead(String msg, Runnable clear, java.util.function.Consumer<String> restore) {
+        CountCommand.Parsed p = CountCommand.parse(msg);
+        if (p == null) return false;
+        File root = Profiles.localWorkspaceRoot(act);
+        File lock = new File(act.getNoBackupFilesDir(), "count-command.lock");
+        if (clear != null) clear.run();
+        CountCommand.runLater(root, p, lock, (result, error) -> {
+            if (error == null && p.op != CountCommand.Op.SHOW && p.op != CountCommand.Op.SHOW_ALL) {
+                LocalWorkspace.changedOutside(root);
+            }
+            act.runOnUiThread(() -> {
+                if (act.isDead()) return;
+                if (error != null) {
+                    android.util.Log.w("InksideCount", "counter " + p.letter, error);
+                    if (restore != null) restore.accept(msg);
+                    act.snackbar("Could not count: " + error.getMessage(), true);
+                } else {
+                    act.snackbar(CountCommand.message(p, result), p.op == CountCommand.Op.SHOW_ALL);
+                }
+            });
+        });
+        return true;
+    }
+
+    /** Puts {@code msg} back in the composer, after what is there now. */
+    private void restoreToInput(String msg) {
+        if (act.chatInput == null) return;
+        String now = act.chatInput.getText().toString();
+        act.chatInput.setText(now.trim().isEmpty() ? msg : now + " " + msg);
+        act.chatInput.setSelection(act.chatInput.getText().length());
+    }
+
     void sendChat() {
-        // Send pressed mid-dictation: stop, wait for the transcript, then send it.
-        if (act.voiceRecorder != null) {
+        // Send pressed mid-dictation: stop, wait for the transcript, then send it. Only a
+        // dictation for the chat; one for a text box goes on and ends up in that box.
+        if (act.dictation.chatDictating()) {
             act.sendAfterDictation = true;
-            act.dictation.stopVoiceRecording(true);
+            if (act.voiceRecorder != null) act.dictation.stopVoiceRecording(true);
             return;
         }
-        if (act.voiceTranscribing) {
-            act.sendAfterDictation = true;
-            return;
-        }
-        if (isActiveChatStreaming()) return;
         String msg = act.chatInput.getText().toString().trim();
+        // "Add this to ideas.md": into that file, not to the chat (even while it answers).
+        // An edited message is the chat's own, so it goes as one.
+        if (editing == null && appendInstead(msg, () -> act.chatInput.setText(""), this::restoreToInput)) return;
+        if (isActiveChatStreaming()) return;
         if (msg.isEmpty() && act.pendingAttachments.isEmpty()) return;
+        VoiceMode.get(act).stop();
+        // A new turn: its reply is read afresh, whatever happened to the last one's reading.
+        VoiceMode.get(act).replyAbandoned(act.activeChatId);
+
+        // Sending an edited message: the old one and everything after it go, here and on the
+        // computer (the edit goes with the message).
+        JSONObject edit = null;
+        EditingMessage ed = editing;
+        editing = null;
+        if (ed != null && ed.chatId.equals(act.activeChatId)) {
+            ChatEdit.Found found = ChatEdit.find(act.chatPlain.toString(), ed.after);
+            if (found != null) {
+                try {
+                    edit = new JSONObject().put("text", ed.originalText).put("after", ed.after);
+                } catch (Exception ignored) {
+                    // JSONObject.put only throws for non-finite numbers
+                }
+                act.chatPlain.setLength(found.cut);
+                syncActiveFromUi();
+                evalChatJs("setAll(" + JSONObject.quote(act.chatPlain.toString()) + ")");
+                act.persistence.scheduleSave();
+            }
+        }
+        if (act.activeChatId != null) {
+            if (edit != null) pendingEdits.put(act.activeChatId, edit);
+            else pendingEdits.remove(act.activeChatId);
+        }
 
         // Bridge already runs agents per chatId — do not cancel other workspace chats.
 
         String label = msg;
         if (!act.pendingAttachments.isEmpty()) {
+            // The bubble names what went with the message, and in what role.
             StringBuilder sb = new StringBuilder(msg);
-            if (sb.length() > 0) sb.append(' ');
-            sb.append('[').append(act.pendingAttachments.size()).append(" attachment(s)]");
+            for (PendingAttachment a : act.pendingAttachments) {
+                if (sb.length() > 0) sb.append('\n');
+                String thumb = a.image ? thumbnailBase64(a.data) : null;
+                if (thumb != null) {
+                    sb.append("[[img:").append(a.name.replaceAll("[\\[\\]:\\n]", "_"))
+                            .append(':').append(thumb).append("]]");
+                    continue;
+                }
+                sb.append(a.role.equals("reference") ? "Reference: " : a.role.equals("goal") ? "Learning goal: "
+                        : a.isFolder() ? "Folder: " : "Attached: ")
+                        .append(a.name);
+            }
             label = sb.toString();
+        }
+        if (act.sendButton != null) {
+            act.sendButton.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK);
         }
         appendChat("you", label);
         act.chatInput.setText("");
@@ -769,7 +1789,16 @@ final class Conversations {
         JSONArray documents = new JSONArray();
         try {
             for (PendingAttachment a : act.pendingAttachments) {
-                if (a.workspacePath != null && a.data == null) continue;
+                if (a.workspacePath != null && a.data == null) {
+                    // In the workspace already: the computer reads its own copy, nothing is uploaded.
+                    JSONObject o = new JSONObject();
+                    o.put("name", a.name);
+                    o.put("mimeType", a.mimeType);
+                    o.put("workspacePath", a.workspacePath);
+                    if (!a.role.isEmpty()) o.put("role", a.role);
+                    documents.put(o);
+                    continue;
+                }
                 if (a.data == null) continue;
                 JSONObject o = new JSONObject();
                 o.put("name", a.name);
@@ -780,15 +1809,20 @@ final class Conversations {
                 else documents.put(o);
             }
         } catch (Exception e) {
+            // The message is in the chat but did not go: the attachments are still pending,
+            // so retry (from the bubble) or send again both work.
             appendChat("error", e.getMessage());
+            syncRetryButton();
             return;
         }
         // The chat shows the message as typed; the agent also gets the toggle's request.
         final String sendMsg = act.visualizeMode && !msg.isEmpty() ? msg + VISUALIZE_ASK : msg;
         act.pendingAttachments.clear();
+        act.offeredClipImage = null;
         refreshAttachRow();
 
         final String chatId = act.activeChatId;
+        clearFailedSend(chatId);
         markChatStreaming(chatId);
         appendChat("agent", "…");
 
@@ -801,16 +1835,42 @@ final class Conversations {
             // The agent works on the computer's copy: bring it up to date first.
             final String fChatId = chatId;
             final String fOpenPath = openPath;
-            act.syncThen(() -> dispatchChatStream(fChatId, sendMsg, fOpenPath, images, documents, 0, false));
+            // Extensions that asked to look before a message goes (a companion app's new
+            // handwriting, say) do so first, so the sync below carries what they wrote to the
+            // document and the agent is told about it.
+            act.extensions.beforeChat(notes -> act.syncThen(() ->
+                    dispatchChatStream(fChatId, notes.isEmpty() ? sendMsg : sendMsg + notes, fOpenPath, images, documents, 0, false),
+                    CHAT_SYNC_WAIT_MS));
         } catch (Exception e) {
             clearStreaming(chatId);
-            appendChat("error", e.getMessage());
+            setLastAgentMessageForChat(chatId, "error: " + e.getMessage(), true);
+            recordFailedSend(chatId, sendMsg, null, images, documents);
         }
     }
+
+    /**
+     * What the app shows in place of a reply it does not have: "… working", or a guess that
+     * the turn was lost. The computer's reply, when it turns up after all, replaces it.
+     */
+    static boolean isStandIn(String shown) {
+        String cur = shown == null ? "" : shown.trim();
+        return cur.isEmpty() || cur.startsWith("…") || cur.startsWith(INTERRUPTED_PREFIX)
+                || cur.startsWith("(not sent —");
+    }
+
+    private static final String INTERRUPTED_PREFIX = "(interrupted";
 
     private boolean shouldRetryChat(BridgeClient.ChatResult value) {
         if (value == null || "cancelled".equals(value.status)) return false;
         if ("error".equals(value.status)) return true;
+        String text = value.text;
+        return text != null && text.contains("no text returned");
+    }
+
+    /** A turn that ended without an answer: an error, a run cut off, or no text at all. */
+    private static boolean turnFailed(BridgeClient.ChatResult value) {
+        if (value == null) return false;
+        if ("error".equals(value.status) || "interrupted".equals(value.status)) return true;
         String text = value.text;
         return text != null && text.contains("no text returned");
     }
@@ -839,13 +1899,15 @@ final class Conversations {
         }
         // Never rewrite earlier agent/tool rows with the full cumulative reply.
         // Live streaming already filled each segment; just KaTeX-finalize the tail.
-        if (lastChatEntryIsAgent(chatId)) {
+        // The reply is cumulative: when it continues what is shown (the app was away while
+        // it was written), it replaces it; otherwise what streamed in stays.
+        if (turnHasAgent(chatId)) {
             String current = peekLastAgentText(chatId);
-            String finalize = (current != null && !current.isEmpty() && !current.startsWith("…"))
-                    ? current
-                    : out;
-            setLastAgentMessageForChat(chatId, finalize, true);
-        } else if (chatLooksPending(chatId)) {
+            String cur = current != null ? current.trim() : "";
+            boolean placeholder = isStandIn(cur);
+            boolean continues = value.text != null && value.text.trim().startsWith(cur);
+            setLastAgentMessageForChat(chatId, placeholder || continues ? out : current, true);
+        } else {
             setLastAgentMessageForChat(chatId, out, true);
         }
         if (chatId != null && chatId.equals(act.activeChatId)) {
@@ -855,11 +1917,49 @@ final class Conversations {
             if (c != null) c.updatedAt = System.currentTimeMillis();
             act.persistence.scheduleSave();
         }
+        // Whatever path ended the turn (its own stream, a followed run, a run found finished
+        // on the computer): a failed one can be sent again, with what it carried when known.
+        FailedSend sent = chatId != null ? inFlight.get(chatId) : null;
         clearStreaming(chatId);
+        // An edited message that was answered is done with: the conversation was cut then.
+        if (chatId != null && value != null && !turnFailed(value) && !"cancelled".equals(value.status)) {
+            pendingEdits.remove(chatId);
+        }
+        if (turnFailed(value)) {
+            if (sent != null) recordFailedSend(chatId, sent.msg, sent.openPath, sent.images, sent.documents);
+            else if (chatId != null && chatId.equals(act.activeChatId)) syncRetryButton();
+        } else {
+            // It went through after all (sent again when the link came back): an earlier
+            // failure of this turn is over, and its Retry row goes.
+            if (chatId != null) failedSends.remove(chatId);
+            if (chatId != null && chatId.equals(act.activeChatId)) syncRetryButton();
+        }
         if (!"cancelled".equals(value.status)) {
             act.codeEditor.refreshOpenFiles();
             act.vizImages.syncVizImagesFromAgentText(out);
         }
+        // Voice mode: the reply of the chat on screen read aloud (its last text, the answer).
+        // Read live while it streamed, it gets its end; else it is read now.
+        if (chatId != null && (turnFailed(value) || "cancelled".equals(value.status))) {
+            VoiceMode.get(act).replyAbandoned(chatId);
+        } else if (chatId != null && value.text != null && !value.text.trim().isEmpty()) {
+            String said = peekLastAgentText(chatId);
+            String reply = said != null && !isStandIn(said.trim()) ? said : value.text;
+            // A chat no longer on screen only finishes what it was reading.
+            if (chatId.equals(act.activeChatId)) VoiceMode.get(act).replyDone(false, act.bridge, chatId, reply);
+            else VoiceMode.get(act).finishLive(chatId, reply);
+        }
+    }
+
+    /**
+     * Voice mode: the reply streaming in the chat on screen is read as it is written, from its
+     * first finished sentence on (see {@link VoiceMode#replyProgress}).
+     */
+    private void speakLive(String chatId, String text) {
+        if (chatId == null || isStandIn(text)) return;
+        VoiceMode.get(act).turnHeard(chatId, text);
+        if (!chatId.equals(act.activeChatId)) return;
+        VoiceMode.get(act).replyProgress(false, act.bridge, chatId, text);
     }
 
     void refreshChatArtifacts() {
@@ -879,12 +1979,27 @@ final class Conversations {
         final int sid = streamId;
         final String runChatId = chatId;
         markChatStreaming(runChatId);
+        FailedSend prior = inFlight.get(runChatId);
+        FailedSend sending = new FailedSend(msg, openPath, images, documents);
+        if (prior != null && prior.msg.equals(msg)) {
+            sending.resends = prior.resends;
+            // The same turn sent again (the link dropped) keeps its name; a retry after a
+            // failed reply is a new attempt the computer must run.
+            if (!isRetry) sending.turnId = prior.turnId;
+        }
+        inFlight.put(runChatId, sending);
         String project = null;
         ChatSession sess = findChat(runChatId);
         if (sess != null) {
             project = sess.projectPath != null && !sess.projectPath.isEmpty()
                     ? sess.projectPath
                     : act.activeProjectPath;
+        }
+        act.bridge.setReplyStyle(ShortAnswers.isOn(act), VoiceMode.get(act).isOn(false));
+        // Voice mode: a long wait for this reply is put into words (the same turn sent again
+        // keeps the wait it had).
+        if (!isRetry && runChatId.equals(act.activeChatId)) {
+            VoiceMode.get(act).turnStarted(false, act.bridge, runChatId, msg);
         }
         act.bridge.chatStream(
                 runChatId,
@@ -894,8 +2009,27 @@ final class Conversations {
                 documents,
                 null,
                 project,
+                sending.turnId,
+                act.modelChoice.modelFor(sess),
+                act.modelChoice.effortFor(sess),
+                pendingEdits.get(runChatId),
                 new BridgeClient.ChatStreamListener() {
                     private boolean gotDelta = false;
+
+                    @Override
+                    public boolean onSnapshot(JSONObject snapshot) {
+                        if (!isStreamCurrent(runChatId, sid)) return true;
+                        // The computer already had this turn (sent again after the link
+                        // dropped): it replays the run so far, steps included.
+                        applyHostTurn(runChatId, snapshot, false);
+                        String m = snapshot.optString("statusMessage", "");
+                        if (!m.isEmpty()) showAgentActivity(runChatId, m);
+                        gotDelta = !snapshot.optString("text", "").isEmpty()
+                                || (snapshot.optJSONArray("steps") != null
+                                        && snapshot.optJSONArray("steps").length() > 0);
+                        bumpChatBusyWatchdog(runChatId);
+                        return true;
+                    }
 
                     @Override
                     public void onStatus(String message) {
@@ -910,11 +2044,12 @@ final class Conversations {
                     }
 
                     @Override
-                    public void onTool(String name, String detail, String status, String message) {
+                    public void onTool(String name, String detail, String status, String message, JSONObject say) {
                         if (!isStreamCurrent(runChatId, sid)) return;
                         String line = message != null && !message.isEmpty()
                                 ? message
                                 : (name != null ? name : "tool");
+                        VoiceMode.get(act).turnStep(runChatId, line, status, say);
                         showAgentActivity(runChatId,
                                 status != null && status.equals("running")
                                         ? "using " + line + "…"
@@ -933,6 +2068,7 @@ final class Conversations {
                         } else {
                             appendToChat(runChatId, "agent", text);
                         }
+                        speakLive(runChatId, text);
                         gotDelta = true;
                         bumpChatBusyWatchdog(runChatId);
                     }
@@ -947,7 +2083,18 @@ final class Conversations {
                                     runChatId, msg, openPath, images, documents, sid, true);
                             return;
                         }
+                        // A failed reply is kept for the retry button there.
                         finishChatResponse(runChatId, value);
+                    }
+
+                    @Override
+                    public void onConnectionLost(String message) {
+                        if (act.isDead()) return;
+                        if (!isStreamCurrent(runChatId, sid)) return;
+                        // Only the link: the computer may have the message and be working on
+                        // it. Ask it, and follow, finish or send again from what it says.
+                        setLastAgentMessageForChat(runChatId, "… reconnecting", false);
+                        act.saveHandler.postDelayed(() -> recheckSession(runChatId), 2_000L);
                     }
 
                     @Override
@@ -966,6 +2113,7 @@ final class Conversations {
                                     } else {
                                         clearStreaming(runChatId);
                                         appendToChat(runChatId, "warn", "stuck run cleared — send again");
+                                        recordFailedSend(runChatId, msg, openPath, images, documents);
                                     }
                                 }
 
@@ -974,14 +2122,95 @@ final class Conversations {
                                     if (act.isDead()) return;
                                     clearStreaming(runChatId);
                                     setLastAgentMessageForChat(runChatId, "error: " + message, true);
+                                    recordFailedSend(runChatId, msg, openPath, images, documents);
                                 }
                             });
                             return;
                         }
                         clearStreaming(runChatId);
                         setLastAgentMessageForChat(runChatId, "error: " + message, true);
+                        recordFailedSend(runChatId, msg, openPath, images, documents);
                     }
                 });
+    }
+
+    private void recordFailedSend(String chatId, String msg, String openPath,
+                                  JSONArray images, JSONArray documents) {
+        if (chatId == null) return;
+        failedSends.put(chatId, new FailedSend(msg, openPath, images, documents));
+        if (chatId.equals(act.activeChatId)) syncRetryButton();
+    }
+
+    private void clearFailedSend(String chatId) {
+        if (chatId == null || failedSends.remove(chatId) == null) return;
+        if (chatId.equals(act.activeChatId)) syncRetryButton();
+    }
+
+    /** Shows the retry button in the chat on screen when its last send failed. */
+    void syncRetryButton() {
+        String id = act.activeChatId;
+        boolean show = id != null && !isChatStreaming(id)
+                && (failedSends.containsKey(id) || ChatResend.failedTurn(chatLogPlain(id)) != null);
+        evalChatJs("showRetry(" + show + ")");
+    }
+
+    /**
+     * Sends the chat's failed message again, attachments and all. The failed reply's
+     * bubble is reused for the new answer, so the thread does not repeat the question.
+     * When the app no longer has what was sent (it was restarted, or the failure came
+     * before the send was kept), the message is taken from its bubble.
+     */
+    void retryFailedSend() {
+        final String chatId = act.activeChatId;
+        if (chatId == null || isChatStreaming(chatId)) return;
+        FailedSend f = failedSends.remove(chatId);
+        if (f == null) f = failedSendFromLog(chatId);
+        syncRetryButton();
+        if (f == null) return;
+        final FailedSend send = f;
+        markChatStreaming(chatId);
+        setLastAgentMessageForChat(chatId, "…", false);
+        act.syncThen(() -> dispatchChatStream(chatId, send.msg, send.openPath, send.images, send.documents, 0, false),
+                CHAT_SYNC_WAIT_MS);
+    }
+
+    /**
+     * The failed last turn of a chat rebuilt from its transcript: the text and image previews
+     * go again; files named in the bubble cannot, which is said. Attachments-only turns
+     * whose files are gone go back to the composer to be attached again. Null if none.
+     */
+    private FailedSend failedSendFromLog(String chatId) {
+        ChatResend.Turn turn = ChatResend.failedTurn(chatLogPlain(chatId));
+        if (turn == null) return null;
+        if (turn.isEmpty()) {
+            act.snackbar(turn.lost.isEmpty()
+                    ? "Nothing to send again — write the message again"
+                    : "Attach " + String.join(", ", turn.lost) + " again and send", true);
+            if (act.chatInput != null) act.chatInput.requestFocus();
+            return null;
+        }
+        JSONArray images = new JSONArray();
+        for (String[] img : turn.images) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("name", img[0]);
+                o.put("mimeType", "image/jpeg");
+                o.put("data", img[1]);
+                images.put(o);
+            } catch (Exception ignored) {
+                // a preview that cannot be put in JSON is left out
+            }
+        }
+        if (!turn.lost.isEmpty()) {
+            act.snackbar("Sent again without " + String.join(", ", turn.lost)
+                    + " — attach it again if the agent needs it", true);
+        } else if (!turn.images.isEmpty()) {
+            act.snackbar("Sent again with image previews (the originals were not kept)", false);
+        }
+        String openPath = act.scriptEditorPath != null && !act.scriptEditorPath.isEmpty()
+                ? act.scriptEditorPath
+                : act.openFile;
+        return new FailedSend(turn.text, openPath, images, new JSONArray());
     }
 
     boolean isPendingAgentReplyForChat(String chatId) {
@@ -1013,17 +2242,30 @@ final class Conversations {
         bumpStreamGen(chatId);
         setLastAgentMessageForChat(chatId, "… stopping", false);
         markChatStreaming(chatId);
+        // Stop frees the chat even when the computer cannot be reached (no network): the
+        // cancel goes on in the background, and a message can be sent again right away.
+        final boolean[] finished = {false};
+        final Runnable giveUp = () -> {
+            if (finished[0] || act.isDead()) return;
+            finished[0] = true;
+            finishStopChat(chatId, null);
+        };
+        act.saveHandler.postDelayed(giveUp, 3_000L);
         act.bridge.cancelChat(chatId, new BridgeClient.Callback<Boolean>() {
             @Override
             public void onSuccess(Boolean value) {
-                if (act.isDead()) return;
+                if (act.isDead() || finished[0]) return;
+                finished[0] = true;
+                act.saveHandler.removeCallbacks(giveUp);
                 // Cancel only — the bridge keeps conversation memory for this chatId.
                 finishStopChat(chatId, null);
             }
 
             @Override
             public void onError(String message) {
-                if (act.isDead()) return;
+                if (act.isDead() || finished[0]) return;
+                finished[0] = true;
+                act.saveHandler.removeCallbacks(giveUp);
                 finishStopChat(chatId, message);
             }
         });
@@ -1064,6 +2306,7 @@ final class Conversations {
         if (chatId == null) return;
         streamingChatIds.add(chatId);
         chatStreamLastBumpMs.put(chatId, System.currentTimeMillis());
+        if (chatId.equals(act.activeChatId)) syncRetryButton();
         refreshChatComposer();
         refreshChatTabs();
         act.saveHandler.removeCallbacks(chatBusyWatchdog);
@@ -1072,9 +2315,20 @@ final class Conversations {
 
     void clearStreaming(String chatId) {
         hideAgentActivity(chatId);
+        VoiceMode.get(act).turnEnded(chatId);
         if (chatId != null) {
             streamingChatIds.remove(chatId);
             chatStreamLastBumpMs.remove(chatId);
+            inFlight.remove(chatId);
+            waitingForHost.remove(chatId);
+            sessionRecheckCount.remove(chatId);
+            // Copies sync brought while this chat was answering.
+            if (!pendingChatAdopt.isEmpty()) {
+                final java.util.List<String> later = new java.util.ArrayList<>(pendingChatAdopt);
+                act.saveHandler.post(() -> {
+                    if (!act.isDead()) adoptChatFiles(later, java.util.Collections.emptyList());
+                });
+            }
         }
         refreshChatComposer();
         refreshChatTabs();
@@ -1132,8 +2386,29 @@ final class Conversations {
      * away are written into their chat so nothing is silently lost.
      */
     void resumeRunningSessions() {
+        resumeRunningSessions(false);
+    }
+
+    /** Finished sessions already weighed against their chat, by a hash of their state. */
+    private final java.util.HashMap<String, Integer> settledSessions = new java.util.HashMap<>();
+
+    /**
+     * {@code reattach}: the app is back in front, or the link is back. A stream that looked
+     * alive may have died silently meanwhile (a phone radio drops connections without a
+     * word), so every running chat is followed afresh; the host replays what it missed.
+     */
+    void resumeRunningSessions(boolean reattach) {
         if (!act.computers.hasHost() || !act.aiEnabled) return; // needs a computer and AI on
         if (act.bridge == null || act.restoring) return;
+        // Turns that waited for the computer: it may be back, ask about each.
+        if (reattach && !waitingForHost.isEmpty()) {
+            java.util.ArrayList<String> waiting = new java.util.ArrayList<>(waitingForHost);
+            waitingForHost.clear();
+            for (String id : waiting) {
+                sessionRecheckCount.remove(id);
+                recheckSession(id);
+            }
+        }
         act.bridge.listSessions(new BridgeClient.Callback<JSONObject>() {
             @Override
             public void onSuccess(JSONObject value) {
@@ -1148,18 +2423,27 @@ final class Conversations {
                     if (findChat(id) == null) continue;  // chat this app does not know
                     String status = o.optString("status", "");
                     String text = o.optString("text", "");
+                    if (waitingForHost.contains(id)) continue;  // recheckSession has it
                     if ("running".equals(status)) {
-                        if (isChatStreaming(id)) continue;  // already following
-                        String msg = o.optString("statusMessage", "");
-                        if (!text.isEmpty()) setLastAgentMessageForChat(id, text, false);
-                        else if (!msg.isEmpty()) setLastAgentMessageForChat(id, "… " + msg, false);
-                        followSession(id);
-                    } else if (!text.isEmpty() && chatLooksPending(id)) {
-                        // Finished, cancelled or interrupted while we were away.
-                        finishChatResponse(id, new BridgeClient.ChatResult(
-                                status.isEmpty() ? "finished" : status,
-                                text,
-                                o.isNull("error") ? null : o.optString("error", null)));
+                        if (isChatStreaming(id) && !reattach) continue;  // already following
+                        followSession(id);  // its snapshot brings the turn up to date
+                    } else if (isChatStreaming(id)) {
+                        // Ended while our stream was stuck: follow it once to collect the
+                        // result — unless this chat's own message has not gone out yet.
+                        if (reattach && sessionIsThisTurn(id, o)) followSession(id);
+                    } else if (!text.isEmpty() || !"finished".equals(status)) {
+                        // Finished, cancelled or interrupted while we were away. Checked once
+                        // per state of the computer's session: each check copies the chat's
+                        // whole log, and every return to the app redid it for every chat.
+                        String err = o.isNull("error") ? null : o.optString("error", null);
+                        int sig = (status + '\u0000' + text + '\u0000' + err + '\u0000'
+                                + o.optString("request", "")).hashCode();
+                        Integer seen = settledSessions.get(id);
+                        if (seen != null && seen == sig) continue;
+                        BridgeClient.ChatResult result = new BridgeClient.ChatResult(
+                                status.isEmpty() ? "finished" : status, text, err);
+                        if (applyHostTurn(id, o, true)) finishChatResponse(id, result);
+                        settledSessions.put(id, sig);
                     }
                 }
             }
@@ -1205,17 +2489,154 @@ final class Conversations {
         }
     }
 
-    /** True when this chat's last agent bubble is still a placeholder. */
-    private boolean chatLooksPending(String chatId) {
-        if (chatId == null) return false;
-        if (chatId.equals(act.activeChatId)) return isPendingAgentReply();
+    /** A labelled block in a transcript: a newline, then {@code label:} on a line of its own. */
+    private static final Pattern TURN_BLOCK =
+            Pattern.compile("\\n(?=(?:you|agent|tool|warn|error|system):\\n)");
+
+    /** Start of the last "you" block's body and its end, or null. */
+    private static int[] lastYouBody(String plain) {
+        if (plain == null) return null;
+        int idx = plain.lastIndexOf("\nyou:\n");
+        int start;
+        if (idx >= 0) start = idx + "\nyou:\n".length();
+        else if (plain.startsWith("you:\n")) start = "you:\n".length();
+        else return null;
+        Matcher m = TURN_BLOCK.matcher(plain);
+        int end = m.find(start) ? m.start() : plain.length();
+        return new int[]{start, end};
+    }
+
+    private static String collapse(String s) {
+        return s == null ? "" : s.trim().replaceAll("\\s+", " ");
+    }
+
+    /**
+     * Whether the computer's session (its {@code request}: the message, first 400 chars) is the
+     * turn this chat shows last. The bubble adds attachment lines and the computer may get a
+     * suffix, so the beginnings are compared.
+     */
+    private boolean sessionIsThisTurn(String chatId, JSONObject session) {
+        // A turn still going out has its id: an earlier turn with the same words is not it.
+        FailedSend sent = chatId != null ? inFlight.get(chatId) : null;
+        if (sent != null && hasTurnId(session) && !sentTurnMatches(sent, session)) return false;
+        String plain = chatLogPlain(chatId);
+        int[] you = lastYouBody(plain);
+        if (you == null || session == null) return false;
+        String y = collapse(plain.substring(you[0], you[1]));
+        String r = collapse(session.optString("request", ""));
+        if (r.isEmpty()) {
+            // Attachments only: the bubble lists them and nothing else.
+            return y.isEmpty() || y.startsWith("[[img:") || y.startsWith("Attached:")
+                    || y.startsWith("Reference:") || y.startsWith("Learning goal:")
+                    || y.startsWith("Folder:");
+        }
+        if (y.isEmpty()) return false;
+        int k = Math.min(80, Math.min(y.length(), r.length()));
+        return y.regionMatches(0, r, 0, k);
+    }
+
+    private static boolean hasTurnId(JSONObject session) {
+        return session != null && !session.optString("turnId", "").isEmpty();
+    }
+
+    /**
+     * Whether the computer's session is the turn this app sent: by the turn's id when the
+     * computer keeps one, else by the message as it was sent.
+     */
+    private static boolean sentTurnMatches(FailedSend sent, JSONObject session) {
+        if (sent == null || session == null) return false;
+        if (hasTurnId(session)) return session.optString("turnId", "").equals(sent.turnId);
+        return sentRequestMatches(sent.msg, session.optString("request", ""));
+    }
+
+    /** Whether the computer's session is for exactly this message (as it was sent). */
+    private static boolean sentRequestMatches(String msg, String request) {
+        if (msg == null || request == null) return false;
+        String m = msg.length() > 400 ? msg.substring(0, 400) : msg;
+        return m.equals(request);
+    }
+
+    /**
+     * Rewrites the chat's current turn — the reply and its tool steps after the last message
+     * sent — from the computer's record of it ({@code text}, {@code steps}, {@code statusMessage}),
+     * when that record is this turn and continues what is shown. That is how a reply written
+     * while the app was away (backgrounded, offline, killed) arrives whole, steps included.
+     * {@code done}: the run ended, so an empty reply shows its status or error. Returns whether
+     * anything changed.
+     */
+    boolean applyHostTurn(String chatId, JSONObject session, boolean done) {
+        if (session == null || !sessionIsThisTurn(chatId, session)) return false;
+        String plain = chatLogPlain(chatId);
+        int[] you = lastYouBody(plain);
+        if (you == null) return false;
+        // What the turn shows now.
+        String turn = plain.substring(you[1]);
+        String shown = null;
+        java.util.ArrayList<String> shownSteps = new java.util.ArrayList<>();
+        java.util.ArrayList<Integer> starts = new java.util.ArrayList<>();
+        Matcher m = TURN_BLOCK.matcher(turn);
+        while (m.find()) starts.add(m.start());
+        for (int i = 0; i < starts.size(); i++) {
+            String block = turn.substring(starts.get(i) + 1, i + 1 < starts.size() ? starts.get(i + 1) : turn.length());
+            int colon = block.indexOf(":\n");
+            String label = block.substring(0, colon);
+            String body = block.substring(colon + 2);
+            if ("agent".equals(label)) shown = body;
+            else if ("tool".equals(label)) shownSteps.add(body);
+        }
+        String hostText = session.optString("text", "");
+        String cur = shown != null ? shown.trim() : "";
+        boolean placeholder = isStandIn(cur);
+        if (!placeholder && !hostText.trim().startsWith(cur)) return false;
+
+        String body = hostText;
+        if (body.trim().isEmpty()) {
+            if (done) {
+                String err = session.isNull("error") ? "" : session.optString("error", "");
+                body = !err.isEmpty() ? "Agent error: " + err : "(" + session.optString("status", "finished") + ")";
+            } else {
+                String msg = session.optString("statusMessage", "");
+                body = msg.isEmpty() ? "…" : "… " + msg;
+            }
+        }
+        java.util.ArrayList<String> steps = new java.util.ArrayList<>();
+        JSONArray hostSteps = session.optJSONArray("steps");
+        if (hostSteps != null) {
+            for (int i = 0; i < hostSteps.length(); i++) {
+                JSONObject st = hostSteps.optJSONObject(i);
+                String line = st != null ? stripToolMarks(st.optString("message", "")).trim() : "";
+                if (!line.isEmpty()) steps.add(line);
+            }
+        }
+        // The computer keeps only a long run's latest steps: never show fewer than were shown.
+        if (steps.size() < shownSteps.size()) steps = shownSteps;
+        if (body.equals(shown) && steps.equals(shownSteps)) return false;
+
+        StringBuilder next = new StringBuilder(plain.length() + body.length());
+        next.append(plain, 0, you[1]).append("\nagent:\n").append(body);
+        for (String line : steps) next.append("\ntool:\n").append(line);
+        writeChatLog(chatId, next.toString());
+        return true;
+    }
+
+    /** Replaces a chat's whole transcript, on screen too when it is the chat shown. */
+    private void writeChatLog(String chatId, String plain) {
+        boolean visible = chatId == null || chatId.equals(act.activeChatId);
+        if (visible) {
+            act.chatPlain.setLength(0);
+            act.chatPlain.append(plain);
+            evalChatJs("setAll(" + JSONObject.quote(plain) + ")");
+            syncActiveFromUi();
+            act.persistence.scheduleSave();
+            refreshChatComposer();
+            return;
+        }
         ChatSession c = findChat(chatId);
-        if (c == null || c.log == null) return false;
-        String log = c.log.toString();
-        int idx = log.lastIndexOf("\nagent:\n");
-        String tail = idx >= 0 ? log.substring(idx + "\nagent:\n".length()) : log;
-        tail = tail.trim();
-        return tail.isEmpty() || tail.startsWith("…");
+        if (c == null) return;
+        c.log.setLength(0);
+        c.log.append(plain);
+        c.updatedAt = System.currentTimeMillis();
+        act.persistence.scheduleSave();
     }
 
     /** How many times a lost connection is re-probed before the chat is written off. */
@@ -1228,6 +2649,7 @@ final class Conversations {
      */
     private void recheckSession(String chatId) {
         if (chatId == null || act.bridge == null) return;
+        if (!isChatStreaming(chatId)) return;  // the turn ended (stopped, finished) meanwhile
         final int tries = sessionRecheckCount.containsKey(chatId)
                 ? sessionRecheckCount.get(chatId) : 0;
         act.bridge.listSessions(new BridgeClient.Callback<JSONObject>() {
@@ -1235,6 +2657,7 @@ final class Conversations {
             public void onSuccess(JSONObject value) {
                 if (act.isDead()) return;
                 sessionRecheckCount.remove(chatId);
+                if (!isChatStreaming(chatId)) return;
                 org.json.JSONArray arr = value.optJSONArray("sessions");
                 JSONObject found = null;
                 if (arr != null) {
@@ -1246,19 +2669,44 @@ final class Conversations {
                         }
                     }
                 }
-                if (found != null && "running".equals(found.optString("status", ""))) {
+                final FailedSend sent = inFlight.get(chatId);
+                boolean ours = found != null && (sent != null
+                        ? sentTurnMatches(sent, found)
+                        : sessionIsThisTurn(chatId, found));
+                if (found != null && "running".equals(found.optString("status", ""))
+                        && (sent == null || ours || !hasTurnId(found))) {
                     followSession(chatId);
                     return;
                 }
-                bumpStreamGen(chatId);
-                if (found != null && !found.optString("text", "").isEmpty()) {
+                if (ours) {
+                    // It ended while we were not listening: show it as the computer has it.
+                    bumpStreamGen(chatId);
+                    applyHostTurn(chatId, found, true);
                     finishChatResponse(chatId, new BridgeClient.ChatResult(
                             found.optString("status", "finished"),
                             found.optString("text", ""),
                             found.isNull("error") ? null : found.optString("error", null)));
+                    return;
+                }
+                if (sent != null && sent.resends < MAX_RESENDS) {
+                    // The computer never got the message: the link was down when it went.
+                    sent.resends++;
+                    setLastAgentMessageForChat(chatId, "… sending again", false);
+                    dispatchChatStream(chatId, sent.msg, sent.openPath, sent.images, sent.documents, 0, false);
+                    return;
+                }
+                bumpStreamGen(chatId);
+                clearStreaming(chatId);
+                if (sent != null) {
+                    setLastAgentMessageForChat(chatId, "(not sent — " + act.computers.workspaceName()
+                            + " did not get this message; tap retry)", true);
+                    recordFailedSend(chatId, sent.msg, sent.openPath, sent.images, sent.documents);
                 } else {
-                    clearStreaming(chatId);
-                    appendToChat(chatId, "warn", "chat timed out — try send again");
+                    // Neither running nor finished on the computer, and nothing of ours to
+                    // send again (the app was restarted meanwhile).
+                    setLastAgentMessageForChat(chatId, "(interrupted — send again)", true);
+                    // Retry takes the message from its bubble.
+                    if (chatId.equals(act.activeChatId)) syncRetryButton();
                 }
             }
 
@@ -1268,10 +2716,14 @@ final class Conversations {
                 // Bridge unreachable — tailnet down, most likely. Keep the session
                 // marked live and keep probing; the agent is still working.
                 if (tries + 1 >= SESSION_RECHECK_LIMIT) {
+                    // Stop probing; the turn goes on when the computer is back (the app
+                    // coming to the front, the health check or the push channel reconnecting).
                     sessionRecheckCount.remove(chatId);
                     bumpStreamGen(chatId);
-                    clearStreaming(chatId);
-                    appendToChat(chatId, "warn", "lost the connection to " + act.computers.workspaceName() + " — reopen to reattach");
+                    waitingForHost.add(chatId);
+                    markChatStreaming(chatId);
+                    setLastAgentMessageForChat(chatId, "… waiting for " + act.computers.workspaceName()
+                            + " — this continues when it is reachable", false);
                     return;
                 }
                 sessionRecheckCount.put(chatId, tries + 1);
@@ -1291,6 +2743,19 @@ final class Conversations {
             private boolean gotDelta = false;
 
             @Override
+            public boolean onSnapshot(JSONObject snapshot) {
+                if (!isStreamCurrent(chatId, sid)) return true;
+                // Text, tool steps and status as they are now, whatever was missed meanwhile.
+                applyHostTurn(chatId, snapshot, false);
+                String msg = snapshot.optString("statusMessage", "");
+                if (!msg.isEmpty()) showAgentActivity(chatId, msg);
+                gotDelta = !snapshot.optString("text", "").isEmpty()
+                        || (snapshot.optJSONArray("steps") != null && snapshot.optJSONArray("steps").length() > 0);
+                bumpChatBusyWatchdog(chatId);
+                return true;
+            }
+
+            @Override
             public void onStatus(String message) {
                 if (!isStreamCurrent(chatId, sid)) return;
                 if (message == null || message.isEmpty()) return;
@@ -1302,10 +2767,11 @@ final class Conversations {
             }
 
             @Override
-            public void onTool(String name, String detail, String status, String message) {
+            public void onTool(String name, String detail, String status, String message, JSONObject say) {
                 if (!isStreamCurrent(chatId, sid)) return;
                 String line = message != null && !message.isEmpty()
                         ? message : (name != null ? name : "tool");
+                VoiceMode.get(act).turnStep(chatId, line, status, say);
                 showAgentActivity(chatId,
                         "running".equals(status) ? "using " + line + "…" : line);
                 appendToolStepForChat(chatId, line, status);
@@ -1322,6 +2788,7 @@ final class Conversations {
                 } else {
                     appendToChat(chatId, "agent", text);
                 }
+                speakLive(chatId, text);
                 gotDelta = true;
                 bumpChatBusyWatchdog(chatId);
             }
@@ -1374,8 +2841,10 @@ final class Conversations {
                     markChatStreaming(id);
                 }
                 if (act.activeChatId != null && !live.contains(act.activeChatId) && isPendingAgentReply()) {
-                    setLastAgentMessage("(interrupted — send again)", true);
-                    clearStreaming(act.activeChatId);
+                    // Not running is not lost: it may have finished while the app was away,
+                    // or not have gone out yet. The computer's record of the chat decides.
+                    markChatStreaming(act.activeChatId);
+                    recheckSession(act.activeChatId);
                 }
             }
 
@@ -1401,9 +2870,10 @@ final class Conversations {
         if (act.chatComposerShell != null) act.chatComposerShell.setVisibility(View.VISIBLE);
         refreshAttachRow();
         if (act.sendButton != null) {
+            // One action at a time: while this chat answers, Stop stands where Send was.
             act.sendButton.setEnabled(!thisStreaming);
-            act.sendButton.setAlpha(thisStreaming ? 0.45f : 1f);
-            act.sendButton.setVisibility(View.VISIBLE);
+            act.sendButton.setAlpha(1f);
+            act.sendButton.setVisibility(thisStreaming ? View.GONE : View.VISIBLE);
             act.sendButton.setClickable(!thisStreaming);
         }
         if (act.stopButton != null) {
@@ -1415,6 +2885,8 @@ final class Conversations {
             boolean showStop = thisStreaming || isPendingAgentReply();
             act.stopButton.setVisibility(showStop ? View.VISIBLE : View.GONE);
         }
+        // The floating mini chat mirrors this chat: the same Stop in place of Send.
+        if (act.miniChat != null) act.miniChat.setBusy(thisStreaming || isPendingAgentReply());
         act.chatView.refreshChatRunBanner();
     }
 
@@ -1485,8 +2957,11 @@ final class Conversations {
         Matcher m = CHAT_MESSAGE_START.matcher("\n" + rest);
         int end = plain.length();
         if (m.find()) {
-            // m.start() indexes into ("\n" + rest); body length inside rest is m.start().
-            end = start + Math.max(0, m.start());
+            // m.start() indexes into ("\n" + rest): the newline found there is the one that
+            // separates the body from the next block, at rest[m.start() - 1]. It is not part
+            // of the body: counting it in made every rewrite of a reply that has tool steps
+            // after it swallow the separator ("…done.tool:").
+            end = start + Math.max(0, m.start() - 1);
         }
         return new int[]{start, end};
     }
@@ -1569,7 +3044,7 @@ final class Conversations {
         String rest = plain.substring(start);
         Matcher m = CHAT_MESSAGE_START.matcher("\n" + rest);
         if (m.find()) {
-            return rest.substring(0, Math.max(0, m.start()));
+            return rest.substring(0, Math.max(0, m.start() - 1));
         }
         return rest;
     }
@@ -1677,11 +3152,13 @@ final class Conversations {
      * Trims at a message boundary so the retained text stays parseable.
      */
     private static final Pattern CHAT_MESSAGE_START =
-            Pattern.compile("\\n(?=(?:you|agent|tool|warn|error|system):)");
+            Pattern.compile("\\n(?=(?:you|agent|tool|warn|error|system):\\n)");
 
     private static void trimChatLog(StringBuilder log) {
         if (log.length() <= MAX_CHAT_LOG_CHARS) return;
         int cut = log.length() - MAX_CHAT_LOG_CHARS;
+        // A label counts only alone on its line ("agent:" then a newline, as it is written):
+        // a reply quoting "error: expected ';'" is not a new message.
         // Must cut at a message start, not just any newline: message bodies contain
         // newlines, and the chat view re-labels an unlabelled leading fragment as an
         // agent turn — so a mid-body cut would show your own words as the agent's.

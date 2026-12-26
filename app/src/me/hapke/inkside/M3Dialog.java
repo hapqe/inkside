@@ -31,21 +31,22 @@ import android.widget.TextView;
  * changing the class name. Works from any view, not just the activity.
  */
 final class M3Dialog extends Dialog {
-    /** Theme colours, set by the activity whenever the app theme changes. */
-    static int surface = 0xFF26252E;
-    static int onSurface = 0xFFE6E1E9;
-    static int onSurfaceVariant = 0xFFCAC4D0;
-    static int primary = 0xFFBAC3FF;
-    static int primaryContainer = 0xFF3F51B5;
-    static int onPrimaryContainer = 0xFFE8EAF6;
-    static int surfaceHighest = 0xFF31303A;
-    static int outlineVariant = 0xFF49454F;
+    /** Theme colours, set by the activity whenever the app theme changes; start in the current theme. */
+    static int surface = ThemeConfig.current().surfaceContainerHigh | 0xFF000000;
+    static int onSurface = ThemeConfig.current().onSurface;
+    static int onSurfaceVariant = ThemeConfig.current().onSurfaceVariant;
+    static int primary = ThemeConfig.current().primary;
+    static int primaryContainer = ThemeConfig.current().primaryContainer;
+    static int onPrimaryContainer = ThemeConfig.current().onPrimaryContainer;
+    static int surfaceHighest = ThemeConfig.current().surfaceContainerHighest;
+    static int outlineVariant = ThemeConfig.current().outlineVariant;
     /**
      * Material 3's error roles, for the dark or the light scheme by the theme's text colour:
-     * the dark scheme's pale red is barely visible on a light surface. Set by
+     * the dark scheme's red is barely visible on a light surface. {@code ERROR} is a stronger
+     * red than Material's dark role, whose pale pink did not read as red on a delete button. Set by
      * {@link #setPalette}; read by {@link M3Menu} and the rest for "Delete" and the like.
      */
-    static int ERROR = 0xFFF2B8B5;
+    static int ERROR = 0xFFFF6B60;
     static int ERROR_CONTAINER = 0xFF8C1D18;
     static int ON_ERROR_CONTAINER = 0xFFF9DEDC;
 
@@ -62,7 +63,7 @@ final class M3Dialog extends Dialog {
         M3Dialog.outlineVariant = outlineVariant;
         // Dark text means a light theme.
         boolean light = android.graphics.Color.luminance(onSurface | 0xFF000000) < 0.5f;
-        ERROR = light ? 0xFFB3261E : 0xFFF2B8B5;
+        ERROR = light ? 0xFFB3261E : 0xFFFF6B60;
         ERROR_CONTAINER = light ? 0xFFF9DEDC : 0xFF8C1D18;
         ON_ERROR_CONTAINER = light ? 0xFF410E0B : 0xFFF9DEDC;
     }
@@ -88,7 +89,8 @@ final class M3Dialog extends Dialog {
         w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         w.setWindowAnimations(0);
-        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | (field != null ? WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE : 0));
         // The app runs without system bars; a dialog window must not bring them back.
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = w.getInsetsController();
@@ -105,6 +107,56 @@ final class M3Dialog extends Dialog {
             card.setAlpha(0f);
             card.post(() -> Motion.popIn(card, card.getWidth() / 2f, card.getHeight() / 2f, 16f));
         }
+        focusField();
+    }
+
+    /** See {@link Builder#requireText}. */
+    private void askFor(EditText field, TextView ok) {
+        this.field = field;
+        Runnable sync = () -> {
+            boolean ready = field.getText().toString().trim().length() > 0;
+            ok.setEnabled(ready);
+            ok.setAlpha(ready ? 1f : 0.38f);
+        };
+        sync.run();
+        field.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                sync.run();
+            }
+        });
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        field.setOnEditorActionListener((v, action, ev) -> {
+            // A hardware Enter arrives as key down and key up: once is enough.
+            if (ev != null && ev.getAction() != android.view.KeyEvent.ACTION_DOWN) return true;
+            if (ok.isEnabled()) ok.performClick();
+            return true;
+        });
+    }
+
+    private EditText field;
+
+    private void focusField() {
+        if (field == null) return;
+        field.requestFocus();
+        askForKeyboard(6);
+    }
+
+    /** The keyboard call is ignored until the window has the focus: asked again until it has. */
+    private void askForKeyboard(int tries) {
+        field.postDelayed(() -> {
+            if (!isShowing()) return;
+            if (!field.hasWindowFocus() || !field.isFocused()) {
+                field.requestFocus();
+                if (tries > 0) askForKeyboard(tries - 1);
+                return;
+            }
+            android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager)
+                    getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(field, 0);
+        }, 150L);
     }
 
     /** Drops the card away first, then really closes. */
@@ -145,6 +197,8 @@ final class M3Dialog extends Dialog {
         private DialogInterface.OnClickListener neutralListener;
         private DialogInterface.OnDismissListener dismissListener;
         private boolean cancelable = true;
+        private EditText required;
+        private boolean positiveStays;
 
         Builder(Context context) {
             this.context = context;
@@ -196,6 +250,21 @@ final class M3Dialog extends Dialog {
 
         Builder setCancelable(boolean c) {
             cancelable = c;
+            return this;
+        }
+
+        /**
+         * The dialog asks for {@code field}: it opens focused with the keyboard up, the positive
+         * button waits until something is typed, and the keyboard's Done presses it.
+         */
+        Builder requireText(EditText field) {
+            required = field;
+            return this;
+        }
+
+        /** The positive button leaves the dialog open: its listener closes it when it is done. */
+        Builder keepOpen() {
+            positiveStays = true;
             return this;
         }
 
@@ -315,10 +384,12 @@ final class M3Dialog extends Dialog {
                 }
                 if (positive != null) {
                     boolean destructive = isDestructive(positive);
-                    buttons.addView(button(context, positive, true, destructive, v -> {
+                    TextView ok = button(context, positive, true, destructive, v -> {
                         if (positiveListener != null) positiveListener.onClick(d, DialogInterface.BUTTON_POSITIVE);
-                        d.dismiss();
-                    }, den));
+                        if (!positiveStays) d.dismiss();
+                    }, den);
+                    buttons.addView(ok);
+                    if (required != null) d.askFor(required, ok);
                 }
                 col.addView(buttons, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -332,7 +403,7 @@ final class M3Dialog extends Dialog {
             root.addView(col, clp);
 
             d.setContentView(root);
-            SketchStyle.watch(root);
+            ThemeGuard.watch(root);
             // Fields in a dialog: the card centres in what the keyboard leaves free, moving
             // with the keyboard as it slides (the window itself is often not resized).
             KeyboardInsets.follow(root, px -> root.setPadding(

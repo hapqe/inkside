@@ -130,6 +130,31 @@ final class UndoScrubber {
         }
     }
 
+    /**
+     * A quick swipe: one step back ({@code dir} < 0) or forward, whatever the scrubber
+     * went through on the way. With the scrubber closed it simply undoes or redoes once.
+     */
+    void undoSwipe(int dir, boolean scrubbing) {
+        if (act.canvas == null) return;
+        if (!scrubbing) {
+            if (dir < 0 && act.canvas.undoDepth() > 0) act.canvas.undo();
+            else if (dir > 0 && act.canvas.redoDepth() > 0) act.canvas.redo();
+            else return;
+            act.canvas.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+            act.persistence.scheduleSave();
+            return;
+        }
+        int target = dir < 0 ? -1 : 1;
+        while (undoScrubApplied < target && act.canvas.redoDepth() > 0) {
+            act.canvas.redo();
+            undoScrubApplied++;
+        }
+        while (undoScrubApplied > target && act.canvas.undoDepth() > 0) {
+            act.canvas.undo();
+            undoScrubApplied--;
+        }
+    }
+
     void endUndoScrub() {
         if (act.undoScrub == null) return;
         boolean changed = undoScrubApplied != 0;

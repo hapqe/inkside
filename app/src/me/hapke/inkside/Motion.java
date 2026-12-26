@@ -31,18 +31,18 @@ final class Motion {
     static final TimeInterpolator STANDARD = new PathInterpolator(0.2f, 0f, 0f, 1f);
 
     /**
-     * Emphasized decelerate with a soft bump past the end: the scrubber card's
-     * {@code 0.82 + 0.18e + 0.035 sin(πe)} scale curve, normalised so it works for
-     * any start and end value.
+     * Emphasized decelerate with a barely visible bump past the end: things land softly
+     * rather than bounce. (It was three times as strong; with every menu, card and button
+     * on it the app wobbled.)
      */
     static final TimeInterpolator LAND = t -> {
         float e = EMPHASIZED_DECELERATE.getInterpolation(t);
-        return e + 0.19f * (float) Math.sin(Math.PI * e);
+        return e + 0.06f * (float) Math.sin(Math.PI * e);
     };
 
-    static final long ENTER_MS = 300L;
-    static final long EXIT_MS = 170L;
-    static final long CHANGE_MS = 260L;
+    static final long ENTER_MS = 240L;
+    static final long EXIT_MS = 140L;
+    static final long CHANGE_MS = 220L;
 
     /**
      * A card arriving: fades in over the first ~45% while it scales up from 88%
@@ -238,13 +238,51 @@ final class Motion {
         ObjectAnimator up = ObjectAnimator.ofPropertyValuesHolder(v,
                 PropertyValuesHolder.ofFloat(View.SCALE_X, 1f),
                 PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f));
-        up.setDuration(320);
+        up.setDuration(240);
         up.setInterpolator(LAND);
         sla.addState(new int[] {android.R.attr.state_pressed}, down);
         AnimatorSet idle = new AnimatorSet();
         idle.play(up);
         sla.addState(new int[0], idle);
         v.setStateListAnimator(sla);
+    }
+
+    /** How stiffly a released panel settles (1/s): at rest after about a quarter of a second. */
+    private static final float SETTLE_OMEGA = 24f;
+
+    /** Gets each position of a {@link #settle} on its way. */
+    interface Position {
+        void at(float x);
+    }
+
+    /**
+     * Something dragged and let go: goes on from {@code from} at the finger's own speed
+     * ({@code velocity}, px/s, signed) and comes to rest at {@code to} without swinging past
+     * it. A fixed-time slide starts over from standstill or jumps ahead of the finger, which
+     * is what makes a panel feel detached from the hand. Not started yet; the caller adds its
+     * listeners and starts it.
+     */
+    static ValueAnimator settle(float from, float to, float velocity, Position each) {
+        final float a = from - to;
+        final float b = velocity + SETTLE_OMEGA * a;
+        // Long enough for the rest to be under half a pixel.
+        float t = 0.12f;
+        while (t < 0.6f && Math.abs(settleOffset(a, b, t)) > 0.5f) t += 0.02f;
+        final float seconds = t;
+        ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+        anim.setDuration(Math.round(seconds * 1000f));
+        anim.setInterpolator(null);
+        anim.addUpdateListener(v -> {
+            float x = settleOffset(a, b, (float) v.getAnimatedValue() * seconds);
+            // Never past the end: a side panel has a hard edge.
+            if (x * a < 0f) x = 0f;
+            each.at(to + x);
+        });
+        return anim;
+    }
+
+    private static float settleOffset(float a, float b, float t) {
+        return (a + b * t) * (float) Math.exp(-SETTLE_OMEGA * t);
     }
 
     private static float dp(View v, float dp) {

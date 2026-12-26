@@ -30,14 +30,32 @@ final class SettingsPanel {
 
     /** Bridge URL typed but not yet applied, so a card repopulate does not lose it. */
 
-    /** Model aliases the bridge accepts; it maps them onto the active provider. */
-    private static final String[] MODEL_NAMES = {"haiku", "sonnet", "opus"};
-    private static final String[] MODEL_LABELS = {"Haiku", "Sonnet", "Opus"};
     /** Last /agent/settings answer, so a card repopulate does not blank the AI section. */
     private JSONObject agentSettings = null;
     /** Transient line under the AI pickers ("switching…", errors); null → derived. */
     private String agentSettingsNote = null;
     private boolean agentSettingsBusy = false;
+    /** Aqueduct key being typed (kept across a card repopulate), and whether it is open. */
+    private String aqueductDraft = "";
+    private boolean aqueductEditing = false;
+    private boolean aqueductBusy = false;
+    /** The computer's Claude Code login (GET /agent/claude-login); null until it answered. */
+    private JSONObject claudeLogin = null;
+    /** The computer does not let this device sign it in (an older one, or not the owner's token). */
+    private boolean claudeLoginHidden = false;
+    private boolean claudeLoginBusy = false;
+
+    /** The pages of Settings, as the overview lists them. */
+    private static final String APPEARANCE = "Appearance", GESTURES = "Gestures", PEN = "Pen", NOTES = "Notes",
+            AI = "AI", VOICE = "Voice and dictation", ASSISTANT = "AI assistant",
+            EXTENSIONS = "Extensions", COMPUTERS = "Computers";
+    /** The page on screen; null is the overview. Kept while its rows are filled again. */
+    private String page;
+    private ScrollView optionsScroller;
+    /** Where the overview was scrolled to, for the way back. */
+    private int overviewScroll;
+    /** A page is never lower than the overview it came from: the card keeps its height. */
+    private int overviewHeight;
 
     SettingsPanel(MainActivity act) {
         this.act = act;
@@ -49,6 +67,9 @@ final class SettingsPanel {
             return;
         }
         if (act.rootLayout == null) return;
+        page = null;
+        overviewScroll = 0;
+        overviewHeight = 0;
 
         FrameLayout overlay = new FrameLayout(act);
         overlay.setClickable(true);
@@ -80,12 +101,18 @@ final class SettingsPanel {
                 // Cap tall content so the dialog stays mid-screen on short displays.
                 super.onMeasure(widthSpec,
                         MeasureSpec.makeMeasureSpec(maxScrollH, MeasureSpec.AT_MOST));
+                if (page == null) {
+                    overviewHeight = getMeasuredHeight();
+                } else if (getMeasuredHeight() < overviewHeight) {
+                    super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(overviewHeight, MeasureSpec.EXACTLY));
+                }
             }
         };
         scroller.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         scroller.setVerticalFadingEdgeEnabled(true);
         scroller.setFadingEdgeLength(act.dp(24));
         scroller.setClipToPadding(false);
+        optionsScroller = scroller;
 
         LinearLayout card = new LinearLayout(act);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -96,7 +123,10 @@ final class SettingsPanel {
 
         populateOptionsCard(card);
         act.optionsCard = card;
-        if (act.computers.hasHost() && act.aiEnabled) refreshAgentSettings(null);
+        if (act.computers.hasHost() && act.aiEnabled) {
+            refreshAgentSettings(null);
+            refreshClaudeLogin();
+        }
 
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
                 act.cardWidth(440), ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -130,43 +160,127 @@ final class SettingsPanel {
     }
 
     void populateOptionsCard(LinearLayout card) {
+        // What a page shows can go away under it (AI switched off, the computer unlinked).
+        if (page != null && !pageThere(page)) page = null;
         card.removeAllViews();
         refreshOptionsShell();
+        if (page == null) {
+            fillOverview(card);
+            return;
+        }
+        switch (page) {
+            case APPEARANCE: fillAppearance(card); break;
+            case GESTURES: fillGestures(card); break;
+            case PEN: fillPen(card); break;
+            case NOTES: fillNotes(card); break;
+            case AI: fillAi(card); break;
+            case VOICE: {
+                List<View> rows = voiceModeRows();
+                card.addView(settingsGroup("Voice mode", rows.toArray(new View[0])));
+                card.addView(settingsGroup("Dictation", dictationWordsBlock()));
+                break;
+            }
+            case ASSISTANT:
+                card.addView(settingsGroup(null, agentSettingsRows()));
+                card.addView(agentSettingsStatus());
+                break;
+            case EXTENSIONS: card.addView(settingsGroup(null, act.extensions.settingsRows())); break;
+            case COMPUTERS: card.addView(settingsGroup(null, act.computers.settingsRows())); break;
+            default: break;
+        }
+    }
 
-        LinearLayout themeBlock = new LinearLayout(act);
-        themeBlock.setOrientation(LinearLayout.VERTICAL);
-        themeBlock.addView(settingsItem(R.drawable.ic_palette, "Theme",
-                "Colours for the whole app and the canvas", null, null), MainActivity.matchWrap());
-        themeBlock.addView(themeSwatchRow(card), MainActivity.matchWrap());
-        card.addView(settingsGroup("Appearance", themeBlock));
+    private boolean pageThere(String p) {
+        return !(VOICE.equals(p) || ASSISTANT.equals(p)) || (act.aiEnabled && act.computers.hasHost());
+    }
 
-        card.addView(settingsGroup("Gestures",
+    /** What there is to set: a row per page, saying how it stands. */
+    private void fillOverview(LinearLayout card) {
+        ThemeConfig.AppTheme theme = ThemeConfig.appThemeById(act.appThemeId);
+        card.addView(settingsGroup(null,
+                pageRow(R.drawable.ic_palette, APPEARANCE, theme.label),
+                pageRow(R.drawable.ic_undo, GESTURES, "Undo, documents, four-finger swipes"),
+                pageRow(R.drawable.ic_ink, PEN, "Palm rejection, shapes, pen buttons"),
+                pageRow(R.drawable.ic_description, NOTES, "Undo history, handwriting")));
+        String model = act.modelChoice.fixed ? null : act.modelChoice.label(act.modelChoice.deviceModel());
+        card.addView(settingsGroup(null,
+                pageRow(R.drawable.ic_smart_toy, AI, !act.aiEnabled ? "Off"
+                        : act.learningMode ? "On, with Learning Mode" : "On"),
+                pageThere(ASSISTANT) ? pageRow(R.drawable.ic_model, ASSISTANT, model != null ? model : "Model and sign-in") : null,
+                pageThere(VOICE) ? pageRow(R.drawable.ic_volume_up, VOICE,
+                        VoiceMode.voiceLabel(VoiceMode.get(act).voice())) : null));
+        card.addView(settingsGroup(null,
+                pageRow(R.drawable.ic_extension, EXTENSIONS, "Add-ons and their logins"),
+                pageRow(R.drawable.ic_sync, COMPUTERS,
+                        act.computers.hasHost() ? act.computers.workspaceName() : "Link your computer")));
+    }
+
+    private View pageRow(int icon, String name, String now) {
+        ImageView chevron = new ImageView(act);
+        chevron.setImageResource(R.drawable.ic_chevron_right);
+        ThemeGuard.bind(chevron, t -> chevron.setColorFilter(t.onSurfaceVariant, PorterDuff.Mode.SRC_IN));
+        LinearLayout row = settingsItem(icon, name, now, chevron, v -> openPage(name));
+        row.setMinimumHeight(act.dp(64));
+        row.setPadding(row.getPaddingLeft(), act.dp(MainActivity.SPACE_SM), row.getPaddingRight(), act.dp(MainActivity.SPACE_SM));
+        return row;
+    }
+
+    /** Opens a page ({@code null}: back to the overview); its rows come in from that side. */
+    private void openPage(String next) {
+        LinearLayout card = act.optionsCard;
+        if (card == null || java.util.Objects.equals(next, page)) return;
+        if (page == null && optionsScroller != null) overviewScroll = optionsScroller.getScrollY();
+        page = next;
+        act.penMapListening = 0;
+        act.hideSoftKeyboard();
+        populateOptionsCard(card);
+        final int y = next == null ? overviewScroll : 0;
+        if (optionsScroller != null) {
+            final ScrollView scroller = optionsScroller;
+            scroller.scrollTo(0, y);
+            scroller.post(() -> scroller.scrollTo(0, y));
+        }
+        card.animate().cancel();
+        card.setAlpha(0f);
+        card.setTranslationX(act.dp(next == null ? -24 : 24));
+        card.animate().alpha(1f).translationX(0f).setDuration(Motion.CHANGE_MS)
+                .setInterpolator(Motion.STANDARD).start();
+    }
+
+    /** Android back inside Settings: a page goes back to the overview. */
+    boolean backFromPage() {
+        if (act.optionsCard == null || page == null) return false;
+        openPage(null);
+        return true;
+    }
+
+    private void fillAppearance(LinearLayout card) {
+        // The kind in use comes first, so the theme picked is on screen.
+        boolean light = ThemeConfig.appThemeById(act.appThemeId).light;
+        card.addView(settingsGroup(light ? "Light themes" : "Dark themes", themeSwatchRow(light)));
+        card.addView(settingsGroup(light ? "Dark themes" : "Light themes", themeSwatchRow(!light)));
+    }
+
+    private void fillGestures(LinearLayout card) {
+        card.addView(settingsGroup("Three fingers",
                 settingsSwitchItem(R.drawable.ic_undo, "Three-finger undo",
-                        "Drag three fingers left or right to step back and forward through your changes",
+                        "Swipe three fingers left for one undo, right for one redo. Keep them down and drag to step through your changes",
                         act.canvas == null || act.canvas.isThreeFingerUndo(), on -> {
                             if (act.canvas != null) act.canvas.setThreeFingerUndo(on);
                             act.persistence.scheduleSave();
                         }),
-                settingsSwitchItem(R.drawable.ic_chat, "Two-finger swipe: chat",
-                        "Swipe two fingers sideways anywhere to pull the chat out or push it away",
-                        act.twoFingerChatSwipe, on -> {
-                            act.twoFingerChatSwipe = on;
-                            act.persistence.scheduleSave();
-                        }),
                 settingsSwitchItem(R.drawable.ic_description, "Three-finger document switcher",
-                        "Slide three fingers up or down to pick a recent document; lift to open it",
+                        "Swipe three fingers up or down to flip between your last two documents. Keep them down and slide to pick a recent one",
                         act.canvas == null || act.canvas.isThreeFingerDocs(), on -> {
                             if (act.canvas != null) act.canvas.setThreeFingerDocs(on);
                             act.persistence.scheduleSave();
-                        }),
-                settingsSwitchItem(R.drawable.ic_star, "Three-finger tap: quick favorites",
-                        "Tap with three fingers to open your quick favorites there; tap one to use it",
-                        act.canvas == null || act.canvas.isThreeFingerFavorites(), on -> {
-                            if (act.canvas != null) act.canvas.setThreeFingerFavorites(on);
-                            act.persistence.scheduleSave();
                         })));
 
-        card.addView(settingsGroup("Stylus",
+        card.addView(settingsGroup("Four fingers", act.gestureActions.settingsRows()));
+    }
+
+    private void fillPen(LinearLayout card) {
+        card.addView(settingsGroup(null,
                 settingsSwitchItem(R.drawable.ic_back_hand, "Palm rejection",
                         "Ignore your hand resting on the screen while the pen is near",
                         act.canvas == null || act.canvas.isPalmRejection(), on -> {
@@ -174,7 +288,7 @@ final class SettingsPanel {
                             act.persistence.scheduleSave();
                         }),
                 settingsSwitchItem(R.drawable.ic_shapes, "Hold to snap shapes",
-                        null,
+                        "Keep the pen still at the end of a line, circle or box to straighten it",
                         act.canvas == null || act.canvas.isShapeSnapEnabled(), on -> {
                             if (act.canvas != null) act.canvas.setShapeSnapEnabled(on);
                             act.persistence.scheduleSave();
@@ -187,7 +301,9 @@ final class SettingsPanel {
                         }),
                 act.penTools.penButtonMapRow(card, true),
                 act.penTools.penButtonMapRow(card, false)));
+    }
 
+    private void fillNotes(LinearLayout card) {
         List<View> notes = new ArrayList<>();
         notes.add(settingsSwitchItem(R.drawable.ic_history, "Keep undo history",
                 "Undo still works after you close and reopen a document",
@@ -199,8 +315,10 @@ final class SettingsPanel {
                 }));
         View handwritingItem = handwritingSettingsItem();
         if (handwritingItem != null) notes.add(handwritingItem);
-        card.addView(settingsGroup("Notes", notes.toArray(new View[0])));
+        card.addView(settingsGroup(null, notes.toArray(new View[0])));
+    }
 
+    private void fillAi(LinearLayout card) {
         List<View> ai = new ArrayList<>();
         ai.add(settingsSwitchItem(R.drawable.ic_smart_toy, "AI features",
                 act.aiEnabled
@@ -238,13 +356,284 @@ final class SettingsPanel {
                 refreshLearningProgress();
             }
         }
-        card.addView(settingsGroup("AI", ai.toArray(new View[0])));
-        if (act.computers.hasHost() && act.aiEnabled) {
-            card.addView(settingsGroup("AI assistant", agentSettingsRows()));
-            card.addView(agentSettingsStatus());
+        card.addView(settingsGroup(null, ai.toArray(new View[0])));
+    }
+
+    // ---- Voice mode ----------------------------------------------------------------------
+
+    /**
+     * Voice mode on/off, kept apart for the chat (also in its + menu) and the Quick chat
+     * (also its speaker button), and the voice both read with.
+     */
+    private List<View> voiceModeRows() {
+        VoiceMode vm = VoiceMode.get(act);
+        List<View> rows = new ArrayList<>();
+        rows.add(settingsSwitchItem(R.drawable.ic_volume_up, "Voice mode in the chat",
+                vm.isOn(false)
+                        ? "The chat's replies are read aloud, spoken by " + act.computers.workspaceName()
+                        : "Off: turn it on here or under + in the chat",
+                vm.isOn(false), on -> {
+                    vm.setOn(false, on, act.bridge);
+                    repopulateOptionsCard();
+                }));
+        rows.add(settingsSwitchItem(R.drawable.ic_volume_up, "Voice mode in Quick chat",
+                vm.isOn(true)
+                        ? "Quick chat's replies are read aloud, spoken by " + act.computers.workspaceName()
+                        : "Off: turn it on here or with the speaker button in Quick chat",
+                vm.isOn(true), on -> {
+                    vm.setOn(true, on, act.bridge);
+                    repopulateOptionsCard();
+                }));
+        TextView pick = new TextView(act);
+        pick.setText(VoiceMode.voiceLabel(vm.voice()) + "  ▾");
+        pick.setTextColor(act.M3_ON_SURFACE);
+        pick.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        pick.setPadding(act.dp(14), act.dp(8), act.dp(14), act.dp(8));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(act.dp(18));
+        bg.setStroke(Math.max(1, act.dp(1)), act.M3_OUTLINE_VARIANT);
+        pick.setBackground(bg);
+        pick.setOnClickListener(v -> VoiceMode.voiceMenu(act, false, this::repopulateOptionsCard).showUnder(v));
+        LinearLayout pickRow = new LinearLayout(act);
+        pickRow.addView(pick, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        rows.add(settingsBlock(R.drawable.ic_record_voice, "Voice",
+                "Reads English and German; picking one plays a sample", pickRow));
+        return rows;
+    }
+
+    // ---- Dictation words -------------------------------------------------------------
+
+    /** The computer's dictation words ({term, heard}); null until it answers. */
+    private JSONArray dictationTerms;
+    private boolean dictationLoading;
+    /** Why the list could not be loaded (shown with a retry), or null. */
+    private String dictationError;
+    /** What is typed in the field, kept across repopulates; and the word being edited (-1: adding). */
+    private String dictationDraft = "";
+    private int dictationEditing = -1;
+
+    /**
+     * Names and terms dictation should hear right ("Quick Sort", "Inkside"). They live on the
+     * computer, which boosts them while transcribing and fixes what it is known to mishear
+     * ("Quick Sort = quick sword"). Tap a word to edit or remove it.
+     */
+    private View dictationWordsBlock() {
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        if (dictationTerms == null) {
+            if (dictationError == null) refreshDictationTerms();
+            TextView wait = new TextView(act);
+            wait.setText(dictationError == null ? "Loading\u2026"
+                    : "Couldn't load them from " + act.computers.workspaceName() + ". Tap to try again.");
+            if (dictationError != null) {
+                wait.setOnClickListener(v -> {
+                    dictationError = null;
+                    repopulateOptionsCard();
+                });
+            }
+            wait.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            ThemeGuard.bind(wait, t -> wait.setTextColor(t.onSurfaceVariant));
+            col.addView(wait);
+            return settingsBlock(R.drawable.ic_mic, "Dictation words", null, col);
+        }
+        for (int i = 0; i < dictationTerms.length(); i++) {
+            JSONObject o = dictationTerms.optJSONObject(i);
+            if (o == null) continue;
+            final int index = i;
+            col.addView(dictationWordRow(o, () -> {
+                M3Menu menu = new M3Menu(act);
+                menu.add(R.drawable.ic_edit, "Edit", () -> {
+                    dictationEditing = index;
+                    dictationDraft = dictationLine(o);
+                    repopulateOptionsCard();
+                });
+                menu.addDestructive(R.drawable.ic_delete, "Remove", () -> {
+                    JSONArray next = new JSONArray();
+                    for (int j = 0; j < dictationTerms.length(); j++) {
+                        if (j != index) next.put(dictationTerms.opt(j));
+                    }
+                    if (dictationEditing == index) {
+                        dictationEditing = -1;
+                        dictationDraft = "";
+                    }
+                    saveDictationTerms(next);
+                });
+                return menu;
+            }), MainActivity.matchWrap());
         }
 
-        card.addView(settingsGroup("Workspace", act.computers.settingsRows()));
+        // The field: a new word, or the one being edited, in place.
+        LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(act.dp(MainActivity.SPACE_LG), 0, act.dp(MainActivity.SPACE_XS), 0);
+        box.setMinimumHeight(act.dp(40));
+        EditText field = new EditText(act);
+        field.setSingleLine(true);
+        field.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        field.setBackground(null);
+        field.setPadding(0, act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_MD));
+        field.setHint(dictationEditing >= 0 ? "Word = misheard as, \u2026" : "Add a word, e.g. Tuwel = to well");
+        field.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        field.setText(dictationDraft);
+        field.setSelection(field.length());
+        field.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                dictationDraft = e != null ? e.toString() : "";
+            }
+        });
+        box.addView(field, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Runnable commit = () -> {
+            String line = dictationDraft.trim();
+            if (line.isEmpty() || line.startsWith("=")) {
+                act.snackbar("Type the word first, then = and what it is misheard as", false);
+                return;
+            }
+            JSONArray next = new JSONArray();
+            for (int j = 0; j < dictationTerms.length(); j++) {
+                next.put(j == dictationEditing ? line : dictationTerms.opt(j));
+            }
+            if (dictationEditing < 0 || dictationEditing >= dictationTerms.length()) next.put(line);
+            dictationEditing = -1;
+            dictationDraft = "";
+            saveDictationTerms(next);
+        };
+        field.setOnEditorActionListener((v, actionId, e) -> {
+            commit.run();
+            return true;
+        });
+        if (dictationEditing >= 0) {
+            box.addView(act.m3Button("Cancel", MainActivity.M3_BUTTON_TEXT, 0, () -> {
+                dictationEditing = -1;
+                dictationDraft = "";
+                repopulateOptionsCard();
+            }));
+        }
+        box.addView(act.m3Button(dictationEditing >= 0 ? "Save" : "Add", MainActivity.M3_BUTTON_TONAL,
+                dictationEditing >= 0 ? 0 : R.drawable.ic_add, commit));
+        ThemeGuard.bind(box, t -> {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(act.dp(999));
+            bg.setColor(t.surfaceContainer);
+            bg.setStroke(act.dp(1), t.outlineVariant);
+            SketchStyle.border(bg, act.getResources().getDisplayMetrics().density);
+            box.setBackground(bg);
+            field.setTextColor(t.onSurface);
+            field.setHintTextColor(t.onSurfaceVariant);
+        });
+        LinearLayout.LayoutParams blp = MainActivity.matchWrap();
+        blp.topMargin = act.dp(MainActivity.SPACE_SM);
+        col.addView(box, blp);
+        if (dictationEditing >= 0) {
+            field.post(() -> {
+                field.requestFocus();
+                android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager)
+                        act.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(field, 0);
+            });
+        }
+        return settingsBlock(R.drawable.ic_mic, "Dictation words",
+                "Names dictation should get right. After =, what it hears instead: "
+                        + "Quick Sort = quick sword", col);
+    }
+
+    /** One word: the term, and under it what it is heard as. Tapping opens {@code menu}. */
+    private View dictationWordRow(JSONObject o, java.util.function.Supplier<M3Menu> menu) {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_SM),
+                act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_SM));
+        TextView term = new TextView(act);
+        term.setText(o.optString("term", ""));
+        term.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        row.addView(term);
+        String heard = joinHeard(o.optJSONArray("heard"));
+        TextView sub = heard.isEmpty() ? null : new TextView(act);
+        if (sub != null) {
+            sub.setText("heard as " + heard);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            row.addView(sub);
+        }
+        ThemeGuard.bind(row, t -> {
+            term.setTextColor(t.onSurface);
+            if (sub != null) sub.setTextColor(t.onSurfaceVariant);
+            GradientDrawable mask = new GradientDrawable();
+            mask.setCornerRadius(act.dp(12));
+            mask.setColor(0xFFFFFFFF); // theme-ok: ripple mask, only its alpha is used
+            row.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(act.hoverTint()), null, mask));
+        });
+        row.setClickable(true);
+        row.setOnClickListener(v -> menu.get().showUnder(v));
+        return row;
+    }
+
+    private static String joinHeard(JSONArray heard) {
+        StringBuilder b = new StringBuilder();
+        if (heard != null) {
+            for (int i = 0; i < heard.length(); i++) {
+                String h = heard.optString(i, "").trim();
+                if (h.isEmpty()) continue;
+                if (b.length() > 0) b.append(", ");
+                b.append(h);
+            }
+        }
+        return b.toString();
+    }
+
+    /** "Quick Sort = quick sword, quick short", the form the field edits. */
+    private static String dictationLine(JSONObject o) {
+        String heard = joinHeard(o.optJSONArray("heard"));
+        return o.optString("term", "") + (heard.isEmpty() ? "" : " = " + heard);
+    }
+
+    private void refreshDictationTerms() {
+        if (dictationLoading || act.bridge == null) return;
+        dictationLoading = true;
+        act.bridge.dictationTerms(new BridgeClient.Callback<JSONObject>() {
+            @Override
+            public void onSuccess(JSONObject o) {
+                dictationLoading = false;
+                if (act.isDead()) return;
+                dictationTerms = o.optJSONArray("terms");
+                if (dictationTerms == null) dictationTerms = new JSONArray();
+                repopulateOptionsCard();
+            }
+
+            @Override
+            public void onError(String message) {
+                dictationLoading = false;
+                if (act.isDead()) return;
+                dictationError = message != null ? message : "";
+                repopulateOptionsCard();
+            }
+        });
+    }
+
+    private void saveDictationTerms(JSONArray next) {
+        if (act.bridge == null) return;
+        act.bridge.saveDictationTerms(next, new BridgeClient.Callback<JSONObject>() {
+            @Override
+            public void onSuccess(JSONObject o) {
+                if (act.isDead()) return;
+                JSONArray saved = o.optJSONArray("terms");
+                dictationTerms = saved != null ? saved : new JSONArray();
+                repopulateOptionsCard();
+            }
+
+            @Override
+            public void onError(String message) {
+                if (act.isDead()) return;
+                act.snackbar("Dictation words not saved: " + message, true);
+                repopulateOptionsCard();
+            }
+        });
     }
 
     // ---- Learning Mode progress ------------------------------------------------------
@@ -291,7 +680,7 @@ final class SettingsPanel {
     }
 
     private void confirmLearningReset() {
-        new android.app.AlertDialog.Builder(act)
+        new M3Dialog.Builder(act)
                 .setMessage("Forget everything the tutor has recorded about what you know in this "
                         + "project, and its learning goals? Other projects and your chats stay as they are.")
                 .setPositiveButton("Reset", (d, w) -> act.bridge.resetLearning(act.activeProjectPath,
@@ -325,28 +714,42 @@ final class SettingsPanel {
         if (header == null) return;
         header.removeAllViews();
         TextView title = new TextView(act);
-        title.setText("Settings");
+        if (page != null) {
+            ImageView back = headerButton(R.drawable.ic_arrow_back, "Back to Settings");
+            back.setOnClickListener(v -> openPage(null));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(act.dp(48), act.dp(48));
+            blp.leftMargin = -act.dp(MainActivity.SPACE_MD);
+            header.addView(back, blp);
+        }
+        title.setText(page != null ? page : "Settings");
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setTextColor(act.M3_ON_SURFACE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
         HeadlineFont.apply(title);
         header.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        ImageView close = new ImageView(act);
-        close.setImageResource(R.drawable.ic_close);
-        close.setColorFilter(act.M3_ON_SURFACE_VARIANT, PorterDuff.Mode.SRC_IN);
-        close.setScaleType(ImageView.ScaleType.CENTER);
-        close.setContentDescription("Close settings");
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0x00000000);
-        close.setBackground(act.withHoverRipple(bg, true));
-        close.setClickable(true);
+        ImageView close = headerButton(R.drawable.ic_close, "Close settings");
         close.setOnClickListener(v -> dismissOptionsMenu());
         header.addView(close, new LinearLayout.LayoutParams(act.dp(48), act.dp(48)));
     }
 
+    private ImageView headerButton(int icon, String label) {
+        ImageView b = new ImageView(act);
+        b.setImageResource(icon);
+        b.setColorFilter(act.M3_ON_SURFACE_VARIANT, PorterDuff.Mode.SRC_IN);
+        b.setScaleType(ImageView.ScaleType.CENTER);
+        b.setContentDescription(label);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0x00000000);
+        b.setBackground(act.withHoverRipple(bg, true));
+        b.setClickable(true);
+        return b;
+    }
+
     /**
-     * A titled group of settings: Material 3 list items stacked with 2dp gaps on a
+     * A group of settings, titled unless {@code title} is null: Material 3 list items stacked with 2dp gaps on a
      * shared container, the outer corners large and the inner ones small, so the
      * group reads as one block while each row stays its own target.
      */
@@ -355,13 +758,15 @@ final class SettingsPanel {
         group.setOrientation(LinearLayout.VERTICAL);
         group.setPadding(0, act.dp(MainActivity.SPACE_LG), 0, 0);
 
-        TextView label = new TextView(act);
-        label.setText(title);
-        label.setTextColor(act.M3_PRIMARY);
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        label.setPadding(act.dp(MainActivity.SPACE_LG), 0, 0, act.dp(MainActivity.SPACE_SM));
-        group.addView(label);
+        if (title != null) {
+            TextView label = new TextView(act);
+            label.setText(title);
+            label.setTextColor(act.M3_PRIMARY);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            label.setPadding(act.dp(MainActivity.SPACE_LG), 0, 0, act.dp(MainActivity.SPACE_SM));
+            group.addView(label);
+        }
 
         List<View> shown = new ArrayList<>();
         for (View item : items) if (item != null) shown.add(item);
@@ -454,6 +859,12 @@ final class SettingsPanel {
     LinearLayout settingsSwitchItem(int iconRes, String headline, String supporting,
                                             boolean checked,
                                             java.util.function.Consumer<Boolean> onChange) {
+        Material3Switch sw = settingsSwitch(headline, checked, onChange);
+        return settingsItem(iconRes, headline, supporting, sw, v -> sw.toggle());
+    }
+
+    /** The switch of a settings row, in the theme's colours. */
+    Material3Switch settingsSwitch(String description, boolean checked, java.util.function.Consumer<Boolean> onChange) {
         Material3Switch sw = new Material3Switch(act);
         // onPrimary ≈ primaryContainer for our themes (dark handle on light primary).
         sw.applyColors(
@@ -463,11 +874,11 @@ final class SettingsPanel {
                 act.M3_OUTLINE_VARIANT,
                 act.M3_ON_SURFACE);
         sw.setChecked(checked);
-        sw.setContentDescription(headline);
+        sw.setContentDescription(description);
         sw.setOnCheckedChangeListener((v, isChecked) -> onChange.accept(isChecked));
         sw.setMinimumWidth(act.dp(60));
         sw.setMinimumHeight(act.dp(40));
-        return settingsItem(iconRes, headline, supporting, sw, v -> sw.toggle());
+        return sw;
     }
 
     /** An item with a control underneath it (segmented picker, fields…), indented to the text. */
@@ -488,61 +899,423 @@ final class SettingsPanel {
     }
 
     /**
-     * Provider + model pickers for chat runs. The provider switch
-     * rewrites the Mac's Claude Code settings (same as `claude-provider`); the
-     * model is the bridge's own and leaves the Mac's CLI alone.
+     * This device's default model and effort for its chats. The computer lists the models it
+     * can run and picks the provider from the model; a chat may still pick its own (the plus
+     * menu in the composer). Nothing here changes the computer or other devices.
      */
     private View agentSettingsRows() {
         LinearLayout wrap = new LinearLayout(act);
         wrap.setOrientation(LinearLayout.VERTICAL);
+        View claude = claudeLoginBlock();
+        if (claude != null) wrap.addView(claude, MainActivity.matchWrap());
+        // A computer run by someone else fixes the model.
+        if (act.modelChoice.fixed) {
+            return wrap;
+        }
 
-        String provider = agentSettings != null ? agentSettings.optString("provider", "") : "";
-        String model = agentSettings != null ? agentSettings.optString("chatModel", "") : "";
+        String model = act.modelChoice.deviceModel();
+        TextView pick = new TextView(act);
+        pick.setText(act.modelChoice.label(model) + "  ▾");
+        pick.setTextColor(act.M3_ON_SURFACE);
+        pick.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        pick.setPadding(act.dp(14), act.dp(8), act.dp(14), act.dp(8));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(act.dp(18));
+        bg.setStroke(Math.max(1, act.dp(1)), act.M3_OUTLINE_VARIANT);
+        pick.setBackground(bg);
+        pick.setOnClickListener(v -> act.modelChoice.showDeviceModelMenu(v, this::repopulateOptionsCard));
+        LinearLayout pickRow = new LinearLayout(act);
+        pickRow.addView(pick, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        wrap.addView(settingsBlock(R.drawable.ic_model, "Model", "For new messages on this device; a chat can pick its own",
+                pickRow), MainActivity.matchWrap());
 
-        // A computer run by someone else fixes the model and provider.
-        if (agentSettings != null && agentSettings.optBoolean("fixedModel", false)) return wrap;
-
-        wrap.addView(settingsBlock(R.drawable.ic_cloud, "Provider",
-                "Who runs chats on " + act.computers.workspaceName(),
-                optionsSegmentRow(MainActivity.PROVIDER_LABELS, indexOf(MainActivity.PROVIDER_NAMES, provider), i -> {
-                    if (agentSettingsBusy || MainActivity.PROVIDER_NAMES[i].equals(provider)) return;
-                    agentSettingsBusy = true;
-                    agentSettingsNote = "switching to " + MainActivity.PROVIDER_LABELS[i] + "…";
-                    repopulateOptionsCard();
-                    act.bridge.setAgentProvider(MainActivity.PROVIDER_NAMES[i], agentSettingsCallback());
-                })), MainActivity.matchWrap());
-
-        wrap.addView(settingsBlock(R.drawable.ic_model, "Model", null,
-                optionsSegmentRow(MODEL_LABELS, indexOf(MODEL_NAMES, model), i -> {
-                    if (agentSettingsBusy || MODEL_NAMES[i].equals(model)) return;
-                    agentSettingsBusy = true;
-                    agentSettingsNote = "switching to " + MODEL_LABELS[i] + "…";
-                    repopulateOptionsCard();
-                    act.bridge.setAgentModel(MODEL_NAMES[i], agentSettingsCallback());
-                })), MainActivity.matchWrap());
-
+        String[] levels = act.modelChoice.efforts(model);
+        if (levels.length > 0) {
+            String[] labels = new String[levels.length];
+            for (int k = 0; k < levels.length; k++) labels[k] = ModelChoice.effortLabel(levels[k]);
+            String effort = act.modelChoice.effortFor(null);
+            wrap.addView(settingsBlock(R.drawable.ic_tune, "Effort", null,
+                    optionsSegmentRow(labels, indexOf(levels, effort != null ? effort : ""), i -> {
+                        act.modelChoice.setDeviceEffort(levels[i]);
+                        repopulateOptionsCard();
+                    })), MainActivity.matchWrap());
+        }
+        wrap.addView(professorModelBlock(), MainActivity.matchWrap());
+        View aq = aqueductBlock();
+        if (aq != null) wrap.addView(aq, MainActivity.matchWrap());
         return wrap;
+    }
+
+    /**
+     * Professor mode (⋮ → Professor mode) asks a model of its own: the chat's unless one is
+     * picked here, and its effort when it has levels. Per device, like the chat's.
+     */
+    private View professorModelBlock() {
+        LinearLayout wrap = new LinearLayout(act);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        String model = act.modelChoice.professorModel();
+        boolean own = act.modelChoice.professorOwnModel();
+        TextView pick = new TextView(act);
+        pick.setText((own ? act.modelChoice.label(model) : "Same as chat") + "  ▾");
+        pick.setTextColor(act.M3_ON_SURFACE);
+        pick.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        pick.setPadding(act.dp(14), act.dp(8), act.dp(14), act.dp(8));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(act.dp(18));
+        bg.setStroke(Math.max(1, act.dp(1)), act.M3_OUTLINE_VARIANT);
+        pick.setBackground(bg);
+        pick.setOnClickListener(v -> act.modelChoice.showProfessorModelMenu(v, this::repopulateOptionsCard));
+        LinearLayout pickRow = new LinearLayout(act);
+        pickRow.addView(pick, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        wrap.addView(settingsBlock(R.drawable.ic_school, "Professor mode",
+                own ? "Explains at the page, speaking and writing" : "Explains at the page; now " + act.modelChoice.describeProfessor(),
+                pickRow), MainActivity.matchWrap());
+        // Its voice: the chat's unless one is picked here (also in the professor's long-press menu).
+        VoiceMode vm = VoiceMode.get(act);
+        TextView voicePick = new TextView(act);
+        voicePick.setText((vm.professorOwnVoice() ? VoiceMode.voiceLabel(vm.professorVoice()) : "Same as chat") + "  ▾");
+        voicePick.setTextColor(act.M3_ON_SURFACE);
+        voicePick.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        voicePick.setPadding(act.dp(14), act.dp(8), act.dp(14), act.dp(8));
+        android.graphics.drawable.GradientDrawable voiceBg = new android.graphics.drawable.GradientDrawable();
+        voiceBg.setCornerRadius(act.dp(18));
+        voiceBg.setStroke(Math.max(1, act.dp(1)), act.M3_OUTLINE_VARIANT);
+        voicePick.setBackground(voiceBg);
+        voicePick.setOnClickListener(v -> VoiceMode.voiceMenu(act, true, this::repopulateOptionsCard).showUnder(v));
+        LinearLayout voiceRow = new LinearLayout(act);
+        voiceRow.addView(voicePick, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        wrap.addView(settingsBlock(R.drawable.ic_record_voice, "Professor's voice",
+                vm.professorOwnVoice() ? "Its own; picking one plays a sample" : "Now the chat's voice, " + VoiceMode.voiceLabel(vm.voice()),
+                voiceRow), MainActivity.matchWrap());
+        if (own) {
+            String[] levels = act.modelChoice.efforts(model);
+            if (levels.length > 0) {
+                String[] labels = new String[levels.length];
+                for (int k = 0; k < levels.length; k++) labels[k] = ModelChoice.effortLabel(levels[k]);
+                String effort = act.modelChoice.professorEffort();
+                wrap.addView(settingsBlock(R.drawable.ic_tune, "Professor mode effort", null,
+                        optionsSegmentRow(labels, indexOf(levels, effort != null ? effort : ""), i -> {
+                            act.modelChoice.setProfessorEffort(levels[i]);
+                            repopulateOptionsCard();
+                        })), MainActivity.matchWrap());
+            }
+        }
+        return wrap;
+    }
+
+    /**
+     * The Claude login of the computer's Claude Code. When it has run out,
+     * chats on Claude models stop; "Sign in to Claude" opens claude.ai's sign-in in an in-app
+     * browser, and the computer takes the login over ({@code host/src/claudeLogin.mjs}). Only
+     * the one-time code from claude.ai passes through this device; the tokens stay on the
+     * computer. Absent when the computer does not offer it to this device.
+     */
+    private View claudeLoginBlock() {
+        if (claudeLoginHidden) return null;
+        String computer = act.computers.workspaceName();
+        String supporting;
+        boolean signedIn = claudeLogin != null && claudeLogin.optBoolean("loggedIn", false);
+        if (claudeLoginBusy) {
+            supporting = "Signing in on " + computer + "\u2026";
+        } else if (claudeLogin == null) {
+            supporting = "Checking " + computer + "'s login\u2026";
+        } else if (signedIn) {
+            String email = claudeLogin.optString("email", "");
+            String plan = claudeLogin.optString("subscriptionType", "");
+            if ("null".equals(email)) email = "";
+            if ("null".equals(plan)) plan = "";
+            supporting = "Signed in" + (email.isEmpty() ? "" : " as " + email)
+                    + (plan.isEmpty() ? "" : " \u00b7 " + Character.toUpperCase(plan.charAt(0)) + plan.substring(1));
+        } else {
+            supporting = "Not signed in: chats on Claude models stop. Sign in here and "
+                    + computer + "'s Claude Code takes the login over";
+        }
+        JSONObject last = claudeLogin != null ? claudeLogin.optJSONObject("last") : null;
+        if (!claudeLoginBusy && last != null && !last.optBoolean("ok", true)) {
+            supporting += " \u00b7 Last try: " + last.optString("message", "failed");
+        }
+        LinearLayout row = new LinearLayout(act);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        if (claudeLoginBusy) {
+            TextView b = act.m3Button("Signing in\u2026", MainActivity.M3_BUTTON_TONAL, R.drawable.ic_key, () -> {});
+            pulse(b);
+            row.addView(b);
+        } else if (claudeLogin != null) {
+            row.addView(act.m3Button(signedIn ? "Sign in again" : "Sign in to Claude",
+                    signedIn ? MainActivity.M3_BUTTON_TEXT : MainActivity.M3_BUTTON_FILLED,
+                    signedIn ? 0 : R.drawable.ic_key, this::startClaudeLogin));
+        }
+        return settingsBlock(R.drawable.ic_key, "Claude on " + computer, supporting, row);
+    }
+
+    private void refreshClaudeLogin() {
+        if (act.bridge == null) return;
+        act.bridge.claudeLoginStatus(new BridgeClient.Callback<JSONObject>() {
+            @Override
+            public void onSuccess(JSONObject value) {
+                if (act.isDead()) return;
+                claudeLogin = value;
+                claudeLoginHidden = false;
+                repopulateOptionsCard();
+            }
+
+            @Override
+            public void onError(String message) {
+                if (act.isDead()) return;
+                // An older computer (no such address), or one that is not this device's to sign in.
+                android.util.Log.i("InksideClaudeLogin", "status: " + message);
+                claudeLoginHidden = true;
+                repopulateOptionsCard();
+            }
+        });
+    }
+
+    /** claude.ai's sign-in in an in-app browser; where it ends goes back to the computer. */
+    private void startClaudeLogin() {
+        if (act.bridge == null || claudeLoginBusy) return;
+        act.bridge.claudeLoginStart(new BridgeClient.Callback<JSONObject>() {
+            @Override
+            public void onSuccess(JSONObject value) {
+                if (act.isDead()) return;
+                String id = value.optString("id", "");
+                String url = value.optString("url", "");
+                String callback = value.optString("callbackPrefix", "");
+                if (id.isEmpty() || !url.startsWith("https://") || !callback.startsWith("https://")) {
+                    act.snackbar("The computer gave no sign-in address", true);
+                    return;
+                }
+                ExtensionSignIn.show(act, "Sign in to Claude", url, callback, null,
+                        (caught, state) -> finishClaudeLogin(id, caught), null, true);
+            }
+
+            @Override
+            public void onError(String message) {
+                if (act.isDead()) return;
+                act.snackbar(message != null ? message : "Could not start the sign-in", true);
+            }
+        });
+    }
+
+    private void finishClaudeLogin(String id, String caught) {
+        if (act.bridge == null || act.isDead()) return;
+        if (caught.contains("error=") && !caught.contains("code=")) {
+            act.snackbar("Claude did not sign you in", true);
+            return;
+        }
+        claudeLoginBusy = true;
+        repopulateOptionsCard();
+        act.bridge.claudeLoginFinish(id, caught, new BridgeClient.Callback<JSONObject>() {
+            @Override
+            public void onSuccess(JSONObject value) {
+                if (act.isDead()) return;
+                claudeLoginBusy = false;
+                claudeLogin = value;
+                String email = value.optString("email", "");
+                act.snackbar("Claude Code on " + act.computers.workspaceName() + " is signed in"
+                        + (email.isEmpty() || "null".equals(email) ? "" : " as " + email), false);
+                repopulateOptionsCard();
+            }
+
+            @Override
+            public void onError(String message) {
+                if (act.isDead()) return;
+                claudeLoginBusy = false;
+                act.snackbar(message != null ? message : "The sign-in did not go through", true);
+                refreshClaudeLogin();
+            }
+        });
+    }
+
+    /**
+     * TU Wien's Aqueduct AI gateway: the API key for it, kept on the computer (which checks
+     * it with Aqueduct first and never sends it back). With a key, Aqueduct's models are in
+     * the Model list like the others. Absent while the computer has not answered, or when
+     * whoever runs it sets the models.
+     */
+    private View aqueductBlock() {
+        JSONObject st = agentSettings != null ? agentSettings.optJSONObject("aqueduct") : null;
+        if (st == null) return null;
+        boolean keySet = st.optBoolean("keySet", false);
+        boolean fromEnv = st.optBoolean("fromEnvironment", false);
+        int count = st.optInt("models", 0);
+        String error = st.optString("error", "");
+        if ("null".equals(error)) error = "";
+        String supporting;
+        if (fromEnv) {
+            supporting = "Key set on " + act.computers.workspaceName() + " itself";
+        } else if (keySet) {
+            supporting = !error.isEmpty() ? "Key saved · " + error
+                    : count > 0 ? "Key saved · " + count + (count == 1 ? " model" : " models") + " in the Model list"
+                    : "Key saved · no models yet";
+        } else {
+            supporting = "TU Wien's AI gateway. Create a key at aqueduct.ai.datalab.tuwien.ac.at → API Keys";
+        }
+
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        if (fromEnv) {
+            // Nothing to change from here.
+        } else if (keySet && !aqueductEditing) {
+            LinearLayout row = new LinearLayout(act);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.addView(act.m3Button("Replace key", MainActivity.M3_BUTTON_TONAL, R.drawable.ic_key, () -> {
+                aqueductEditing = true;
+                aqueductDraft = "";
+                repopulateOptionsCard();
+            }));
+            View gap = new View(act);
+            row.addView(gap, new LinearLayout.LayoutParams(act.dp(MainActivity.SPACE_SM), 1));
+            row.addView(act.m3Button("Remove", MainActivity.M3_BUTTON_TEXT, 0, this::confirmAqueductRemove));
+            col.addView(row, MainActivity.matchWrap());
+        } else {
+            col.addView(aqueductKeyField(keySet), MainActivity.matchWrap());
+        }
+        return settingsBlock(R.drawable.ic_key, "TU Wien Aqueduct", supporting, col);
+    }
+
+    /** The key field, a pill like the dictation words' one, with Save (and Cancel when replacing). */
+    private View aqueductKeyField(boolean replacing) {
+        LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(act.dp(MainActivity.SPACE_LG), 0, act.dp(MainActivity.SPACE_XS), 0);
+        box.setMinimumHeight(act.dp(40));
+        EditText field = new EditText(act);
+        field.setSingleLine(true);
+        field.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        field.setBackground(null);
+        field.setPadding(0, act.dp(MainActivity.SPACE_MD), act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_MD));
+        field.setHint("Paste the API key");
+        field.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        field.setText(aqueductDraft);
+        field.setSelection(field.length());
+        field.setEnabled(!aqueductBusy);
+        field.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                aqueductDraft = e != null ? e.toString() : "";
+            }
+        });
+        box.addView(field, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Runnable save = () -> {
+            if (aqueductBusy) return;
+            String key = aqueductDraft.trim();
+            if (key.isEmpty()) {
+                act.snackbar("Paste the key from Aqueduct first", false);
+                return;
+            }
+            saveAqueductKey(key);
+        };
+        field.setOnEditorActionListener((v, actionId, e) -> {
+            save.run();
+            return true;
+        });
+        if (replacing && !aqueductBusy) {
+            box.addView(act.m3Button("Cancel", MainActivity.M3_BUTTON_TEXT, 0, () -> {
+                aqueductEditing = false;
+                aqueductDraft = "";
+                repopulateOptionsCard();
+            }));
+        }
+        TextView saveButton = act.m3Button(aqueductBusy ? "Checking\u2026" : "Save", MainActivity.M3_BUTTON_TONAL, 0, save);
+        if (aqueductBusy) pulse(saveButton);
+        box.addView(saveButton);
+        ThemeGuard.bind(box, t -> {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(act.dp(999));
+            bg.setColor(t.surfaceContainer);
+            bg.setStroke(act.dp(1), t.outlineVariant);
+            SketchStyle.border(bg, act.getResources().getDisplayMetrics().density);
+            box.setBackground(bg);
+            field.setTextColor(t.onSurface);
+            field.setHintTextColor(t.onSurfaceVariant);
+        });
+        return box;
+    }
+
+    private void saveAqueductKey(String key) {
+        if (act.bridge == null) return;
+        aqueductBusy = true;
+        repopulateOptionsCard();
+        act.bridge.setAqueductKey(key, new BridgeClient.Callback<JSONObject>() {
+            @Override
+            public void onSuccess(JSONObject value) {
+                if (act.isDead()) return;
+                aqueductBusy = false;
+                aqueductEditing = false;
+                aqueductDraft = "";
+                agentSettings = value;
+                act.modelChoice.updateCatalog(value);
+                JSONObject st = value.optJSONObject("aqueduct");
+                int n = st != null ? st.optInt("models", 0) : 0;
+                act.snackbar("Aqueduct key saved: " + n + (n == 1 ? " model" : " models") + " to pick from", false);
+                repopulateOptionsCard();
+            }
+
+            @Override
+            public void onError(String message) {
+                if (act.isDead()) return;
+                aqueductBusy = false;
+                act.snackbar(message != null ? message : "Could not save the key", true);
+                repopulateOptionsCard();
+            }
+        });
+    }
+
+    private void confirmAqueductRemove() {
+        new M3Dialog.Builder(act)
+                .setMessage("Remove the Aqueduct key from " + act.computers.workspaceName()
+                        + "? Its models leave the Model list; chats on them go back to the default.")
+                .setPositiveButton("Remove", (d, w) -> act.bridge.setAqueductKey(null,
+                        new BridgeClient.Callback<JSONObject>() {
+                            @Override
+                            public void onSuccess(JSONObject value) {
+                                if (act.isDead()) return;
+                                agentSettings = value;
+                                act.modelChoice.updateCatalog(value);
+                                act.snackbar("Aqueduct key removed", false);
+                                repopulateOptionsCard();
+                            }
+
+                            @Override
+                            public void onError(String message) {
+                                if (!act.isDead()) act.snackbar("Could not remove: " + message, true);
+                            }
+                        }))
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     /** One line under the AI group: what is happening, or how the choice applies. */
     private View agentSettingsStatus() {
-        String provider = agentSettings != null ? agentSettings.optString("provider", "") : "";
         TextView status = new TextView(act);
-        status.setTextColor(agentSettingsBusy ? act.M3_PRIMARY : act.M3_ON_SURFACE_VARIANT);
+        status.setTextColor(act.M3_ON_SURFACE_VARIANT);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         status.setPadding(act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_SM), act.dp(MainActivity.SPACE_LG), 0);
         if (agentSettingsNote != null) {
             status.setText(agentSettingsNote);
-        } else if (agentSettings == null) {
-            status.setText("Loading from " + act.computers.workspaceName() + "…");
+        } else if (act.modelChoice.fixed) {
+            status.setText("The model is set by whoever runs this computer");
         } else {
-            status.setText(agentSettings.optBoolean("fixedModel", false)
-                    ? "The model is set by whoever runs this computer"
+            JSONObject e = act.modelChoice.entry(act.modelChoice.deviceModel());
+            String provider = e != null ? e.optString("provider", "") : "";
+            status.setText("local".equals(provider)
+                    ? "Runs on " + act.computers.workspaceName() + " itself: slower, no internet needed"
                     : "deepseek".equals(provider)
-                    ? "DeepSeek maps Haiku to Flash and Sonnet/Opus to Pro"
-                    : "Changes apply from the next message");
+                    ? "Answered by DeepSeek through " + act.computers.workspaceName()
+                    : "aqueduct".equals(provider)
+                    ? "Answered by TU Wien's Aqueduct through " + act.computers.workspaceName()
+                    : "Applies from the next message");
         }
-        if (agentSettingsBusy) pulse(status);
         return status;
     }
 
@@ -584,6 +1357,7 @@ final class SettingsPanel {
                 if (act.isDead()) return;
                 agentSettings = value;
                 agentSettingsNote = note;
+                act.modelChoice.updateCatalog(value);
                 repopulateOptionsCard();
             }
 
@@ -594,32 +1368,6 @@ final class SettingsPanel {
                 repopulateOptionsCard();
             }
         });
-    }
-
-    /** Shared result handler for a provider or model switch. */
-    private BridgeClient.Callback<JSONObject> agentSettingsCallback() {
-        return agentSettingsCallback(null);
-    }
-
-    /** @param successNote line to show under the pickers once the switch lands, or null. */
-    private BridgeClient.Callback<JSONObject> agentSettingsCallback(String successNote) {
-        return new BridgeClient.Callback<JSONObject>() {
-            @Override
-            public void onSuccess(JSONObject value) {
-                if (act.isDead()) return;
-                agentSettingsBusy = false;
-                // The provider endpoint omits chatModel, so re-read the full picture.
-                refreshAgentSettings(successNote);
-            }
-
-            @Override
-            public void onError(String message) {
-                if (act.isDead()) return;
-                agentSettingsBusy = false;
-                segmentPending.clear();
-                refreshAgentSettings("Could not switch: " + message);
-            }
-        };
     }
 
     void repopulateOptionsCard() {
@@ -741,13 +1489,15 @@ final class SettingsPanel {
      * theme (its surface, a toolbar, text lines and the accent), named underneath. The
      * chosen tile wears a ring and a check badge that lands as it is picked.
      */
-    private View themeSwatchRow(LinearLayout card) {
+    private View themeSwatchRow(boolean light) {
         final int columns = 3;
         LinearLayout grid = new LinearLayout(act);
         grid.setOrientation(LinearLayout.VERTICAL);
-        grid.setPadding(act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_XS), act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_LG));
+        grid.setPadding(act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_LG), act.dp(MainActivity.SPACE_LG));
         LinearLayout row = null;
-        ThemeConfig.AppTheme[] themes = ThemeConfig.APP_THEMES;
+        List<ThemeConfig.AppTheme> of = new ArrayList<>();
+        for (ThemeConfig.AppTheme t : ThemeConfig.APP_THEMES) if (t.light == light) of.add(t);
+        ThemeConfig.AppTheme[] themes = of.toArray(new ThemeConfig.AppTheme[0]);
         for (int i = 0; i < themes.length; i++) {
             if (i % columns == 0) {
                 row = new LinearLayout(act);
@@ -936,7 +1686,7 @@ final class SettingsPanel {
         final TextView status = act.panelHint("");
         status.setPadding(0, act.dp(MainActivity.SPACE_MD), 0, 0);
         details.addView(status);
-        TextView note = act.panelHint("Recognition runs on this tablet. Only the language model "
+        TextView note = act.panelHint("Recognition runs on this device. Only the language model "
                 + "is downloaded, once. Documents are read as you open and write in them.");
         note.setPadding(0, act.dp(MainActivity.SPACE_XS), 0, 0);
         details.addView(note);
@@ -989,6 +1739,8 @@ final class SettingsPanel {
         act.optionsCard = null;
         optionsShell = null;
         optionsHeader = null;
+        optionsScroller = null;
+        page = null;
         if (act.optionsOverlay == null) return;
         ViewGroup parent = (ViewGroup) act.optionsOverlay.getParent();
         if (parent != null) parent.removeView(act.optionsOverlay);

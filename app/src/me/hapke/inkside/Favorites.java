@@ -98,7 +98,7 @@ final class Favorites {
 
         if (items.isEmpty()) {
             TextView empty = new TextView(act);
-            empty.setText("No favorites yet — long-press a tool, color or file to add one.");
+            empty.setText("No favorites yet — long-press a tool, color, brush or file to add one.");
             empty.setTextColor(act.M3_ON_SURFACE);
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
             empty.setPadding(0, act.dp(MainActivity.SPACE_LG), 0, act.dp(MainActivity.SPACE_LG));
@@ -129,10 +129,15 @@ final class Favorites {
         });
         card.addView(editor, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, act.dp(300)));
-        View palette = favoriteActionsPalette(fav);
+        View palette = favoriteActionsPalette(fav, PREDEFINED_FAVORITES);
         if (palette != null) {
             card.addView(act.settingsPanel.optionsSectionLabel("Actions"));
             card.addView(palette);
+        }
+        View brushes = favoriteActionsPalette(fav, brushFavorites());
+        if (brushes != null) {
+            card.addView(act.settingsPanel.optionsSectionLabel("Brushes"));
+            card.addView(brushes);
         }
         if (!items.isEmpty()) {
             card.addView(act.settingsPanel.optionsSectionLabel("Favorites"));
@@ -212,14 +217,36 @@ final class Favorites {
             FavoritesStore.TOOL_FOLDER,
     };
 
+    /** Every brush, as favorites: the pen's own, then the highlighter, tape and shapes. */
+    static String[] brushFavorites() {
+        List<String> out = new ArrayList<>();
+        for (int b = 0; b < CodeCanvasView.BRUSH_COUNT; b++) {
+            if (CodeCanvasView.isPenBrush(b)) out.add(FavoritesStore.brushId(b));
+        }
+        out.add(FavoritesStore.brushId(CodeCanvasView.BRUSH_HIGHLIGHTER));
+        out.add(FavoritesStore.brushId(CodeCanvasView.BRUSH_TAPE));
+        out.add(FavoritesStore.brushId(CodeCanvasView.BRUSH_SHAPE));
+        return out.toArray(new String[0]);
+    }
+
+    /** The toolbar icon that stands for a brush in lists and the arranger. */
+    private static int brushIcon(int b) {
+        switch (b) {
+            case CodeCanvasView.BRUSH_HIGHLIGHTER: return R.drawable.ic_highlighter;
+            case CodeCanvasView.BRUSH_TAPE: return R.drawable.ic_tape;
+            case CodeCanvasView.BRUSH_SHAPE: return R.drawable.ic_shapes;
+            default: return R.drawable.ic_pencil;
+        }
+    }
+
     /**
      * The predefined actions not in the radial yet, as chips three to a row: drag one
      * onto the radial above to put it exactly there, or tap it to add it to the ring.
      * Null when every one is already a favorite.
      */
-    private View favoriteActionsPalette(FavoritesStore fav) {
+    private View favoriteActionsPalette(FavoritesStore fav, String[] ids) {
         List<String> offer = new ArrayList<>();
-        for (String id : PREDEFINED_FAVORITES) {
+        for (String id : ids) {
             if (!fav.isFavorite(id) && radialItemFor(id) != null) offer.add(id);
         }
         if (offer.isEmpty()) return null;
@@ -365,6 +392,7 @@ final class Favorites {
             if (act.canvas != null) act.canvas.refreshFavoritesRadial(buildRadialFavoriteItems());
             showFavoritesMenu(null);
         });
+        act.applyIconDestructive(delete);
         delete.setContentDescription("Remove " + item.label + " from favorites");
         row.addView(delete, new LinearLayout.LayoutParams(act.dp(40), act.dp(40)));
 
@@ -443,7 +471,7 @@ final class Favorites {
         return out;
     }
 
-    private RadialFavoritesPainter.Item radialItemFor(String id) {
+    RadialFavoritesPainter.Item radialItemFor(String id) {
         if (id == null) return null;
         if (id.startsWith("color:")) {
             try {
@@ -455,6 +483,18 @@ final class Favorites {
             } catch (NumberFormatException e) {
                 return null;
             }
+        }
+        int brush = FavoritesStore.brushFromId(id);
+        if (brush >= 0) {
+            RadialFavoritesPainter.Item item = new RadialFavoritesPainter.Item(id,
+                    CodeCanvasView.BRUSH_LABELS[brush], brushIcon(brush),
+                    act.penTools.previewColorFor(brush));
+            item.brush = brush;
+            return item;
+        }
+        if (FavoritesStore.isStickerId(id)) {
+            if (!act.stickers.has(id.substring("sticker:".length()))) return null;
+            return new RadialFavoritesPainter.Item(id, "Selection", R.drawable.ic_sticker, 0);
         }
         if (FavoritesStore.isFileId(id)) {
             String path = FavoritesStore.pathFromFileId(id);
@@ -508,6 +548,15 @@ final class Favorites {
                 act.penTools.selectPencil(idx);
             } catch (NumberFormatException ignored) {
             }
+            return;
+        }
+        int brush = FavoritesStore.brushFromId(id);
+        if (brush >= 0) {
+            act.penTools.selectBrush(brush);
+            return;
+        }
+        if (FavoritesStore.isStickerId(id)) {
+            act.stickers.placeFavorite(id.substring("sticker:".length()));
             return;
         }
         if (FavoritesStore.isFileId(id)) {

@@ -10,12 +10,26 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
-/** Persists Inkside UI session to app-private storage. */
+/**
+ * Persists Inkside UI session to app-private storage.
+ *
+ * <p>Since the open document's ink stopped being copied into the session (it lives in the
+ * document's own file), the session has a new name: a build from before would read this one as
+ * the document without its ink, and save that over the document's file. It finds no session of
+ * its own instead and starts afresh, the documents untouched. The old file is read once, on the
+ * first launch of this build (or whenever it is the newer one), then removed.
+ */
 final class AppStateStore {
     private static final String TAG = "AppStateStore";
+    /** The session as builds before the separate document and chat files wrote it. */
     static final String FILE_NAME = "session_state.json";
-    private static final String BACKUP_NAME = "session_state.bak";
-    private static final String TEMP_NAME = "session_state.tmp";
+    private static final String LEGACY_BACKUP_NAME = "session_state.bak";
+    private static final String V2_NAME = "session_state_v2.json";
+    /**
+     * The chats, apart from the rest: written only when a chat changed. Inside the session they
+     * were written out again on every save, a few MB each time, for every stroke.
+     */
+    static final String CHATS_NAME = "session_state_chats.json";
 
     /** Bumped when the persisted shape changes incompatibly. */
     static final int SCHEMA_VERSION = 1;
@@ -24,15 +38,25 @@ final class AppStateStore {
     private final File file;
     private final File backup;
     private final File temp;
+    private final File legacy;
+    private final File legacyBackup;
+    private final File chats;
+    private final File chatsBackup;
+    private final File chatsTemp;
 
     /** Set when the last load fell back to the backup or found the state unreadable. */
     private volatile String lastLoadWarning;
 
     /** @param dir the profile's data folder (see {@link Profiles#filesDir}). */
     AppStateStore(File dir) {
-        file = new File(dir, FILE_NAME);
-        backup = new File(dir, BACKUP_NAME);
-        temp = new File(dir, TEMP_NAME);
+        file = new File(dir, V2_NAME);
+        backup = new File(dir, "session_state_v2.bak");
+        temp = new File(dir, "session_state_v2.tmp");
+        legacy = new File(dir, FILE_NAME);
+        legacyBackup = new File(dir, LEGACY_BACKUP_NAME);
+        chats = new File(dir, CHATS_NAME);
+        chatsBackup = new File(dir, "session_state_chats.bak");
+        chatsTemp = new File(dir, "session_state_chats.tmp");
     }
 
     /**
@@ -49,6 +73,55 @@ final class AppStateStore {
         } catch (Exception e) {
             return "could not tag schema version: " + e.getMessage();
         }
+        String failure = writeDurably(state, file, backup, temp);
+        // Written: the old session (read on the way in) must not outlive it, see the class note.
+        if (failure == null && (legacy.exists() || legacyBackup.exists())) {
+            if ((legacy.exists() && !legacy.delete()) | (legacyBackup.exists() && !legacyBackup.delete())) {
+                Log.w(TAG, "could not remove the old session file");
+            }
+        }
+        return failure;
+    }
+
+    /** The chats (see {@link #CHATS_NAME}), as durably as the session. @return null on success, else why not */
+    String saveChats(org.json.JSONArray list) {
+        if (list == null) return "no chats";
+        try {
+            JSONObject o = new JSONObject();
+            o.put(KEY_VERSION, SCHEMA_VERSION);
+            o.put("chats", list);
+            return writeDurably(o, chats, chatsBackup, chatsTemp);
+        } catch (Exception e) {
+            return e.getMessage() != null ? e.getMessage() : e.toString();
+        }
+    }
+
+    /** The chats written by {@link #saveChats}, from the backup when the file is unreadable; null if neither reads. */
+    /** The settings file a restore reads first (its documentPath names the open document). */
+    File sessionFile() {
+        return file;
+    }
+
+    /** Startup: begin parsing the chats file on another thread (see {@link ReadAhead}). */
+    void readChatsAhead() {
+        final File f = chats;
+        ReadAhead.start(f, () -> readFileStreaming(f, null));
+    }
+
+    org.json.JSONArray loadChats() {
+        for (File f : new File[]{chats, chatsBackup}) {
+            Object ahead = f == chats ? ReadAhead.take(f) : null;
+            JSONObject o = ahead instanceof JSONObject ? (JSONObject) ahead : readFile(f, null);
+            org.json.JSONArray list = o != null ? o.optJSONArray("chats") : null;
+            if (list != null) {
+                if (f == chatsBackup) lastLoadWarning = "The chats file was unreadable — restored its previous version.";
+                return list;
+            }
+        }
+        return null;
+    }
+
+    private static String writeDurably(JSONObject state, File file, File backup, File temp) {
         try {
             try (FileOutputStream out = new FileOutputStream(temp)) {
                 // Streamed, not state.toString(): with thousands of strokes the session
@@ -111,7 +184,7 @@ final class AppStateStore {
     }
 
     private static boolean replace(File from, File to) {
-        if (to.exists() && !to.delete()) return false;
+        // rename replaces what is there in one step; deleting it first left a moment without either.
         return from.renameTo(to);
     }
 
@@ -166,7 +239,17 @@ final class AppStateStore {
      */
     JSONObject load(DocumentSink docs) {
         lastLoadWarning = null;
-        keepPreSplitCopy(file);
+        // The old session, when there is no new one or an older build wrote it since.
+        long v2 = Math.max(file.isFile() ? file.lastModified() : 0, backup.isFile() ? backup.lastModified() : 0);
+        long old = Math.max(legacy.isFile() ? legacy.lastModified() : 0,
+                legacyBackup.isFile() ? legacyBackup.lastModified() : 0);
+        if (old > v2) return load(legacy, legacyBackup, docs);
+        return load(file, backup, docs);
+    }
+
+    private JSONObject load(File file, File backup, DocumentSink docs) {
+        // Only an old session can still hold documents inline (scanning it read it byte by byte).
+        if (file == legacy) keepPreSplitCopy(file);
         JSONObject primary = readFile(file, docs);
         if (primary != null) return primary;
 
@@ -182,7 +265,7 @@ final class AppStateStore {
         if (hadPrimary) {
             // Keep it: the next autosave would otherwise write an empty session over it.
             File aside = new File(file.getParentFile(),
-                    FILE_NAME + ".unreadable-" + System.currentTimeMillis());
+                    file.getName() + ".unreadable-" + System.currentTimeMillis());
             boolean kept = file.renameTo(aside);
             lastLoadWarning = "Saved session could not be read and no backup was available."
                     + (kept ? " The file is kept as " + aside.getName() + "." : "");
@@ -393,6 +476,7 @@ final class AppStateStore {
     }
 
     boolean hasState() {
-        return (file.exists() && file.length() > 0) || (backup.exists() && backup.length() > 0);
+        for (File f : new File[]{file, backup, legacy, legacyBackup}) if (f.exists() && f.length() > 0) return true;
+        return false;
     }
 }

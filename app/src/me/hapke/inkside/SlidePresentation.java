@@ -30,6 +30,7 @@ final class SlidePresentation extends Presentation {
         super.onCreate(savedInstanceState);
         view = new SlideView(getContext());
         setContentView(view);
+        ThemeGuard.watch(view);
         Window w = getWindow();
         if (w != null) {
             w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

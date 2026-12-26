@@ -14,13 +14,16 @@
  *    reads of home directories or the host's files, no network beyond an allowlist, no
  *    credentials in the environment. `createToolGuard` holds the agent's in-process
  *    file tools (Read, Write, Edit, Glob, Grep), which the OS sandbox does not cover, to
- *    the same rule.
+ *    the same rule. With internet on (`createInternetGate`), the agent may reach any public
+ *    host, but never this computer, its LAN or its tailnet.
  */
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
 
 export function isInside(child, parent) {
   return child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
@@ -126,13 +129,15 @@ export async function appendFileNoFollow(abs, data) {
  * symlink rather than writing through it). With `realRoot`, the folder it lands in must
  * really be inside that root (a folder swapped for a symlink is refused).
  */
-export async function writeFileAtomic(abs, data, realRoot = null) {
+export async function writeFileAtomic(abs, data, realRoot = null, { mtimeMs = 0 } = {}) {
   if (realRoot && !isInside(realpathLoose(path.dirname(abs)), realRoot)) {
     throw refuse("path outside workspace");
   }
   const tmp = `${abs}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   try {
     await fsp.writeFile(tmp, data, { flag: "wx" });
+    // Its time before its place: put right afterwards, a list made in between had another one.
+    if (Number.isFinite(mtimeMs) && mtimeMs > 0) await fsp.utimes(tmp, new Date(), new Date(mtimeMs)).catch(() => {});
     await fsp.rename(tmp, abs);
   } catch (e) {
     await fsp.rm(tmp, { force: true }).catch(() => {});
@@ -144,6 +149,7 @@ export async function writeFileAtomic(abs, data, realRoot = null) {
 export const PROTECTED_WORKSPACE_PATHS = [
   ".canvas/agent-map.json",
   ".canvas/agent-settings.json",
+  ".canvas/agent-refs.json",
   ".canvas/sessions",
   ".canvas/state.json",
   ".canvas/pdf-text",
@@ -156,7 +162,11 @@ export const PROTECTED_WORKSPACE_PATHS = [
   ".mcp.json",
 ];
 
-/** Tools the agent gets on a shared host. No web tools (they run unsandboxed), no subagents. */
+/**
+ * Tools the agent gets on a shared host. No web tools that run here (WebFetch fetches from
+ * this computer, unsandboxed), no subagents. The server adds WebSearch, which runs on
+ * Anthropic's side, and with internet on WebFetch, held to public hosts by the guard.
+ */
 export const SHARED_AGENT_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "NotebookEdit", "TodoWrite"];
 
 /** Which input field holds a path, and whether the tool writes there. */
@@ -193,7 +203,12 @@ function globBase(pattern) {
  *
  * @param {{ workspace: string, allowedTools: string[], mcpPrefixes?: string[], protectedPaths?: string[] }} opts
  */
-export function createToolGuard({ workspace, allowedTools, mcpPrefixes = [], protectedPaths = PROTECTED_WORKSPACE_PATHS }) {
+export function createToolGuard({
+  workspace,
+  allowedTools,
+  mcpPrefixes = [],
+  protectedPaths = PROTECTED_WORKSPACE_PATHS,
+}) {
   const root = path.resolve(workspace);
   const realRoot = realpathLoose(root);
   const allowed = new Set(allowedTools);
@@ -249,7 +264,117 @@ export function createToolGuard({ workspace, allowedTools, mcpPrefixes = [], pro
     if (name === "Grep" && typeof args.glob === "string" && args.glob.split(/[/\\]/).includes("..")) {
       return deny("only files inside the workspace are available");
     }
+    if (name === "WebFetch") {
+      let host = "";
+      try {
+        host = new URL(String(args.url || "")).hostname;
+      } catch {
+        return deny("that is not a web address");
+      }
+      const why = await hostRefusal(host);
+      if (why) return deny(`only public web addresses can be fetched: ${why}`);
+    }
     return { continue: true };
+  };
+}
+
+/** Whether `ip` is on the public internet: not loopback, private, link-local, CGNAT/tailnet or multicast. */
+export function isPublicIp(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split(".").map(Number);
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+    if (a === 100 && b >= 64 && b < 128) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b < 32) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 198 && (b === 18 || b === 19)) return false;
+    return true;
+  }
+  if (net.isIPv6(ip)) {
+    const v = ip.toLowerCase();
+    const mapped = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isPublicIp(mapped[1]);
+    if (v === "::" || v === "::1") return false;
+    if (/^f[cd]/.test(v) || /^fe[89ab]/.test(v) || v.startsWith("ff")) return false;
+    return true;
+  }
+  return false;
+}
+
+/** Whether `host` (a name or an address) resolves only to public addresses. */
+export async function isPublicHost(host) {
+  return (await hostRefusal(host)) === null;
+}
+
+/**
+ * Why `host` may not be reached from here, or null if it resolves only to public
+ * addresses. A public name that resolves to 0.0.0.0 or loopback is blocked on this
+ * computer (an /etc/hosts entry or a blocker), which the reason says, so the agent does
+ * not blame the sandbox.
+ */
+export async function hostRefusal(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  const local = `${h || "that host"} is on this computer, its LAN or tailnet`;
+  if (!h || h === "localhost" || /\.(localhost|local|internal|lan|home|ts\.net)$/.test(h)) return local;
+  if (net.isIP(h)) return isPublicIp(h) ? null : local;
+  if (!h.includes(".")) return local;
+  let addrs;
+  try {
+    addrs = await dns.lookup(h, { all: true, verbatim: true });
+  } catch {
+    return `${h} could not be resolved`;
+  }
+  if (!addrs.length) return `${h} could not be resolved`;
+  if (addrs.every((a) => isPublicIp(a.address))) return null;
+  const sink = addrs.find((a) => /^(0\.0\.0\.0|::|::1|127\.\d+\.\d+\.\d+)$/.test(a.address));
+  if (sink) {
+    return `${h} is blocked on this computer: it resolves to ${sink.address} here (an /etc/hosts entry or a blocker), so it cannot be reached from it. The sandbox is not the cause.`;
+  }
+  return `${h} resolves to an address on this computer, its LAN or tailnet`;
+}
+
+/**
+ * `canUseTool` for a shared host with internet on. The sandbox asks before a command
+ * reaches a host outside its allowlist: any public host is allowed. Everything else not
+ * already allowed is refused, as under permissionMode "dontAsk". Refused hosts and why are
+ * kept in `canUseTool.refusals` (see createNetworkNotes).
+ */
+export function createInternetGate() {
+  const refusals = new Map();
+  async function canUseTool(name, input) {
+    if (name === "SandboxNetworkAccess") {
+      const host = String(input?.host || "");
+      const why = await hostRefusal(host);
+      if (!why) return { behavior: "allow", updatedInput: input };
+      refusals.set(host.toLowerCase(), why);
+      console.warn(`[sandbox] network to ${host} refused: ${why}`);
+      return { behavior: "deny", message: why };
+    }
+    return { behavior: "deny", message: `the ${name} tool is not available on this computer` };
+  }
+  canUseTool.refusals = refusals;
+  return canUseTool;
+}
+
+/**
+ * PostToolUse hook: the sandbox reports a refused connection only as
+ * "deny network-outbound host:port (user denied)". When the gate refused that host, this
+ * tells the agent why, so it can tell the user.
+ */
+export function createNetworkNotes(gate) {
+  return async function notes(input) {
+    const event = input?.hook_event_name;
+    if ((event !== "PostToolUse" && event !== "PostToolUseFailure") || !gate?.refusals?.size) return { continue: true };
+    const out = String(event === "PostToolUse" ? JSON.stringify(input.tool_response ?? "") : input.error ?? "").toLowerCase();
+    if (!out.includes("network-outbound")) return { continue: true };
+    const reasons = [...gate.refusals].filter(([host]) => out.includes(host)).map(([, why]) => why);
+    if (!reasons.length) return { continue: true };
+    return {
+      hookSpecificOutput: {
+        hookEventName: event,
+        additionalContext: `Network refused: ${reasons.join(" ")}`,
+      },
+    };
   };
 }
 
@@ -271,9 +396,9 @@ export function sandboxDenyRead(extra = []) {
  * bubblewrap (Linux); if the sandbox cannot start, the run fails instead of running
  * unsandboxed.
  *
- * @param {{ workspace: string, denyRead: string[], allowedDomains: string[], secretEnv: string[] }} opts
+ * @param {{ workspace: string, denyRead: string[], allowedDomains: string[], secretEnv: string[], internet?: boolean }} opts
  */
-export function agentSandbox({ workspace, denyRead, allowedDomains, secretEnv }) {
+export function agentSandbox({ workspace, denyRead, allowedDomains, secretEnv, internet = false }) {
   const realRoot = realpathLoose(workspace);
   return {
     enabled: true,
@@ -288,7 +413,8 @@ export function agentSandbox({ workspace, denyRead, allowedDomains, secretEnv })
     },
     network: {
       allowedDomains,
-      strictAllowlist: true,
+      // With internet on, other hosts are asked about (createInternetGate) instead of refused.
+      strictAllowlist: !internet,
       allowLocalBinding: false,
       allowAllUnixSockets: false,
     },

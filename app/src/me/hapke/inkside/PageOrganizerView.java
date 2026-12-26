@@ -30,6 +30,12 @@ final class PageOrganizerView extends View {
         /** A thumbnail of the document's current page {@code source}; null if none. */
         void loadThumb(int source, java.util.function.Consumer<Bitmap> done);
 
+        /** The thumbnail of {@code source} kept from before, if it still shows the page; or null. */
+        Bitmap cachedThumb(int source);
+
+        /** How a new blank page will look (the document's paper for new pages); or null. */
+        Bitmap newPageThumb();
+
         /** A tap with nothing selected: show the page that is now at {@code position}. */
         void openPage(int position, int source);
 
@@ -103,7 +109,8 @@ final class PageOrganizerView extends View {
         shadow.setColor(0x33000000);
         addIcon = ctx.getDrawable(R.drawable.ic_add).mutate();
         checkIcon = ctx.getDrawable(R.drawable.ic_check).mutate();
-        setColors(0xFF3F51B5, 0xFFE6E1E9, 0xFF49454F, 0xFFFFFFFF);
+        ThemeConfig.AppTheme theme = ThemeConfig.current();
+        setColors(theme.primary, theme.onSurface, theme.outlineVariant, 0xFFFFFFFF); // theme-ok: paper of a page thumbnail
         gestures = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onDown(MotionEvent e) {
@@ -302,11 +309,18 @@ final class PageOrganizerView extends View {
         return true;
     }
 
+    /**
+     * Lets go of the thumbnails. They are not recycled: the host keeps them for the next
+     * time the pages are shown, and drops them itself.
+     */
     void recycleThumbs() {
-        for (Bitmap b : thumbs.values()) if (b != null && !b.isRecycled()) b.recycle();
         thumbs.clear();
         shaders.clear();
         loading.clear();
+        failures.clear();
+        newThumb = null;
+        newThumbTried = false;
+        removeCallbacks(retryLoads);
     }
 
     // ---- Layout ------------------------------------------------------------------
@@ -671,8 +685,8 @@ final class PageOrganizerView extends View {
         c.drawRoundRect(r.left + 2 * density, r.top + 3 * density, r.right + 2 * density,
                 r.bottom + 3 * density, radius, radius, shadow);
         c.drawRoundRect(r, radius, radius, paper);
-        if (e.source >= 0) {
-            Bitmap b = thumbs.get(e.source);
+        Bitmap b = e.source >= 0 ? thumbFor(e.source) : newPageThumb();
+        if (b != null || e.source >= 0) {
             if (b != null && !b.isRecycled()) {
                 // Painted through the rounded card itself, so the corners are cut
                 // (and anti-aliased) rather than the square bitmap poking past them.
@@ -688,7 +702,7 @@ final class PageOrganizerView extends View {
                 bmpPaint.setShader(shader);
                 c.drawRoundRect(r, radius, radius, bmpPaint);
                 bmpPaint.setShader(null);
-            } else {
+            } else if (e.source >= 0) {
                 requestThumb(e.source);
             }
         }
@@ -708,17 +722,74 @@ final class PageOrganizerView extends View {
     private final Map<Bitmap, android.graphics.BitmapShader> shaders = new java.util.IdentityHashMap<>();
     private final android.graphics.Matrix shaderMatrix = new android.graphics.Matrix();
 
+    /** Pages loading at once: more only crowd the render threads the canvas needs too. */
+    private static final int MAX_LOADING = 2;
+    /** Kept in the view beyond what is on screen; the host's cache holds the rest. */
+    private static final int MAX_HELD = 48;
+    private static final int MAX_ATTEMPTS = 4;
+    private final Map<Integer, Integer> failures = new HashMap<>();
+    private Bitmap newThumb;
+    private boolean newThumbTried;
+    private final Runnable retryLoads = this::invalidate;
+
+    private Bitmap newPageThumb() {
+        if (!newThumbTried) {
+            newThumbTried = true;
+            newThumb = host.newPageThumb();
+        }
+        return newThumb;
+    }
+
+    private Bitmap thumbFor(int source) {
+        Bitmap b = thumbs.get(source);
+        if (b != null && !b.isRecycled()) return b;
+        b = host.cachedThumb(source);
+        if (b != null && !b.isRecycled()) {
+            holdThumb(source, b);
+            return b;
+        }
+        return null;
+    }
+
+    private void holdThumb(int source, Bitmap bmp) {
+        Bitmap old = thumbs.put(source, bmp);
+        if (old != null && old != bmp) shaders.remove(old);
+        if (thumbs.size() <= MAX_HELD) return;
+        // Far from the screen: let go here (the host may still keep it).
+        int top = (int) Math.max(0, Math.floor((scrollY - getHeight()) / Math.max(1f, cellH))) * cols;
+        int bottom = (int) Math.ceil((scrollY + 2f * getHeight()) / Math.max(1f, cellH)) * cols;
+        java.util.Iterator<Map.Entry<Integer, Bitmap>> it = thumbs.entrySet().iterator();
+        while (it.hasNext() && thumbs.size() > MAX_HELD) {
+            Map.Entry<Integer, Bitmap> en = it.next();
+            int pos = positionOfSource(en.getKey());
+            if (pos >= top && pos <= bottom) continue;
+            shaders.remove(en.getValue());
+            it.remove();
+        }
+    }
+
+    private int positionOfSource(int source) {
+        for (int i = 0; i < entries.size(); i++) if (entries.get(i).source == source) return i;
+        return -1;
+    }
+
     private void requestThumb(int source) {
-        if (loading.contains(source)) return;
+        if (loading.contains(source) || loading.size() >= MAX_LOADING) return;
+        Integer failed = failures.get(source);
+        if (failed != null && failed >= MAX_ATTEMPTS) return;
         loading.add(source);
         host.loadThumb(source, bmp -> {
+            loading.remove(source);
             if (bmp != null) {
-                Bitmap old = thumbs.put(source, bmp);
-                if (old != null && old != bmp) {
-                    shaders.remove(old);
-                    if (!old.isRecycled()) old.recycle();
-                }
+                failures.remove(source);
+                holdThumb(source, bmp);
+            } else {
+                // Busy or short of memory: try again in a moment rather than never.
+                failures.put(source, (failed == null ? 0 : failed) + 1);
+                removeCallbacks(retryLoads);
+                postDelayed(retryLoads, 400L);
             }
+            // The next frame asks for whatever is still missing on screen.
             invalidate();
         });
     }

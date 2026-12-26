@@ -8,8 +8,57 @@
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:colorPrimary">@color/md_sys_color_primary</item>
         <item name="android:textColorPrimary">@color/md_sys_color_on_surface</item>
+        <!-- Never the device's (wallpaper) colours for the platform's own widgets. These are only
+             the fallback until ThemeGuard paints them in the chosen app theme. -->
+        <item name="android:colorAccent">@color/md_sys_color_primary</item>
+        <item name="android:colorControlActivated">@color/md_sys_color_primary</item>
+        <item name="android:colorControlNormal">@color/md_sys_color_on_surface_variant</item>
+        <item name="android:colorControlHighlight">#33808080</item>
+        <item name="android:textColorHighlight">#66BAC3FF</item>
+        <item name="android:colorEdgeEffect">@color/md_sys_color_primary</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
     </style>
 
+    <!-- The assistant's popup (AssistActivity): a small chat over whatever app is on screen. -->
+    <style name="AssistTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.32</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.InputMethod</item>
+        <item name="android:colorPrimary">@color/md_sys_color_primary</item>
+        <item name="android:colorAccent">@color/md_sys_color_primary</item>
+        <item name="android:colorControlActivated">@color/md_sys_color_primary</item>
+        <item name="android:colorControlNormal">@color/md_sys_color_on_surface_variant</item>
+        <item name="android:colorControlHighlight">#33808080</item>
+        <item name="android:textColorHighlight">#66BAC3FF</item>
+        <item name="android:colorEdgeEffect">@color/md_sys_color_primary</item>
+    </style>
+
+    <!-- A quick note (QuickNoteActivity): a box over whatever app is on screen. -->
+    <style name="QuickNoteTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.32</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.InputMethod</item>
+        <item name="android:colorPrimary">@color/md_sys_color_primary</item>
+        <item name="android:colorAccent">@color/md_sys_color_primary</item>
+        <item name="android:colorControlActivated">@color/md_sys_color_primary</item>
+        <item name="android:colorControlNormal">@color/md_sys_color_on_surface_variant</item>
+        <item name="android:colorControlHighlight">#33808080</item>
+        <item name="android:textColorHighlight">#66BAC3FF</item>
+        <item name="android:colorEdgeEffect">@color/md_sys_color_primary</item>
+    </style>
 </resources>

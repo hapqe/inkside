@@ -60,6 +60,13 @@ final class CanvasImage {
         dup.flipX = flipX;
         dup.flipY = flipY;
         dup.behindInk = behindInk;
+        // Same pixels: the copy saves the original PNG too, not one made from the smaller
+        // in-memory bitmap (see DISPLAY_PX_PER_UNIT).
+        String png;
+        synchronized (this) {
+            png = pngOf == bitmap ? pngBase64 : null;
+        }
+        if (png != null && dup.bitmap == bitmap) dup.seedEncodedPng(png);
     }
 
     synchronized void markDirty() {
@@ -181,6 +188,13 @@ final class CanvasImage {
         pngGeneration = bitmap.getGenerationId();
     }
 
+    /**
+     * Pixels per world unit an image is kept at in memory: the pad shows a page at its full
+     * width at ~4.8 px per unit, so this is sharp up to there and a little past.
+     */
+    static final float DISPLAY_PX_PER_UNIT = 5f;
+    private static final int MIN_DISPLAY_EDGE = 256;
+
     static CanvasImage fromJson(JSONObject o) throws Exception {
         String live = o.optString("livePath", "");
         Bitmap bmp = null;
@@ -191,7 +205,16 @@ final class CanvasImage {
             // Oversized images from before decoding was capped shrink on load, so the
             // next save writes them small and the session stops growing.
             shrunk = ImageDecode.wouldShrink(bytes, ImageDecode.MAX_EDGE);
-            bmp = ImageDecode.decode(bytes);
+            // In memory only as sharp as it is ever drawn: DISPLAY_PX_PER_UNIT px per world
+            // unit. Screenshots came in at 5-16 px per unit, so lang.pdf's 73 pictures held
+            // 136 MB of pixels for 83 MB worth of detail. The saved PNG stays as it was
+            // (seeded below), so nothing is lost on the next save.
+            float worldLong = (float) Math.max(o.optDouble("width", 0), o.optDouble("height", 0));
+            int edge = worldLong > 0f
+                    ? Math.max(MIN_DISPLAY_EDGE, Math.min(ImageDecode.MAX_EDGE,
+                            Math.round(worldLong * DISPLAY_PX_PER_UNIT)))
+                    : ImageDecode.MAX_EDGE;
+            bmp = ImageDecode.decode(bytes, edge);
         }
         // Only a live element may arrive without pixels.
         if (bmp == null && live.isEmpty()) return null;

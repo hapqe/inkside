@@ -3,6 +3,10 @@
 # Intended for launchd StartInterval (every ~2 min). The LaunchAgent MUST set
 # AbandonProcessGroup=true so the nohup'd node survives when this script exits.
 set -euo pipefail
+# lsof lives in /usr/sbin, which launchd's PATH for this agent doesn't include. Without it the
+# "free a stale listener" step below silently did nothing: on 2026-11-29 a host hung in exit
+# kept :8787 for three hours while every restart died with EADDRINUSE.
+export PATH="$PATH:/usr/sbin:/sbin"
 
 BRIDGE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PORT="${PORT:-8787}"
@@ -18,13 +22,31 @@ health_ok() {
   curl -fsS -m 3 "http://${HOST_CHECK}:${PORT}/health" >/dev/null 2>&1
 }
 
-if health_ok; then
-  exit 0
-fi
+# One slow answer is a busy host (a big document coming in, the Mac swapping), not a dead one:
+# stopping it would cut off every chat it is running. Nothing listening is dead at once.
+for _ in 1 2 3 4; do
+  health_ok && exit 0
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 || break
+  sleep 5
+done
+# A host handing over to its successor (agent update) has no listener for a few seconds.
+sleep 3
+health_ok && exit 0
 
 echo "$(date '+%Y-%m-%d %H:%M:%S') bridge unhealthy or down" >>"$LOG_FILE"
 
 # Free a stale/hung listener so we can bind again.
+command -v lsof >/dev/null 2>&1 || echo "$(date '+%Y-%m-%d %H:%M:%S') lsof not found; can't clear a stale listener" >>"$LOG_FILE"
+# The last host we started, even if it no longer listens (half-exited, wedged).
+if [ -f "$PID_FILE" ]; then
+  OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null && ps -o command= -p "$OLD_PID" | grep -q "src/server.mjs"; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') stopping unhealthy host (pid $OLD_PID)" >>"$LOG_FILE"
+    kill "$OLD_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do kill -0 "$OLD_PID" 2>/dev/null || break; sleep 1; done
+    kill -9 "$OLD_PID" 2>/dev/null || true
+  fi
+fi
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   echo "$(date '+%Y-%m-%d %H:%M:%S') clearing listeners on :$PORT" >>"$LOG_FILE"
   # shellcheck disable=SC2046

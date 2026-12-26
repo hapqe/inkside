@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A page with a plus below it: insert a page below. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="960"
+    android:viewportHeight="960"
+    android:tint="#FFFFFFFF">
+  <path
+      android:strokeColor="#FFFFFFFF"
+      android:strokeWidth="72"
+      android:strokeLineJoin="round"
+      android:pathData="M260,100H700V500H260Z"/>
+  <path
+      android:strokeColor="#FFFFFFFF"
+      android:strokeWidth="72"
+      android:strokeLineCap="round"
+      android:pathData="M480,620V860M360,740H600"/>
+</vector>

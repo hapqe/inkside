@@ -34,11 +34,7 @@ final class Stickers {
     private final MainActivity act;
     private final List<JSONObject> items = new ArrayList<>();
     private boolean loaded;
-    private final ExecutorService writer = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "stickers");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService writer = Pools.create("stickers", 1);
 
     Stickers(MainActivity act) {
         this.act = act;
@@ -88,13 +84,22 @@ final class Stickers {
 
     /** The selection becomes a sticker at the front of the library. */
     void saveSelection() {
-        if (act.canvas == null || !act.canvas.hasActiveSelection()) return;
+        storeSelection(true);
+    }
+
+    /**
+     * Saves the selection as a sticker like {@link #saveSelection}.
+     * @return the new sticker's id, or null when nothing could be saved
+     */
+    String storeSelection(boolean announce) {
+        if (act.canvas == null || !act.canvas.hasActiveSelection()) return null;
         load();
         try {
             JSONObject content = act.canvas.selectionAsSticker();
-            if (content == null) return;
+            if (content == null) return null;
             JSONObject o = new JSONObject();
-            o.put("id", java.util.UUID.randomUUID().toString());
+            String id = java.util.UUID.randomUUID().toString();
+            o.put("id", id);
             o.put("content", content);
             Bitmap thumb = act.canvas.renderSelectionThumbnail(THUMB_PX);
             if (thumb != null) {
@@ -106,10 +111,32 @@ final class Stickers {
             items.add(0, o);
             persist();
             refreshStrip();
-            act.snackbar("Saved to stickers \u2014 find it under the sticker tool", false);
+            if (announce) {
+                act.snackbar("Saved to stickers \u2014 find it under the sticker tool", false);
+            }
+            return id;
         } catch (Exception e) {
             act.snackbar("Could not save the sticker: " + e.getMessage(), false);
+            return null;
         }
+    }
+
+    private JSONObject find(String id) {
+        load();
+        for (JSONObject o : items) {
+            if (o.optString("id").equals(id)) return o;
+        }
+        return null;
+    }
+
+    boolean has(String id) {
+        return find(id) != null;
+    }
+
+    /** A sticker kept as a quick favorite: put in the middle of the view. */
+    void placeFavorite(String id) {
+        JSONObject item = find(id);
+        if (item != null) placeInView(item);
     }
 
     /** What a sticker drag carries to the canvas. */
@@ -241,4 +268,5 @@ final class Stickers {
             return null;
         }
     }
+
 }

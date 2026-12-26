@@ -1,6 +1,9 @@
 package me.hapke.inkside;
 
 final class PendingAttachment {
+    /** The mime type of a workspace folder handed to the chat by path. */
+    static final String FOLDER_MIME = "inode/directory";
+
     final String name;
     final String mimeType;
     final byte[] data;
@@ -27,5 +30,9 @@ final class PendingAttachment {
         this.image = image;
         this.script = script;
         this.workspacePath = workspacePath;
+    }
+
+    boolean isFolder() {
+        return FOLDER_MIME.equals(mimeType);
     }
 }

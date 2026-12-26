@@ -31,12 +31,12 @@ final class FileTransfers {
         }
     }
 
-    /** Any file into Downloads/Inkside via MediaStore; returns the name it really got. */
-    private String saveBytesToDownloads(String name, String mime, byte[] data) throws Exception {
-        return saveToDownloads(name, mime, data).name;
+    SavedFile saveToDownloads(String name, String mime, byte[] data) throws Exception {
+        return saveToDownloads(name, mime, data, null);
     }
 
-    SavedFile saveToDownloads(String name, String mime, byte[] data) throws Exception {
+    /** {@code folder} (may be null): a path under Downloads/Inkside, e.g. "Notes/week 2". */
+    SavedFile saveToDownloads(String name, String mime, byte[] data, String folder) throws Exception {
         if (data == null) throw new Exception("nothing to save");
         android.content.ContentResolver cr = act.getContentResolver();
         android.content.ContentValues v = new android.content.ContentValues();
@@ -44,7 +44,8 @@ final class FileTransfers {
         v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,
                 mime != null ? mime : "application/octet-stream");
         v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
-                android.os.Environment.DIRECTORY_DOWNLOADS + "/Inkside");
+                android.os.Environment.DIRECTORY_DOWNLOADS + "/Inkside"
+                        + (folder == null || folder.isEmpty() ? "" : "/" + folder));
         v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
         Uri uri = cr.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
         if (uri == null) throw new Exception("Downloads is not available");
@@ -72,6 +73,12 @@ final class FileTransfers {
 
     /** Pick files on the tablet and copy them into {@code dir} of the workspace. */
     void startUploadInto(String dir) {
+        startUploadInto(dir, null);
+    }
+
+    /** As above; a non-null {@code role} ("reference" or "goal") also hands the files to the chat. */
+    void startUploadInto(String dir, String role) {
+        act.pendingUploadRole = role;
         act.pendingUploadDir = dir == null || dir.isEmpty() ? "." : dir;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -86,8 +93,10 @@ final class FileTransfers {
     }
 
     void handleUploadResult(Intent data) {
-        final String dir = act.pendingUploadDir != null ? act.pendingUploadDir : ".";
+        final String dir = Projects.orShared(act.pendingUploadDir);
         act.pendingUploadDir = null;
+        final String role = act.pendingUploadRole;
+        act.pendingUploadRole = null;
         final List<Uri> uris = new ArrayList<>();
         if (data.getClipData() != null) {
             for (int i = 0; i < data.getClipData().getItemCount(); i++) {
@@ -97,9 +106,22 @@ final class FileTransfers {
         } else if (data.getData() != null) {
             uris.add(data.getData());
         }
+        uploadUris(dir, role, uris);
+    }
+
+    /** Copies these files (picked, or a photo just taken) into {@code dir} of the workspace. */
+    void uploadUris(String dir0, String role, List<Uri> uris) {
+        // Nothing lands loose outside a project: the top level means Shared.
+        final String dir = Projects.orShared(dir0);
+        final List<String> uploaded = new ArrayList<>();
         if (uris.isEmpty() || act.bridge == null) return;
         act.statusToastShort("Uploading " + uris.size() + " file" + (uris.size() == 1 ? "" : "s") + "…");
         new Thread(() -> {
+            try {
+                Projects.ensureSharedProjectSync(act.workspace, dir);
+            } catch (Exception ignored) {
+                // The files still land in the folder.
+            }
             int ok = 0;
             String failure = null;
             for (int i = 0; i < uris.size(); i++) {
@@ -119,6 +141,7 @@ final class FileTransfers {
                     }
                     String target = ".".equals(dir) ? name : dir + "/" + name;
                     act.workspace.uploadFileSync(target, bytes);
+                    uploaded.add(target);
                     ok++;
                 } catch (Throwable t) {
                     failure = t.getMessage() != null ? t.getMessage() : t.toString();
@@ -129,6 +152,9 @@ final class FileTransfers {
             act.runOnUiThread(() -> {
                 if (act.isDead()) return;
                 if (act.folderExplorer != null) act.folderExplorer.reloadOpenFolders();
+                if (role != null) {
+                    for (String path : uploaded) act.conversations.attachWorkspaceFile(path, role);
+                }
                 act.statusToast(why == null
                         ? "Uploaded " + sent + " file" + (sent == 1 ? "" : "s")
                         : "Uploaded " + sent + " of " + uris.size() + " — " + why);
@@ -147,40 +173,5 @@ final class FileTransfers {
         }
         String last = uri.getLastPathSegment();
         return last != null ? last.replace('/', '_') : "upload";
-    }
-
-    /** Copy a workspace file to the tablet's Downloads/Inkside. */
-    void downloadWorkspaceFile(String path) {
-        if (act.bridge == null || path == null) return;
-        act.statusToastShort("Downloading…");
-        act.workspace.readFileBytes(path, new BridgeClient.Callback<byte[]>() {
-            @Override
-            public void onSuccess(byte[] data) {
-                if (act.isDead()) return;
-                new Thread(() -> {
-                    String msg;
-                    try {
-                        String name = path.substring(path.lastIndexOf('/') + 1);
-                        String ext = android.webkit.MimeTypeMap.getFileExtensionFromUrl(name);
-                        String mime = ext != null
-                                ? android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-                                        ext.toLowerCase(java.util.Locale.ROOT))
-                                : null;
-                        msg = "Saved to Downloads/Inkside/" + saveBytesToDownloads(name, mime, data);
-                    } catch (Exception e) {
-                        msg = "Download failed: " + e.getMessage();
-                    }
-                    final String m = msg;
-                    act.runOnUiThread(() -> {
-                        if (!act.isDead()) act.statusToast(m);
-                    });
-                }, "cc-download").start();
-            }
-
-            @Override
-            public void onError(String message) {
-                if (!act.isDead()) act.statusToast("Download failed: " + message);
-            }
-        });
     }
 }

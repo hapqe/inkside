@@ -23,12 +23,18 @@
  * climbs a hint ladder one rung at a time, and the student has to contribute
  * something between rungs. None of this forbids answering: it shapes the minimum
  * helpful intervention.
+ *
+ * Practice (see practice.mjs): when the student wants to practise, the tutor poses one
+ * problem at a time at the difficulty a learner model of this student picks (easy … very
+ * hard), logs every hand-in as a meaningful attempt or not, and the model learns from how
+ * many meaningful attempts each problem took. No solution is shown before a real attempt.
  */
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { realpathLoose, writeFileAtomic } from "./confine.mjs";
+import { DIFFICULTIES, initialBelief, meaningfulCount, moduleState } from "./practice.mjs";
 
 export const LEVELS = [
   "not_encountered",
@@ -42,7 +48,7 @@ export const LEVELS = [
 /** Hint ladder for self-solve tasks. 5 = full solution. */
 export const HINT_LEVELS = [
   null,
-  "ask what the student already knows / has tried",
+  "nudge (point to where to look: the definition, the given, the relevant page)",
   "conceptual hint (name the idea, not the step)",
   "suggest a possible strategy",
   "partial solution (a first step or a worked sub-part)",
@@ -281,8 +287,8 @@ export class LearningStore {
           concept: c.name,
           level: prev,
           message:
-            "\"mastered\" needs the concept at \"transferred\" first — ask a transfer question " +
-            "(the same idea in a new situation) and record that.",
+            "\"mastered\" needs the concept at \"transferred\" first — record \"transferred\" when the " +
+            "student applies the idea in a new situation.",
         };
       }
       // An explanation never lowers a level the student has already shown.
@@ -337,8 +343,10 @@ export class LearningStore {
         const policy = POLICIES.includes(g.policy) ? g.policy : null;
         const concepts = (Array.isArray(g.concepts) ? g.concepts : []).map((c) => clip(c, 80)).slice(0, 8);
         const old = byTask.get(task);
+        const page = Number.isInteger(g.page) && g.page > 0 ? g.page : null;
         if (old) {
           if (g.objective) old.objective = clip(g.objective, 300);
+          if (page) old.page = page;
           if (concepts.length) old.concepts = concepts;
           if (policy) old.policy = policy;
           updated++;
@@ -350,6 +358,7 @@ export class LearningStore {
           objective: clip(g.objective || "The student should be able to solve this independently.", 300),
           concepts,
           policy: policy || "self-solve",
+          ...(page ? { page } : {}),
           hintLevel: 0,
           awaitingStudent: false,
           status: "open",
@@ -373,17 +382,58 @@ export class LearningStore {
   }
 
   /**
+   * Delete one learning goal, or with no goalId every goal of a document. Topics the
+   * tutor recorded stay: only the goals go.
+   */
+  deleteGoals({ project = "", document, goalId = "" }) {
+    return this.update((st) => {
+      const s = this.scope(st, project);
+      const doc = String(document || "");
+      const g = s.goals[doc];
+      if (!g) return { accepted: false, message: "no goals for that document" };
+      if (goalId) {
+        const before = g.items.length;
+        g.items = g.items.filter((x) => x.id !== goalId);
+        if (g.items.length === before) return { accepted: false, message: "unknown goal" };
+        if (!g.items.length) delete s.goals[doc];
+        else g.updatedAt = new Date().toISOString();
+        return { accepted: true, removed: 1 };
+      }
+      const removed = g.items.length;
+      delete s.goals[doc];
+      return { accepted: true, removed };
+    });
+  }
+
+  /**
    * Record that help at `level` (1–5) is being given on a self-solve goal. Rungs
    * cannot be skipped without a reason, and between rungs the student must have
    * contributed something (studentContribution) — consuming hints is not learning.
    */
-  hintStep({ project = "", document, goalId, level, studentContribution = "", reason = "", chatId = "" }) {
+  hintStep({ project = "", document, goalId, problemId = "", level, studentContribution = "", reason = "", chatId = "" }) {
     return this.update((st) => {
       const s = this.scope(st, project);
-      const g = s.goals[String(document || "")]?.items?.find((x) => x.id === goalId);
+      // A practice problem climbs its own ladder (policy self-solve), with the effort rule on top.
+      const prob = problemId ? this.findProblem(st, project, problemId)?.problem : null;
+      if (problemId && (!prob || prob.status !== "open")) {
+        return { accepted: false, message: prob ? `problem ${prob.id} is already ${prob.status}` : "unknown problem" };
+      }
+      const g = prob
+        ? Object.assign(prob, { policy: "self-solve", hintLevel: prob.hintLevel || 0, hints: prob.hints || [] })
+        : s.goals[String(document || "")]?.items?.find((x) => x.id === goalId);
       if (!g) return { accepted: false, message: "unknown goal — call set_goals for this document first" };
       const lvl = Number(level);
       if (!(lvl >= 1 && lvl <= 5)) return { accepted: false, message: "level must be 1–5" };
+      if (prob && lvl >= 4 && meaningfulCount(prob) === 0) {
+        return {
+          accepted: false,
+          problem: prob.id,
+          hintLevel: g.hintLevel,
+          message:
+            "No partial or full solution before the student has made a real attempt at this problem. Give a nudge or " +
+            "a conceptual hint (levels 1–3) and let them try.",
+        };
+      }
       const contrib = clip(studentContribution, 400);
       if (g.awaitingStudent && lvl > g.hintLevel && !contrib) {
         return {
@@ -391,8 +441,8 @@ export class LearningStore {
           goal: g.id,
           hintLevel: g.hintLevel,
           message:
-            "The student has not responded to the last hint yet. Ask them to try the next step " +
-            "themselves; pass what they did as studentContribution before giving more help.",
+            "The student has not come back since the last hint. Give no further hint this turn. When they " +
+            "return (with work, or asking for more help), pass that as studentContribution.",
         };
       }
       if (g.policy === "self-solve" && lvl > g.hintLevel + 1 && !clip(reason, 300)) {
@@ -407,7 +457,10 @@ export class LearningStore {
       }
       g.hintLevel = Math.max(g.hintLevel, lvl);
       g.awaitingStudent = lvl < 5;
-      if (lvl === 5 && g.status === "open") g.status = "solution_shown";
+      if (lvl === 5 && g.status === "open") {
+        if (prob) this.endProblem(st, project, prob, "solution_shown", "");
+        else g.status = "solution_shown";
+      }
       g.hints.push({
         at: new Date().toISOString(),
         level: lvl,
@@ -418,13 +471,14 @@ export class LearningStore {
       if (g.hints.length > 30) g.hints = g.hints.slice(-30);
       return {
         accepted: true,
-        goal: g.id,
+        [prob ? "problem" : "goal"]: g.id,
         hintLevel: g.hintLevel,
         gives: HINT_LEVELS[lvl],
+        ...(prob && lvl === 5 ? { finished: { problemId: prob.id, task: prob.task, messages: prob.messages } } : {}),
         next:
           lvl < 5
             ? "Stop after this hint and hand the next step to the student."
-            : "After the full solution, ask a short understanding or transfer question.",
+            : "Done. Do not follow up with questions.",
       };
     });
   }
@@ -443,6 +497,216 @@ export class LearningStore {
       g.completedAt = new Date().toISOString();
       g.evidence = clip(evidence, 400);
       return { accepted: true, goal: g.id, status: g.status };
+    });
+  }
+
+  // ---- Practice (practice.mjs) ---------------------------------------------------------
+
+  practiceScope(st, project) {
+    const s = this.scope(st, project);
+    s.practice = s.practice || { modules: {}, next: 1 };
+    s.practice.modules = s.practice.modules || {};
+    return s.practice;
+  }
+
+  /** Every module of every project, oldest first — only for the initial belief's numbers. */
+  allModules(st) {
+    const out = [];
+    for (const sc of Object.values(st.projects || {})) {
+      for (const m of Object.values(sc?.practice?.modules || {})) out.push(m);
+    }
+    return out.sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
+  }
+
+  /** The module, created with its initial belief on first use. */
+  practiceModule(st, project, name) {
+    const pr = this.practiceScope(st, project);
+    const key = conceptKey(name);
+    if (!key) return null;
+    if (!pr.modules[key]) {
+      const prior = initialBelief(this.allModules(st));
+      pr.modules[key] = { name: clip(name, 120), createdAt: new Date().toISOString(), prior, problems: [] };
+    }
+    return pr.modules[key];
+  }
+
+  findProblem(st, project, problemId) {
+    const pr = this.practiceScope(st, project);
+    for (const m of Object.values(pr.modules)) {
+      const p = m.problems.find((x) => x.id === problemId);
+      if (p) return { module: m, problem: p };
+    }
+    return null;
+  }
+
+  /** What to pose next in a module: the planned difficulty and where the student stands. */
+  practicePlan({ project = "", module }) {
+    return this.update((st) => {
+      const m = this.practiceModule(st, project, module);
+      if (!m) return { accepted: false, message: "module is required (a chapter-sized topic, e.g. 'integration by parts')" };
+      const open = m.problems.find((p) => p.status === "open");
+      return { accepted: true, ...practiceView(m), open: open ? problemView(open) : null };
+    });
+  }
+
+  /** The tutor poses a problem: registered before the student sees it. */
+  practiceStart({ project = "", module, difficulty, task, goalId = "", document = "", chatId = "" }) {
+    return this.update((st) => {
+      const m = this.practiceModule(st, project, module);
+      if (!m) return { accepted: false, message: "module is required" };
+      const a = DIFFICULTIES.indexOf(String(difficulty || ""));
+      if (a < 0) return { accepted: false, message: `difficulty must be one of ${DIFFICULTIES.join(", ")}` };
+      const t = clip(task, 600);
+      if (!t) return { accepted: false, message: "task is required (the problem as posed)" };
+      const open = m.problems.find((p) => p.status === "open");
+      if (open) {
+        return {
+          accepted: false,
+          open: problemView(open),
+          message: `Problem ${open.id} is still open in this module. Finish it (practice_attempt with correct, or practice_end) before posing another.`,
+        };
+      }
+      const plan = moduleState(m);
+      const pr = this.practiceScope(st, project);
+      const p = {
+        id: `p${pr.next++}`,
+        difficulty: a,
+        recommended: plan.recommended,
+        task: t,
+        ...(goalId ? { goalId: String(goalId), document: String(document || "") } : {}),
+        chatId: String(chatId || ""),
+        startedAt: new Date().toISOString(),
+        attempts: [],
+        messages: [],
+        hintLevel: 0,
+        hints: [],
+        chatQuality: null,
+        status: "open",
+      };
+      m.problems.push(p);
+      if (m.problems.length > 200) m.problems = m.problems.slice(-200);
+      return {
+        accepted: true,
+        problemId: p.id,
+        difficulty: DIFFICULTIES[a],
+        ...(a !== plan.recommended
+          ? { note: `The model recommended ${DIFFICULTIES[plan.recommended]}; posing ${DIFFICULTIES[a]} is recorded as such.` }
+          : {}),
+        next: "Show the problem and stop. Log each piece of work the student hands in with practice_attempt.",
+      };
+    });
+  }
+
+  /**
+   * One hand-in of work on a problem. `meaningful`: it changes the approach, method, logic or
+   * result compared with the previous attempt (the first real attempt always does). `correct`:
+   * it solves the problem, which ends it.
+   */
+  practiceAttempt({ project = "", problemId, change = "", meaningful, correct = false }) {
+    return this.update((st) => {
+      const f = this.findProblem(st, project, problemId);
+      if (!f) return { accepted: false, message: "unknown problem" };
+      const p = f.problem;
+      if (p.status !== "open") return { accepted: false, message: `problem ${p.id} is already ${p.status}` };
+      p.attempts.push({ at: new Date().toISOString(), change: clip(change, 300), meaningful: !!meaningful, correct: !!correct });
+      if (p.attempts.length > 40) p.attempts = p.attempts.slice(-40);
+      p.awaitingStudent = false;
+      if (correct) {
+        this.endProblem(st, project, p, "solved", clip(change, 300));
+        const after = moduleState(f.module);
+        return {
+          accepted: true,
+          problemId: p.id,
+          status: "solved",
+          meaningfulAttempts: Math.max(1, meaningfulCount(p)),
+          finished: { problemId: p.id, task: p.task, messages: p.messages },
+          nextDifficulty: DIFFICULTIES[after.recommended],
+          next: "Confirm briefly. Offer the next problem in one line; pose it only if the student wants more.",
+        };
+      }
+      return { accepted: true, problemId: p.id, status: "open", meaningfulAttempts: meaningfulCount(p) };
+    });
+  }
+
+  /** The solution was shown (only after a real attempt), or the problem was left. */
+  practiceEnd({ project = "", problemId, outcome, reason = "" }) {
+    return this.update((st) => {
+      const f = this.findProblem(st, project, problemId);
+      if (!f) return { accepted: false, message: "unknown problem" };
+      const p = f.problem;
+      if (p.status !== "open") return { accepted: false, message: `problem ${p.id} is already ${p.status}` };
+      if (outcome === "solution_shown" && meaningfulCount(p) === 0) {
+        return {
+          accepted: false,
+          problemId: p.id,
+          message:
+            "No solution before the student has made a real attempt. Give a hint (hint_step with problemId) and let " +
+            "them try; if they want to stop, end it as abandoned.",
+        };
+      }
+      if (outcome !== "solution_shown" && outcome !== "abandoned") {
+        return { accepted: false, message: "outcome must be solution_shown or abandoned" };
+      }
+      this.endProblem(st, project, p, outcome, clip(reason, 300));
+      return {
+        accepted: true,
+        problemId: p.id,
+        status: outcome,
+        ...(outcome === "solution_shown" ? { finished: { problemId: p.id, task: p.task, messages: p.messages } } : {}),
+      };
+    });
+  }
+
+  /** Inside update(): end a problem, and its learning goal with it. */
+  endProblem(st, project, p, status, evidence) {
+    p.status = status;
+    p.endedAt = new Date().toISOString();
+    p.awaitingStudent = false;
+    if (!p.goalId) return;
+    const g = this.scope(st, project).goals[p.document]?.items?.find((x) => x.id === p.goalId);
+    if (!g || g.status === "solved_by_student") return;
+    if (status === "solved") {
+      g.status = "solved_by_student";
+      g.evidence = evidence || "solved in practice";
+    } else if (status === "solution_shown") {
+      g.status = "solution_shown";
+    } else {
+      return;
+    }
+    g.awaitingStudent = false;
+    g.completedAt = p.endedAt;
+  }
+
+  /**
+   * A student message in a chat with an open practice problem: kept on the problem for the
+   * chat-quality judge. Returns where it went (for the reflection label), or null.
+   */
+  practiceNoteMessage({ project = "", chatId = "", text = "" }) {
+    const t = clip(text, 800);
+    if (!t) return Promise.resolve(null);
+    return this.update((st) => {
+      const pr = this.practiceScope(st, project);
+      for (const m of Object.values(pr.modules)) {
+        const p = m.problems.find((x) => x.status === "open" && x.chatId === String(chatId || ""));
+        if (!p) continue;
+        p.messages.push({ at: new Date().toISOString(), text: t });
+        if (p.messages.length > 60) p.messages = p.messages.slice(-60);
+        return { problemId: p.id, index: p.messages.length - 1 };
+      }
+      return null;
+    });
+  }
+
+  /** The judges' labels: reflection 0/1 on one message, chat quality 0–10 on a problem. */
+  practiceLabel({ project = "", problemId, index = null, reflection = null, chatQuality = null }) {
+    return this.update((st) => {
+      const f = this.findProblem(st, project, problemId);
+      if (!f) return false;
+      if (index != null && (reflection === 0 || reflection === 1) && f.problem.messages[index]) {
+        f.problem.messages[index].reflection = reflection;
+      }
+      if (Number.isFinite(chatQuality)) f.problem.chatQuality = Math.max(0, Math.min(10, Math.round(chatQuality)));
+      return true;
     });
   }
 
@@ -476,6 +740,60 @@ export class LearningStore {
       updatedAt: s.updatedAt || null,
     };
   }
+}
+
+/** One practice problem, for the tutor and the app (without the student's messages). */
+export function problemView(p) {
+  return {
+    id: p.id,
+    difficulty: DIFFICULTIES[p.difficulty],
+    task: p.task,
+    status: p.status,
+    meaningfulAttempts: meaningfulCount(p),
+    attempts: (p.attempts || []).length,
+    hintLevel: p.hintLevel || 0,
+    ...(p.goalId ? { goalId: p.goalId, document: p.document } : {}),
+    ...(Number.isFinite(p.chatQuality) ? { chatQuality: p.chatQuality } : {}),
+    startedAt: p.startedAt,
+    ...(p.endedAt ? { endedAt: p.endedAt } : {}),
+  };
+}
+
+/** Where the student stands in one practice module, and what comes next. */
+export function practiceView(m) {
+  const st = moduleState(m);
+  const labels = [];
+  const quality = [];
+  for (const p of m.problems || []) {
+    for (const x of p.messages || []) if (x.reflection === 0 || x.reflection === 1) labels.push(x.reflection);
+    if (Number.isFinite(p.chatQuality)) quality.push(p.chatQuality);
+  }
+  const done = (m.problems || []).filter((p) => p.status === "solved" || p.status === "solution_shown");
+  const round = (x, n = 2) => Math.round(x * 10 ** n) / 10 ** n;
+  return {
+    module: m.name,
+    nextDifficulty: DIFFICULTIES[st.recommended],
+    skill: round(st.skill),
+    fastLearner: round(st.pFast),
+    desired: Object.fromEntries(DIFFICULTIES.map((d, i) => [d, round(st.desired[i])])),
+    expectedMeaningfulAttempts: Object.fromEntries(DIFFICULTIES.map((d, i) => [d, round(st.expectedAttempts[i], 1)])),
+    prior: { fastLearner: round(m.prior?.pFast ?? 0.5), from: m.prior?.source || "none" },
+    solved: done.filter((p) => p.status === "solved").length,
+    solutionShown: done.filter((p) => p.status === "solution_shown").length,
+    meaningfulAttempts: done.map((p) => Math.max(p.status === "solved" ? 1 : 0, meaningfulCount(p))),
+    difficulties: done.map((p) => DIFFICULTIES[p.difficulty]),
+    outcomes: done.map((p) => p.status),
+    chatQuality: quality.length ? round(quality.reduce((a, b) => a + b, 0) / quality.length, 1) : null,
+    reflection: labels.length ? round(labels.reduce((a, b) => a + b, 0) / labels.length) : null,
+    updatedAt: (m.problems || []).slice(-1)[0]?.endedAt || (m.problems || []).slice(-1)[0]?.startedAt || m.createdAt,
+  };
+}
+
+/** Every module of one project's model, most recently practised first. */
+export function practiceList(state) {
+  return Object.values(state?.practice?.modules || {})
+    .map((m) => ({ ...practiceView(m), open: (m.problems || []).filter((p) => p.status === "open").map(problemView) }))
+    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 }
 
 /** How much a goal counts toward course progress. */
@@ -583,6 +901,7 @@ export function learningProgress(state) {
     documents,
     pendingDocs: (state.pendingDocs || []).filter((d) => !state.goals?.[d]),
     weeklyGoalMinutes: state.weeklyGoalMinutes || 0,
+    practice: practiceList(state),
     updatedAt: state.updatedAt || null,
     levelOrder: LEVELS,
   };
@@ -604,18 +923,30 @@ export function formatLearningContext(state, { openFile = "", planText = null } 
     "- Learning goals (what the student should be able to do) are separate from tutor",
     "  policy (how much help to give). You may teach a missing prerequisite fully",
     "  without revealing the solution to the original task.",
-    "- Self-solve tasks climb a hint ladder, one rung at a time, and the student must",
-    "  contribute between rungs: 1 ask what they know/tried → 2 conceptual hint →",
-    "  3 possible strategy → 4 partial solution → 5 full solution (only when appropriate).",
-    "  Record each rung with mcp__learning__hint_step.",
-    "- After an explanation or a finished task, ask one short understanding or transfer",
-    "  question (\"Why the chain rule here?\", \"Apply it to …\") and let the answer decide",
-    "  the next step.",
+    "- Self-solve tasks climb a hint ladder, one rung per turn: 1 nudge (where to look) →",
+    "  2 conceptual hint → 3 possible strategy → 4 partial solution → 5 full solution (only",
+    "  when appropriate). Give the hint and stop; the student comes back when they want",
+    "  more. Record each rung with mcp__learning__hint_step.",
+    "- Do not ask the student questions (no \"what have you tried?\", no check or transfer",
+    "  questions) unless they ask to be quizzed or tested.",
     "- Exposure is not understanding. Record levels with mcp__learning__record_evidence:",
     "  you may claim \"explained\"; recalled/applied/transferred/mastered only from the",
     "  student's own responses (source \"student\", with evidence).",
-    "- If the open document has no goals yet and it contains tasks, identify them as",
-    "  learning objectives with mcp__learning__set_goals before tutoring on them.",
+    "- Exercises found in a document are its goals already (set for you). Only if the open",
+    "  document has no goals and contains tasks, set them with mcp__learning__set_goals.",
+    "- Practice (when the student asks to practise, for practice problems or exercises on a",
+    "  topic): call mcp__learning__practice_plan with a module (a chapter-sized topic; reuse a",
+    "  name below). It gives the difficulty that keeps this student in their zone of proximal",
+    "  development. Pose ONE problem at exactly that difficulty: an open goal of the document",
+    "  that fits it, else a fresh one from the course material. Register it with",
+    "  practice_start before showing it, then stop. Every time the student hands in work on it",
+    "  (on the page, typed, a photo), call practice_attempt: what changed since their previous",
+    "  attempt, and whether that is meaningful (a different approach, method, logic or result;",
+    "  NOT the same work again, a fixed slip or typo, notation, a neater rewrite, empty or",
+    "  nonsense), with correct when it now solves the problem. Hints on it go through",
+    "  hint_step with problemId; no partial or full solution before a meaningful attempt. If",
+    "  they give up after trying: practice_end solution_shown; if they leave it: abandoned.",
+    "  After a solve, offer the next problem in one line; pose it only if they want it.",
   ];
 
   const concepts = Object.values(state.concepts || {});
@@ -634,6 +965,22 @@ export function formatLearningContext(state, { openFile = "", planText = null } 
     lines.push("", "Learner model: nothing recorded yet in this project.");
   }
 
+  const modules = practiceList(state);
+  if (modules.length) {
+    lines.push("", "Practice modules (this project):");
+    for (const m of modules.slice(0, 6)) {
+      lines.push(
+        `- ${m.module}: next ${m.nextDifficulty}, skill ${Math.round(m.skill * 100)}%, ${m.solved} solved` +
+          (m.solutionShown ? `, ${m.solutionShown} with the solution shown` : "")
+      );
+      for (const p of m.open) {
+        lines.push(
+          `  open problem ${p.id} [${p.difficulty}, ${p.meaningfulAttempts} meaningful attempt(s), hint ${p.hintLevel}/5]: ${p.task}`
+        );
+      }
+    }
+  }
+
   const doc = String(openFile || "").split(",")[0].trim();
   if (doc) {
     const g = state.goals?.[doc];
@@ -645,7 +992,7 @@ export function formatLearningContext(state, { openFile = "", planText = null } 
       const shown = [...open, ...rest].slice(0, PROMPT_GOALS);
       for (const it of shown) {
         lines.push(
-          `- ${it.id} [${it.policy}, hint ${it.hintLevel}/5, ${it.status}${it.awaitingStudent ? ", waiting for the student" : ""}]: ${it.task}`
+          `- ${it.id} [${it.policy}, hint ${it.hintLevel}/5, ${it.status}${it.awaitingStudent ? ", waiting for the student" : ""}]: ${it.task}${it.page ? ` (p. ${it.page})` : ""}`
         );
       }
       if (g.items.length > shown.length) {
@@ -665,10 +1012,24 @@ export function formatLearningContext(state, { openFile = "", planText = null } 
 }
 
 /** Per-run MCP server exposing the learner model to the agent. */
-export function createLearningMcpServer(store, { chatId = "", openFile = "", project = "", planFor = null } = {}) {
+export function createLearningMcpServer(
+  store,
+  { chatId = "", openFile = "", project = "", planFor = null, onPracticeFinished = null } = {}
+) {
   const docDefault = String(openFile || "").split(",")[0].trim();
   const ok = (o) => ({ content: [{ type: "text", text: JSON.stringify(o, null, 2) }] });
   const fail = (o) => ({ content: [{ type: "text", text: JSON.stringify(o, null, 2) }], isError: true });
+  /** A finished practice problem goes to the chat-quality judge; the tutor never sees its messages. */
+  const practiceResult = (r) => {
+    if (!r.accepted) return fail(r);
+    const { finished, ...rest } = r;
+    if (finished && onPracticeFinished) {
+      Promise.resolve()
+        .then(() => onPracticeFinished({ project, ...finished }))
+        .catch(() => {});
+    }
+    return ok(rest);
+  };
   return createSdkMcpServer({
     name: "learning",
     version: "1.0.0",
@@ -738,6 +1099,7 @@ export function createLearningMcpServer(store, { chatId = "", openFile = "", pro
             .array(
               z.object({
                 task: z.string().describe("short task label, e.g. 'Exercise 2b'"),
+                page: z.number().int().optional().describe("page the task starts on"),
                 objective: z.string().optional(),
                 concepts: z.array(z.string()).optional(),
                 policy: z.enum(POLICIES).optional(),
@@ -752,20 +1114,85 @@ export function createLearningMcpServer(store, { chatId = "", openFile = "", pro
       ),
       tool(
         "hint_step",
-        "Record the help you are about to give on a goal: 1 ask what they know, 2 conceptual hint, 3 strategy, " +
-          "4 partial solution, 5 full solution. One rung at a time; skipping needs a reason. Between rungs " +
-          "pass what the student contributed (studentContribution).",
+        "Record the help you are about to give on a goal (goalId) or a practice problem (problemId): 1 nudge, " +
+          "2 conceptual hint, 3 strategy, 4 partial solution, 5 full solution. One rung at a time; skipping " +
+          "needs a reason. Between rungs pass what the student contributed (studentContribution). On a practice " +
+          "problem, 4 and 5 need a meaningful attempt first.",
         {
-          goalId: z.string(),
+          goalId: z.string().optional(),
+          problemId: z.string().optional(),
           level: z.number().int().min(1).max(5),
           document: z.string().optional(),
           studentContribution: z.string().optional(),
           reason: z.string().optional(),
         },
         async (args) => {
+          if (!args?.goalId && !args?.problemId) return fail({ accepted: false, message: "goalId or problemId is required" });
           const r = await store.hintStep({ ...args, project, document: args?.document || docDefault, chatId });
+          return practiceResult(r);
+        }
+      ),
+      tool(
+        "practice_plan",
+        "Adaptive practice: the difficulty (easy, medium, hard, very hard) the student's next problem in a " +
+          "module should have, chosen by a learner model of this student (how fast they learn, where they " +
+          "stand), plus the open problem if there is one. Call it before posing a practice problem.",
+        {
+          module: z.string().describe("chapter-sized topic, e.g. 'integration by parts'; reuse existing names"),
+        },
+        async (args) => {
+          const r = await store.practicePlan({ project, module: args?.module });
           return r.accepted ? ok(r) : fail(r);
         }
+      ),
+      tool(
+        "practice_start",
+        "Register the practice problem you are about to pose (before the student sees it). Use the difficulty " +
+          "practice_plan gave. One open problem per module.",
+        {
+          module: z.string(),
+          difficulty: z.enum(DIFFICULTIES),
+          task: z.string().describe("the problem as posed to the student"),
+          goalId: z.string().optional().describe("when the problem is an open learning goal of a document"),
+          document: z.string().optional().describe("that goal's document (default: the open one)"),
+        },
+        async (args) => {
+          const r = await store.practiceStart({
+            project,
+            module: args?.module,
+            difficulty: args?.difficulty,
+            task: args?.task,
+            goalId: args?.goalId || "",
+            document: args?.goalId ? args?.document || docDefault : "",
+            chatId,
+          });
+          return r.accepted ? ok(r) : fail(r);
+        }
+      ),
+      tool(
+        "practice_attempt",
+        "Log one piece of work the student handed in on a practice problem. meaningful = it changes the approach, " +
+          "method, logic or result compared with their previous attempt (their first real attempt always does); " +
+          "the same work again, a fixed slip or typo, notation, a neater rewrite, empty or nonsense work are not " +
+          "meaningful. correct = it now solves the problem (ends it).",
+        {
+          problemId: z.string(),
+          change: z.string().describe("what changed since the previous attempt, a few words"),
+          meaningful: z.boolean(),
+          correct: z.boolean(),
+        },
+        async (args) => practiceResult(await store.practiceAttempt({ ...args, project }))
+      ),
+      tool(
+        "practice_end",
+        "End a practice problem without a solve: 'solution_shown' (the student tried and gave up; needs a " +
+          "meaningful attempt first) or 'abandoned' (they left it).",
+        {
+          problemId: z.string(),
+          outcome: z.enum(["solution_shown", "abandoned"]),
+          reason: z.string().optional(),
+        },
+        async (args) => practiceResult(await store.practiceEnd({ ...args, project }))
       ),
       tool(
         "complete_goal",

@@ -1,0 +1,11 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFFFF">
+  <!-- Three four-pointed stars: one large, two small. -->
+  <path
+      android:fillColor="#FFFFFFFF"
+      android:pathData="M10,4.5C10.5,8.6 11.9,10 16,10.5C11.9,11 10.5,12.4 10,16.5C9.5,12.4 8.1,11 4,10.5C8.1,10 9.5,8.6 10,4.5zM18,2.5C18.25,4.45 19.05,5.25 21,5.5C19.05,5.75 18.25,6.55 18,8.5C17.75,6.55 16.95,5.75 15,5.5C16.95,5.25 17.75,4.45 18,2.5zM17.5,14C17.8,16.3 18.7,17.2 21,17.5C18.7,17.8 17.8,18.7 17.5,21C17.2,18.7 16.3,17.8 14,17.5C16.3,17.2 17.2,16.3 17.5,14z"/>
+</vector>

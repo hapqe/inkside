@@ -7,6 +7,8 @@ import { realpathLoose, writeFileAtomic } from "./confine.mjs";
 
 /** Folders search never walks into, besides hidden ones (app data, trash, chat uploads). */
 const SKIP_DIRS = new Set(["node_modules"]);
+/** Text (as JSON) held in memory at once; all of it was ~115 MB of heap, half the host. */
+const MEMORY_BYTES = 24_000_000;
 
 /**
  * Text of the workspace's PDFs for search. Extracting is the slow part, so each
@@ -18,7 +20,9 @@ export class PdfIndex {
     this.workspace = workspace;
     this.realWorkspace = realpathLoose(workspace);
     this.cacheDir = path.join(workspace, ".canvas", "pdf-text");
-    this.memory = new Map(); // abs -> { stamp, pages }
+    this.memory = new Map(); // abs -> { stamp, pages, bytes }, least recently used first
+    this.memoryBytes = 0;
+    this.stamps = new Map(); // abs -> stamp of the text on disk, so warming needn't read it
     this.inflight = new Map(); // abs -> Promise<pages>
   }
 
@@ -56,15 +60,21 @@ export class PdfIndex {
     const st = await fsp.stat(abs);
     const stamp = `${st.size}:${Math.round(st.mtimeMs)}`;
     const mem = this.memory.get(abs);
-    if (mem && mem.stamp === stamp) return mem.pages;
+    if (mem && mem.stamp === stamp) {
+      this.memory.delete(abs);
+      this.memory.set(abs, mem);
+      return mem.pages;
+    }
     const busy = this.inflight.get(abs);
     if (busy) return busy;
     const job = (async () => {
       const file = this.cacheFile(abs);
       try {
-        const cached = JSON.parse(await fsp.readFile(file, "utf8"));
+        const raw = await fsp.readFile(file, "utf8");
+        const cached = JSON.parse(raw);
         if (cached.stamp === stamp && Array.isArray(cached.pages)) {
-          this.memory.set(abs, { stamp, pages: cached.pages });
+          this.keep(abs, stamp, cached.pages, raw.length);
+          this.stamps.set(abs, stamp);
           return cached.pages;
         }
       } catch {
@@ -77,10 +87,12 @@ export class PdfIndex {
         console.warn(`[pdf-index] ${path.relative(this.workspace, abs)}: ${e?.message || e}`);
         pages = [];
       }
-      this.memory.set(abs, { stamp, pages });
+      const text = JSON.stringify({ stamp, pages });
+      this.keep(abs, stamp, pages, text.length);
       try {
         await fsp.mkdir(this.cacheDir, { recursive: true });
-        await writeFileAtomic(file, JSON.stringify({ stamp, pages }), this.realWorkspace);
+        await writeFileAtomic(file, text, this.realWorkspace);
+        this.stamps.set(abs, stamp);
       } catch (e) {
         console.warn(`[pdf-index] cache write: ${e?.message || e}`);
       }
@@ -90,12 +102,27 @@ export class PdfIndex {
     return job;
   }
 
+  /** Holds a PDF's text in memory; the ones not used longest go once there is too much of it. */
+  keep(abs, stamp, pages, bytes) {
+    this.memoryBytes -= this.memory.get(abs)?.bytes || 0;
+    this.memory.delete(abs);
+    if (bytes > MEMORY_BYTES) return;
+    this.memory.set(abs, { stamp, pages, bytes });
+    this.memoryBytes += bytes;
+    for (const [k, e] of this.memory) {
+      if (this.memoryBytes <= MEMORY_BYTES) break;
+      this.memory.delete(k);
+      this.memoryBytes -= e.bytes;
+    }
+  }
+
   /**
-   * Matches of `query` in one PDF (`onlyAbs`) or all of them, grouped by file:
+   * Matches of `query` in one PDF (`onlyAbs`), the PDFs under a folder (`underAbs`) or all of them, grouped by file:
    * `{ files: [{ path, matches: [...] }], total, truncated }`.
    */
-  async search(query, { onlyAbs = null, limit = 300, perFile = 60 } = {}) {
-    const targets = onlyAbs ? [onlyAbs] : await this.listPdfs();
+  async search(query, { onlyAbs = null, underAbs = null, limit = 300, perFile = 60 } = {}) {
+    let targets = onlyAbs ? [onlyAbs] : await this.listPdfs();
+    if (underAbs) targets = targets.filter((abs) => abs.startsWith(underAbs + path.sep));
     const files = [];
     let total = 0;
     let truncated = false;
@@ -119,14 +146,46 @@ export class PdfIndex {
     return { files, total, truncated };
   }
 
-  /** Fill the cache in the background so the first search does not wait. */
+  /** Fill the cache on disk in the background so the first search does not wait. */
   async warm() {
-    for (const abs of await this.listPdfs()) {
+    const all = await this.listPdfs();
+    for (const abs of all) {
       try {
+        const st = await fsp.stat(abs);
+        if (this.stamps.get(abs) === `${st.size}:${Math.round(st.mtimeMs)}`) continue;
         await this.pages(abs);
       } catch {
         // A file that vanished or cannot be read is skipped.
       }
     }
+    if (process.env.INKSIDE_PRUNE_PDF_TEXT === "1") await this.prune(all);
+  }
+
+  /**
+   * Drops the kept text of PDFs that are gone (moved, deleted, a build's figures): only ever
+   * made again from the PDF, never the only copy of anything. 4,900 of them held 2 GB. Text
+   * younger than `ageMs` stays, whatever it is of. Once a day, and only with
+   * INKSIDE_PRUNE_PDF_TEXT=1: it deletes from the workspace, so its owner says so first.
+   */
+  async prune(live, { ageMs = 14 * 86_400_000, now = Date.now(), force = false } = {}) {
+    // No PDFs at all is a workspace that is not there, not one without any.
+    if (!live.length || (!force && now - (this.prunedAt || 0) < 86_400_000)) return 0;
+    this.prunedAt = now;
+    const keep = new Set(live.map((abs) => path.basename(this.cacheFile(abs))));
+    let dropped = 0;
+    for (const name of await fsp.readdir(this.cacheDir).catch(() => [])) {
+      if (!/^[0-9a-f]{20}\.json$/.test(name) || keep.has(name)) continue;
+      const file = path.join(this.cacheDir, name);
+      try {
+        if (now - (await fsp.stat(file)).mtimeMs < ageMs) continue;
+        await fsp.rm(file);
+        dropped++;
+      } catch {
+        // Already gone.
+      }
+    }
+    for (const abs of this.stamps.keys()) if (!keep.has(path.basename(this.cacheFile(abs)))) this.stamps.delete(abs);
+    if (dropped) console.log(`[pdf-index] dropped the kept text of ${dropped} PDFs that are gone`);
+    return dropped;
   }
 }

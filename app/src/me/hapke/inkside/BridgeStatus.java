@@ -84,10 +84,11 @@ final class BridgeStatus {
                 boolean wasDown = bridgeState == 2 || bridgeState == 3;
                 bridgeFailures = 0;
                 setBridgeState(refused ? 3 : 1);
+                if (!refused) act.computers.learnUrls(value.optJSONArray("urls"));
                 if (!refused && wasDown) {
                     // Back online: pick up anything that happened meanwhile.
                     act.canvasAgent.startCanvasEvents();
-                    act.conversations.resumeRunningSessions();
+                    act.conversations.resumeRunningSessions(true);
                     act.documents.reloadOpenPdfIfChanged();
                 }
                 scheduleHealth();
@@ -103,6 +104,8 @@ final class BridgeStatus {
                         .contains("unauthorized");
                 if (unauthorized) setBridgeState(3);
                 else if (bridgeFailures >= 2) setBridgeState(2);
+                // Not answering here: try its other addresses (left the tailnet, another network).
+                if (!unauthorized) act.computers.reconnect();
                 scheduleHealth();
             }
         });

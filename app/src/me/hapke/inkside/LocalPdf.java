@@ -4,6 +4,7 @@ import android.content.Context;
 
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader;
 import com.tom_roush.pdfbox.cos.COSDictionary;
+import com.tom_roush.pdfbox.io.MemoryUsageSetting;
 import com.tom_roush.pdfbox.multipdf.LayerUtility;
 import com.tom_roush.pdfbox.multipdf.PDFCloneUtility;
 import com.tom_roush.pdfbox.pdmodel.PDDocument;
@@ -34,13 +35,14 @@ import java.util.Map;
  */
 final class LocalPdf {
     private static final int INDEX_CACHE = 24;
+    /**
+     * Characters kept indexed across all cached PDFs (about 18 bytes each). Searching a
+     * folder of textbooks once filled the heap: every PDF stayed indexed.
+     */
+    private static final long INDEX_MAX_CHARS = 2_500_000L;
 
-    private final Map<String, Indexed> index = new LinkedHashMap<String, Indexed>(16, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Indexed> e) {
-            return size() > INDEX_CACHE;
-        }
-    };
+    /** Least recently searched first. */
+    private final Map<String, Indexed> index = new LinkedHashMap<>(16, 0.75f, true);
 
     LocalPdf(Context ctx) {
         PDFBoxResourceLoader.init(ctx.getApplicationContext());
@@ -153,17 +155,52 @@ final class LocalPdf {
     /** One page's text, one entry per character, with each character's box as fractions of the page. */
     static final class PageText {
         final StringBuilder text = new StringBuilder();
-        /** Per character of {@link #text}: {x, y, w, h}, or null for inserted spaces. */
-        final List<float[]> boxes = new ArrayList<>();
+        /**
+         * Per character of {@link #text}: x, y, w, h packed four floats apiece; NaN x for
+         * inserted spaces. One array, not an object per character.
+         */
+        private float[] boxes = new float[256];
+        private int count;
+
+        void addBox(float x, float y, float w, float h) {
+            if (4 * count + 4 > boxes.length) boxes = java.util.Arrays.copyOf(boxes, boxes.length * 2);
+            int i = 4 * count++;
+            boxes[i] = x;
+            boxes[i + 1] = y;
+            boxes[i + 2] = w;
+            boxes[i + 3] = h;
+        }
+
+        void addNoBox() {
+            addBox(Float.NaN, 0f, 0f, 0f);
+        }
+
+        boolean hasBox(int i) {
+            return !Float.isNaN(boxes[4 * i]);
+        }
+
+        /** A new {x, y, w, h} for character {@code i}. */
+        float[] box(int i) {
+            return java.util.Arrays.copyOfRange(boxes, 4 * i, 4 * i + 4);
+        }
+
+        void trim() {
+            boxes = java.util.Arrays.copyOf(boxes, 4 * count);
+            text.trimToSize();
+        }
     }
 
     static final class Indexed {
         final String stamp;
         final List<PageText> pages;
+        final long chars;
 
         Indexed(String stamp, List<PageText> pages) {
             this.stamp = stamp;
             this.pages = pages;
+            long n = 0;
+            for (PageText p : pages) n += p.text.length();
+            this.chars = n;
         }
     }
 
@@ -175,16 +212,26 @@ final class LocalPdf {
             Indexed hit = index.get(key);
             if (hit != null && hit.stamp.equals(stamp)) return hit;
         }
-        Indexed fresh = new Indexed(stamp, extract(LocalWorkspace.readAll(f)));
+        Indexed fresh = new Indexed(stamp, extract(f));
         synchronized (index) {
             index.put(key, fresh);
+            long total = 0;
+            for (Indexed d : index.values()) total += d.chars;
+            java.util.Iterator<Map.Entry<String, Indexed>> it = index.entrySet().iterator();
+            while (it.hasNext() && index.size() > 1 && (index.size() > INDEX_CACHE || total > INDEX_MAX_CHARS)) {
+                Map.Entry<String, Indexed> eldest = it.next();
+                if (eldest.getValue() == fresh) break;
+                total -= eldest.getValue().chars;
+                it.remove();
+            }
         }
         return fresh;
     }
 
-    private static List<PageText> extract(byte[] bytes) throws IOException {
+    private static List<PageText> extract(File file) throws IOException {
         List<PageText> pages = new ArrayList<>();
-        try (PDDocument doc = PDDocument.load(bytes)) {
+        // Parsed through a temp file, not in memory: a large PDF's streams filled the heap.
+        try (PDDocument doc = PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly())) {
             for (int p = 0; p < doc.getNumberOfPages(); p++) {
                 PDPage page = doc.getPage(p);
                 PDRectangle box = page.getCropBox();
@@ -205,7 +252,7 @@ final class LocalPdf {
                             float w = tp.getWidthDirAdj() / shownW;
                             for (int k = 0; k < u.length(); k++) {
                                 pt.text.append(u.charAt(k));
-                                pt.boxes.add(new float[]{x + w * k / u.length(), y, w / u.length(), h / shownH});
+                                pt.addBox(x + w * k / u.length(), y, w / u.length(), h / shownH);
                             }
                         }
                     }
@@ -213,19 +260,20 @@ final class LocalPdf {
                     @Override
                     protected void writeWordSeparator() {
                         pt.text.append(' ');
-                        pt.boxes.add(null);
+                        pt.addNoBox();
                     }
 
                     @Override
                     protected void writeLineSeparator() {
                         pt.text.append(' ');
-                        pt.boxes.add(null);
+                        pt.addNoBox();
                     }
                 };
                 stripper.setSortByPosition(true);
                 stripper.setStartPage(p + 1);
                 stripper.setEndPage(p + 1);
                 stripper.getText(doc);
+                pt.trim();
                 pages.add(pt);
             }
         }
@@ -251,19 +299,21 @@ final class LocalPdf {
             PageText pt = doc.pages.get(p);
             // Collapse runs of whitespace, remembering which character each one was.
             StringBuilder text = new StringBuilder();
-            List<float[]> at = new ArrayList<>();
+            // For each character of text: the index of its box in pt, or -1.
+            int[] at = new int[pt.text.length()];
+            int atN = 0;
             boolean lastSpace = true;
             for (int i = 0; i < pt.text.length(); i++) {
                 char c = pt.text.charAt(i);
                 if (Character.isWhitespace(c)) {
                     if (!lastSpace) {
                         text.append(' ');
-                        at.add(null);
+                        at[atN++] = -1;
                     }
                     lastSpace = true;
                 } else {
                     text.append(c);
-                    at.add(pt.boxes.get(i));
+                    at[atN++] = pt.hasBox(i) ? i : -1;
                     lastSpace = false;
                 }
             }
@@ -277,8 +327,8 @@ final class LocalPdf {
                 JSONArray rects = new JSONArray();
                 float[] cur = null;
                 for (int k = i; k < end; k++) {
-                    float[] b = at.get(k);
-                    if (b == null) continue;
+                    if (at[k] < 0) continue;
+                    float[] b = pt.box(at[k]);
                     // Characters on the same line merge into one highlight.
                     if (cur != null && Math.abs(b[1] - cur[1]) < cur[3] * 0.5f) {
                         float right = Math.max(cur[0] + cur[2], b[0] + b[2]);

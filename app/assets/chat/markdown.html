@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1"/>
+  <!--
+    The editor panel's Markdown viewer (CodeEditor). Renders one workspace file with the
+    chat's parts: marked for Markdown, KaTeX for maths, sanitize.js so nothing in the
+    file can run. Colours are the CSS variables ChatView.chatThemeJs sets.
+  -->
+  <link rel="stylesheet" href="katex.min.css"/>
+  <style>
+    html, body {
+      margin: 0; padding: 0;
+      background: transparent;
+      color: var(--fg, #E6E1E9);
+      font: 15px/1.6 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      -webkit-user-select: text;
+      user-select: text;
+      overflow-wrap: break-word;
+    }
+    #doc { padding: 14px 18px 40px; box-sizing: border-box; max-width: 100%; overflow-x: clip; }
+    #doc > :first-child { margin-top: 0; }
+    #doc.empty { color: var(--muted, #A1A1AA); font-style: italic; }
+    p { margin: 0.6em 0; }
+    h1, h2, h3, h4, h5, h6 {
+      color: var(--fg, #F4F4F5); font-weight: 700; line-height: 1.25; margin: 1.1em 0 0.45em;
+    }
+    h1 { font-size: 1.6em; }
+    h2 { font-size: 1.32em; }
+    h3 { font-size: 1.14em; }
+    h4, h5, h6 { font-size: 1em; }
+    h1, h2 { padding-bottom: 0.2em; border-bottom: 1px solid var(--outline, #3F3F46); }
+    strong { font-weight: 700; }
+    del { opacity: 0.75; }
+    a { color: var(--primary, #C4B5FD); overflow-wrap: anywhere; }
+    a:hover { text-decoration: underline; }
+    ul, ol { margin: 0.5em 0; padding-left: 1.5em; }
+    li { margin: 0.2em 0; }
+    li > input[type=checkbox] { margin: 0 0.45em 0 -1.3em; accent-color: var(--primary, #C4B5FD); }
+    li:has(> input[type=checkbox]) { list-style: none; }
+    blockquote {
+      margin: 0.7em 0; padding: 0.15em 0 0.15em 0.9em;
+      border-left: 3px solid var(--outline, #3F3F46); color: var(--muted, #A1A1AA);
+    }
+    hr { border: 0; border-top: 1px solid var(--outline, #3F3F46); margin: 1.2em 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      /* A tint of the theme's muted colour. */
+      font-size: 0.9em; background: color-mix(in srgb, var(--muted, gray) 16%, transparent); padding: 0.1em 0.35em; border-radius: 5px;
+      -webkit-box-decoration-break: clone; box-decoration-break: clone;
+      overflow-wrap: anywhere;
+    }
+    pre {
+      background: var(--code-bg, #14141A); border: 1px solid var(--outline, #3F3F46); border-radius: 12px;
+      padding: 10px 12px; overflow-x: auto; -webkit-overflow-scrolling: touch;
+      margin: 0.7em 0; max-width: 100%;
+    }
+    pre code { background: transparent; padding: 0; font-size: 0.86em; white-space: pre; overflow-wrap: normal; }
+    pre.front-matter { color: var(--muted, #A1A1AA); }
+    table {
+      border-collapse: collapse; margin: 0.7em 0; font-size: 0.95em;
+      display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    }
+    th, td { border-bottom: 1px solid var(--outline, #3F3F46); padding: 5px 14px 5px 0; text-align: left; }
+    th { font-weight: 600; color: var(--muted, #A1A1AA); font-size: 0.92em; }
+    tr:last-child td { border-bottom: 0; }
+    img { max-width: 100%; height: auto; border-radius: 8px; }
+    img.pending { min-width: 48px; min-height: 32px; background: color-mix(in srgb, var(--muted, gray) 16%, transparent); }
+    .katex-display { margin: 0.8em 0; overflow-x: auto; overflow-y: hidden; max-width: 100%; padding: 2px 0; }
+    .katex { font-size: 1.08em; }
+    .math-src.display { display: block; }
+    .math-error, .katex-error {
+      color: var(--error-fg, #FCA5A5) !important; font-family: ui-monospace, monospace; font-size: 0.9em;
+      white-space: pre-wrap;
+    }
+    /* Inkside themes: the ink border and hard shadow. */
+    html.sketch pre { border: 2px solid var(--fg); box-shadow: 3px 3px 0 var(--fg); }
+    html.sketch h1, html.sketch h2 { border-bottom: 2px solid var(--fg); }
+    html.sketch blockquote { border-left: 3px solid var(--fg); }
+  </style>
+</head>
+<body>
+  <div id="doc"></div>
+  <script src="katex.min.js"></script>
+  <script src="marked.min.js"></script>
+  <script src="sanitize.js"></script>
+  <script>
+    const doc = document.getElementById('doc');
+    const MATH_OPEN = '';
+    const MATH_CLOSE = '';
+    const CODE_OPEN = '';
+    const CODE_CLOSE = '';
+
+    if (window.marked && marked.setOptions) {
+      marked.setOptions({ gfm: true, breaks: false, pedantic: false, headerIds: false, mangle: false });
+    }
+
+    function esc(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    const MATH_ENVS =
+      'align\\*?|equation\\*?|gather\\*?|multline\\*?|eqnarray\\*?|' +
+      'aligned|alignedat|split|cases|matrix|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|' +
+      'array|CD|smallmatrix';
+
+    /** Maths out before Markdown, so _, * and # inside TeX stay intact (as in the chat). */
+    function extractMath(src) {
+      const slots = [];
+      const put = (tex, display) => {
+        const i = slots.length;
+        slots.push({ tex: String(tex).replace(/^\n+|\n+$/g, ''), display: !!display });
+        return MATH_OPEN + i + MATH_CLOSE;
+      };
+      let s = String(src == null ? '' : src);
+      s = s.replace(/```(?:math|latex|tex)\s*\r?\n([\s\S]*?)```/gi, (_, body) => put(body, true));
+      const code = [];
+      const keep = (m) => CODE_OPEN + (code.push(m) - 1) + CODE_CLOSE;
+      s = s.replace(/(^|\n)([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$)/g,
+        (m, nl) => nl + keep(m.slice(nl.length)));
+      s = s.replace(/(`+)(?:[^`]|[^`][\s\S]*?[^`])\1(?!`)/g, keep);
+      s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, body) => put(body, true));
+      s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, body) => put(body, true));
+      s = s.replace(/\\\(([\s\S]+?)\\\)/g, (_, body) => put(body, false));
+      const envRe = new RegExp('\\\\begin\\{(' + MATH_ENVS + ')\\}([\\s\\S]*?)\\\\end\\{\\1\\}', 'g');
+      s = s.replace(envRe, (full) => put(full, true));
+      s = s.replace(/(^|[^\\$])\$((?:[^$\\\n]|\\.)+?)\$(?!\$)/g, (_, pre, body) => {
+        if (!String(body).trim()) return pre + '$' + body + '$';
+        return pre + put(body, false);
+      });
+      const slotRe = new RegExp(MATH_OPEN + '(\\d+)' + MATH_CLOSE, 'g');
+      const restore = (tex, depth) => depth > 8 ? tex : tex.replace(slotRe, (m, i) => {
+        const inner = slots[Number(i)];
+        return inner ? restore(inner.tex, depth + 1) : '';
+      });
+      slots.forEach(slot => { if (slot.tex.indexOf(MATH_OPEN) >= 0) slot.tex = restore(slot.tex, 0); });
+      s = s.replace(new RegExp(CODE_OPEN + '(\\d+)' + CODE_CLOSE, 'g'), (_, i) => code[Number(i)] || '');
+      return { text: s, slots };
+    }
+
+    function renderMath(slot) {
+      let html;
+      try {
+        html = katex.renderToString(slot.tex, {
+          displayMode: slot.display, throwOnError: false, strict: 'ignore',
+          trust: false, output: 'html',
+          macros: { '\\RR': '\\mathbb{R}', '\\NN': '\\mathbb{N}', '\\ZZ': '\\mathbb{Z}',
+                    '\\QQ': '\\mathbb{Q}', '\\CC': '\\mathbb{C}' }
+        });
+      } catch (e) {
+        html = '<span class="math-error">' + esc(slot.tex) + '</span>';
+      }
+      return '<span class="math-src' + (slot.display ? ' display' : '') + '">' + html + '</span>';
+    }
+
+    /** YAML front matter is shown as it is, quietly, instead of as a stray rule and paragraph. */
+    function splitFrontMatter(src) {
+      const m = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(src);
+      if (!m) return { front: null, body: src };
+      return { front: m[1], body: src.slice(m[0].length) };
+    }
+
+    /** A link or image that points into the workspace (not a URL, not an anchor). */
+    function isRelative(url) {
+      const u = String(url || '').trim();
+      return u !== '' && u.charAt(0) !== '#' && !/^[a-z][a-z0-9+.-]*:/i.test(u) && u.indexOf('//') !== 0;
+    }
+
+    let links = [];
+    let images = [];
+
+    function toHtml(src) {
+      const fm = splitFrontMatter(String(src || '').replace(/\r\n?/g, '\n'));
+      const { text, slots } = extractMath(fm.body);
+      let html = window.marked && marked.parse ? marked.parse(text) : esc(text).replace(/\n/g, '<br/>');
+      html = html.replace(new RegExp(MATH_OPEN + '(\\d+)' + MATH_CLOSE, 'g'),
+        (_, i) => slots[Number(i)] ? renderMath(slots[Number(i)]) : '');
+      if (fm.front !== null) html = '<pre class="front-matter"><code>' + esc(fm.front) + '</code></pre>' + html;
+      // Workspace links and images are marked by class (sanitize.js keeps only URLs for
+      // href/src); the app opens and loads them by path.
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html;
+      links = []; images = [];
+      tpl.content.querySelectorAll('a[href]').forEach(a => {
+        const href = a.getAttribute('href');
+        if (!isRelative(href)) return;
+        a.classList.add('md-link-' + links.length);
+        links.push(href);
+      });
+      tpl.content.querySelectorAll('img[src]').forEach(img => {
+        const src = img.getAttribute('src');
+        if (!isRelative(src)) return;
+        img.classList.add('md-img-' + images.length, 'pending');
+        images.push(src);
+      });
+      // Serialised straight from the inert template: in an ordinary element, an <img> would
+      // start loading (and its onerror run) before sanitizeHtml had removed the handler.
+      return sanitizeHtml(tpl.innerHTML);
+    }
+
+    function indexOf(el, prefix) {
+      for (const c of el.classList) if (c.indexOf(prefix) === 0) return Number(c.slice(prefix.length));
+      return -1;
+    }
+
+    /** Called by the app with the file's text; keeps the reading position on a re-render. */
+    function render(src, emptyText) {
+      const y = window.scrollY;
+      const empty = !String(src || '').trim();
+      doc.classList.toggle('empty', empty);
+      if (empty) doc.textContent = emptyText || 'Empty file';
+      else doc.innerHTML = toHtml(src);
+      doc.querySelectorAll('img[class*="md-img-"]').forEach(img => {
+        const i = indexOf(img, 'md-img-');
+        img.removeAttribute('src');
+        if (i >= 0 && window.MdBridge) MdBridge.loadImage(i, images[i]);
+      });
+      doc.querySelectorAll('a[class*="md-link-"]').forEach(a => a.setAttribute('href', '#'));
+      window.scrollTo(0, y);
+    }
+
+    /** The app's answer to MdBridge.loadImage: a data: URL, or '' if the file can't be read. */
+    function setImage(i, dataUrl) {
+      const img = doc.querySelector('img.md-img-' + i);
+      if (!img) return;
+      img.classList.remove('pending');
+      if (dataUrl && /^data:image\//.test(dataUrl)) img.src = dataUrl;
+    }
+
+    document.addEventListener('click', function (e) {
+      const a = e.target && e.target.closest ? e.target.closest('a') : null;
+      if (!a) return;
+      const i = indexOf(a, 'md-link-');
+      if (i >= 0) {
+        e.preventDefault();
+        if (window.MdBridge) MdBridge.openLink(links[i]);
+        return;
+      }
+      const href = a.getAttribute('href') || '';
+      if (href.charAt(0) === '#') {
+        e.preventDefault();
+        // Heading anchors: GitHub-style slugs of the heading text.
+        const want = decodeURIComponent(href.slice(1)).toLowerCase();
+        for (const h of doc.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+          const slug = h.textContent.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s/g, '-');
+          if (slug === want) { h.scrollIntoView({ behavior: 'smooth', block: 'start' }); break; }
+        }
+      }
+      // http(s) and mailto links: the app sends them to the browser (shouldOverrideUrlLoading).
+    });
+  </script>
+</body>
+</html>

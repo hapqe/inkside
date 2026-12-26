@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="me.hapke.inkside"
-    android:versionCode="7"
-    android:versionName="0.4.0">
+    android:versionCode="8"
+    android:versionName="0.5.0">
 
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
 
@@ -20,8 +20,28 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- ML Kit handwriting recognition downloads its model with WorkManager. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- A double tap with the Neo smartpen on paper is answered by a buzz (NeoPenMagic). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- A login saved for an extension's sign-in page is unlocked by the fingerprint (SecureLogin). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Lending this microphone to the owner's other devices (LentMicService). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Extensions' sounds (white noise, say) play on with the app closed: ExtensionSound. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Extensions' full-screen prompts (Takeover): a window over other apps, kept by a service. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Extensions work with the screen off and Inkside closed: network in Doze, services at any time (KeepRunning). -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Extensions that ask for it (docs/extensions.md): events in the calendar, reminders. -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Extensions' alarms (inkside.alarms): exact, like an alarm clock. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
     <permission
         android:name="me.hapke.inkside.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
         android:protectionLevel="signature" />
@@ -29,6 +49,24 @@
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="false" />
+
+    <!--
+        Companion apps an extension may call (docs/extensions.md, "apps"): any app that declares a
+        receiver with this action becomes visible to Inkside, and with it its content providers.
+    -->
+    <queries>
+        <!-- The text-to-speech engine extensions speak with (inkside.speak). -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="me.hapke.inkside.action.EXTENSION_APP" />
+        </intent>
+        <!-- Music apps an extension may play ("players"). -->
+        <intent>
+            <action android:name="android.media.browse.MediaBrowserService" />
+        </intent>
+    </queries>
 
     <application
         android:label="@string/app_name"
@@ -46,7 +84,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
             android:windowSoftInputMode="stateHidden|adjustResize"
             android:label="@string/app_name">
             <intent-filter>
@@ -58,6 +96,212 @@
                 android:name="android.stylus.writable"
                 android:value="true" />
         </activity>
+
+        <!--
+            Hands shares and launcher shortcuts to MainActivity (IntentInbox): copies what was
+            shared while it may still read it, then opens the app, which takes it in onResume.
+        -->
+        <activity
+            android:name=".IntentInbox"
+            android:exported="true"
+            android:label="Import to Inkside"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="me.hapke.inkside.inbox">
+            <!--
+                Share menu: PDFs and other documents go into the open project (ShareImport),
+                converted to PDF on the device where needed. octet-stream: file managers often
+                send Office files as that; the name decides.
+            -->
+            <intent-filter android:label="Import to Inkside">
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="application/msword" />
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.template" />
+                <data android:mimeType="application/vnd.ms-word.document.macroEnabled.12" />
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" />
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.slideshow" />
+                <data android:mimeType="application/vnd.ms-powerpoint" />
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
+                <data android:mimeType="application/vnd.ms-excel" />
+                <data android:mimeType="application/vnd.ms-excel.sheet.macroEnabled.12" />
+                <data android:mimeType="application/vnd.oasis.opendocument.text" />
+                <data android:mimeType="application/vnd.oasis.opendocument.spreadsheet" />
+                <data android:mimeType="application/vnd.oasis.opendocument.presentation" />
+                <data android:mimeType="application/rtf" />
+                <data android:mimeType="application/epub+zip" />
+                <data android:mimeType="application/xhtml+xml" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="application/xml" />
+                <data android:mimeType="application/x-tex" />
+                <data android:mimeType="application/vnd.apple.pages" />
+                <data android:mimeType="application/vnd.apple.keynote" />
+                <data android:mimeType="application/vnd.apple.numbers" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            The device's assistant (Default apps → Digital assistant app): an ACTION_ASSIST
+            activity is enough for Android to offer Inkside there. A small chat over the app
+            on screen, one global chat across all projects (AssistActivity, AssistChat).
+        -->
+        <activity
+            android:name=".AssistActivity"
+            android:exported="true"
+            android:label="Inkside assistant"
+            android:theme="@style/AssistTheme"
+            android:taskAffinity="me.hapke.inkside.assist"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
+            android:windowSoftInputMode="adjustNothing|stateHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            A quick note from the Quick Settings tile: a box over the app on screen, saved to
+            Shared/Quick notes.md. Its own task, so MainActivity never starts. Not an app of its
+            own: no launcher shortcut, no share target (the notes show in the explorer).
+        -->
+        <activity
+            android:name=".QuickNoteActivity"
+            android:exported="true"
+            android:label="Quick note"
+            android:theme="@style/QuickNoteTheme"
+            android:taskAffinity="me.hapke.inkside.quicknote"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
+            android:windowSoftInputMode="stateAlwaysVisible|adjustResize">
+            <intent-filter>
+                <action android:name="me.hapke.inkside.QUICK_NOTE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Quick Settings tile "Quick note" (QuickNoteTile): opens QuickNoteActivity. -->
+        <service
+            android:name=".QuickNoteTile"
+            android:exported="true"
+            android:label="Quick note"
+            android:icon="@drawable/ic_quick_note"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- This device lends its microphone: the other devices dictate with it (LentMic). -->
+        <service
+            android:name=".LentMicService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <!-- Extensions' reminders: their Done button, their alarm, and setting alarms again. -->
+        <!-- The NeoPen app's nudge that the pen wrote: the open app takes the strokes (NeoPen). -->
+        <receiver
+            android:name=".NeoPen$Receiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="me.hapke.inkside.action.NEOPEN_INK" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".Reminders$RemindersReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Extensions' alarms: run an action of the extension at a time, setting alarms again. -->
+        <receiver
+            android:name=".ExtensionAlarms$AlarmReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name=".ExtensionAlarms$AlarmService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+
+        <!-- Extensions' full-screen prompts (Takeover): the window's service, Copy, back after a restart. -->
+        <service
+            android:name=".Takeover$TakeoverService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="A full-screen prompt the user set up, open until they answer it" />
+        </service>
+        <!-- Extensions' sounds (inkside.sound): played with a notification and Stop. -->
+        <service
+            android:name=".ExtensionSound$Player"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+        <!-- A request still being answered on the computer: followed with the app closed (BackgroundWork). -->
+        <service
+            android:name=".BackgroundWork"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Finishes a request the user sent to their own computer, after they closed the app" />
+        </service>
+        <!-- Work the user asked for with no window in front (the pen's double tap, an extension): KeepRunning. -->
+        <service
+            android:name=".KeepRunning"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Finishes something the user just asked for (with a smartpen on paper, or the magic button) while the screen is off" />
+        </service>
+        <!-- A double tap that could not reach the computer is tried again (NeoPenMagic). -->
+        <receiver
+            android:name=".NeoPenMagic$Wake"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".Takeover$Receiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <provider
+            android:name="me.hapke.inkside.ScreenshotProvider"
+            android:authorities="me.hapke.inkside.screenshots"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- Where a camera app writes a photo taken for Inkside (PhotoPicker). -->
+        <provider
+            android:name="me.hapke.inkside.PhotoProvider"
+            android:authorities="me.hapke.inkside.photos"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!--
             Library components, merged by hand: build.sh has no manifest merger.

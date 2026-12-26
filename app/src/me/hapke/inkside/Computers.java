@@ -42,12 +42,18 @@ final class Computers {
         return "This tablet";
     }
 
+    /** A pass is running right now. */
+    boolean syncing() {
+        return hasHost() && syncBusy;
+    }
+
     /** Sync state, from {@link RemoteSync}; updates the Settings block if it is showing. */
     void onSyncStatus(String text, boolean busy, boolean error) {
         syncText = text;
         syncBusy = busy;
         syncError = error;
         styleSyncViews();
+        if (act.allProjectsView != null) act.allProjectsView.refreshEmpty();
     }
 
     /** How far the running pass is (done of total changes); drives the progress bar. */
@@ -57,14 +63,55 @@ final class Computers {
         styleSyncViews();
     }
 
+    /**
+     * Sync now, and say what came of it. A pass that finds nothing to do, or fails, used to look
+     * exactly like a button that does nothing.
+     */
+    void syncNowReporting() {
+        if (act.remoteSync == null) {
+            act.snackbar("Not connected to a computer", true);
+            return;
+        }
+        act.snackbar("Syncing\u2026", false);
+        act.remoteSync.syncNow(() -> {
+            if (act.isDead()) return;
+            String text = syncText == null || syncText.isEmpty() ? "Done" : syncText;
+            act.snackbar(text, syncError);
+        });
+    }
+
+    /**
+     * The explorer's list was pulled down: a pass, then the file lists read again. The spinning
+     * ring says it is running, so no "Syncing…" first; the result follows as a snackbar.
+     * {@code done} runs once, on the main thread.
+     */
+    void syncFromPull(Runnable done) {
+        if (act.remoteSync == null) {
+            act.refreshFileViews();
+            act.snackbar("Not connected to a computer", true);
+            done.run();
+            return;
+        }
+        act.remoteSync.syncNow(() -> {
+            if (!act.isDead()) {
+                act.refreshFileViews();
+                String text = syncText == null || syncText.isEmpty() ? "Done" : syncText;
+                act.snackbar(text, syncError);
+            }
+            done.run();
+        });
+    }
+
     private void styleSyncViews() {
         if (syncBar != null && syncBar.isAttachedToWindow()) {
             syncBar.setVisibility(syncBusy ? View.VISIBLE : View.INVISIBLE);
             syncBar.setProgress(Math.round(syncFraction * 1000f));
         }
         if (syncLabel != null && syncLabel.isAttachedToWindow()) {
-            // Only a problem is worth words; progress is the bar.
-            syncLabel.setVisibility(syncError ? View.VISIBLE : View.GONE);
+            // Problems in words, and what a running pass is busy with.
+            syncLabel.setVisibility(syncError || (syncBusy && syncText != null && !syncText.isEmpty())
+                    ? View.VISIBLE : View.GONE);
+            syncLabel.setTextColor(syncError ? M3Dialog.ERROR : act.M3_ON_SURFACE_VARIANT);
             syncLabel.setText(syncText);
         }
     }
@@ -95,7 +142,7 @@ final class Computers {
                 .setTitle(linked.name)
                 .setItems(new String[]{"Sync now", "Disconnect"}, (d, which) -> {
                     if (which == 0) {
-                        if (act.remoteSync != null) act.remoteSync.syncNow(null);
+                        syncNowReporting();
                     } else {
                         confirmDisconnect(linked);
                     }
@@ -115,22 +162,21 @@ final class Computers {
                 android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         body.addView(token, fieldLp());
         TextView status = line("", M3Dialog.onSurfaceVariant, 13);
-        LinearLayout row = new LinearLayout(act);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        status.setVisibility(View.GONE);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.topMargin = act.dp(MainActivity.SPACE_MD);
-        row.addView(status, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        body.addView(row, rlp);
+        slp.topMargin = act.dp(MainActivity.SPACE_MD);
+        body.addView(status, slp);
+        final boolean[] busy = new boolean[1];
         final M3Dialog[] dialog = new M3Dialog[1];
-        View.OnClickListener go = v -> {
+        Runnable go = () -> {
             String t = token.getText().toString().trim();
-            if (t.isEmpty()) {
-                status.setText("Paste your access token.");
-                return;
-            }
+            if (t.isEmpty() || busy[0]) return;
+            busy[0] = true;
+            status.setTextColor(M3Dialog.onSurfaceVariant);
             status.setText("Connecting\u2026");
+            status.setVisibility(View.VISIBLE);
             HostLink.connect(act, t, new HostLink.Result<PairedHosts.Host>() {
                 @Override
                 public void onSuccess(PairedHosts.Host host) {
@@ -140,21 +186,21 @@ final class Computers {
 
                 @Override
                 public void onError(String message) {
-                    status.setText(message);
+                    busy[0] = false;
+                    String m = message == null || message.isEmpty() ? "Could not connect" : message;
+                    status.setTextColor(M3Dialog.ERROR);
+                    status.setText(m.substring(0, 1).toUpperCase(java.util.Locale.ROOT) + m.substring(1));
                 }
             });
         };
-        row.addView(act.panelAction("Connect", true, () -> go.onClick(null)));
         dialog[0] = new M3Dialog.Builder(act)
                 .setTitle("Connect a computer")
                 .setView(body)
+                .setPositiveButton("Connect", (d, w) -> go.run())
                 .setNegativeButton("Cancel", null)
+                .requireText(token)
+                .keepOpen()
                 .show();
-        token.setOnEditorActionListener((v, actionId, e) -> {
-            go.onClick(v);
-            return true;
-        });
-        token.requestFocus();
     }
 
     private android.widget.EditText field(String hint, int inputType) {
@@ -181,16 +227,27 @@ final class Computers {
         }
         PairedHosts.setRemote(act, host.id);
         PairedHosts.setEnabled(act, true);
-        act.snackbar("Connected to " + host.name, false);
+        // Said after the restart: before it, the restart took the message away at once.
+        notice = "Connected to " + host.name;
         restart();
+    }
+
+    /** To be said once the activity is back from {@link #restart}. */
+    private static String notice;
+
+    void sayNotice() {
+        String text = notice;
+        notice = null;
+        if (text != null) act.rootLayout.postDelayed(() -> act.snackbar(text, true), 600L);
     }
 
     private void confirmDisconnect(PairedHosts.Host host) {
         new M3Dialog.Builder(act)
                 .setTitle("Disconnect " + host.name + "?")
-                .setMessage("Your documents stay on this tablet and on the computer.")
+                .setMessage("Your documents stay on this device and on the computer.")
                 .setPositiveButton("Disconnect", (d, w) -> {
                     PairedHosts.remove(act, host.id);
+                    notice = "Disconnected from " + host.name;
                     restart();
                 })
                 .setNegativeButton("Cancel", null)
@@ -212,12 +269,33 @@ final class Computers {
         if (host == null || reconnecting || host.urls.size() < 2) return;
         reconnecting = true;
         new Thread(() -> {
-            String url = HostLink.reachableUrl(host, 2000);
+            String url = HostLink.reachableUrl(host, 4000);
             act.runOnUiThread(() -> {
                 reconnecting = false;
                 if (url != null) useUrl(host, url);
             });
         }, "reconnect").start();
+    }
+
+    /**
+     * The addresses the computer says it answers at (its public one, its tailnet and LAN ones).
+     * New ones are kept after those already known, so {@link #reconnect} has somewhere to go when
+     * the one in use stops answering — a tablet connected over the tailnet works away from it.
+     */
+    void learnUrls(org.json.JSONArray urls) {
+        final PairedHosts.Host host = act.pairedHost;
+        if (host == null || urls == null) return;
+        boolean added = false;
+        for (int i = 0; i < urls.length(); i++) {
+            String u = urls.optString(i, "").trim();
+            while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+            if (!u.startsWith("http://") && !u.startsWith("https://")) continue;
+            if (!host.urls.contains(u)) {
+                host.urls.add(u);
+                added = true;
+            }
+        }
+        if (added) PairedHosts.save(act, host);
     }
 
     private void useUrl(PairedHosts.Host host, String url) {
@@ -266,9 +344,7 @@ final class Computers {
                     act.panelAction("Connect", true, this::showConnect)));
         } else {
             LinearLayout actions = new LinearLayout(act);
-            actions.addView(act.panelAction("Sync now", false, () -> {
-                if (act.remoteSync != null) act.remoteSync.syncNow(null);
-            }));
+            actions.addView(act.panelAction("Sync now", false, this::syncNowReporting));
             LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             dlp.leftMargin = act.dp(MainActivity.SPACE_SM);
@@ -283,9 +359,10 @@ final class Computers {
                     ViewGroup.LayoutParams.MATCH_PARENT, act.dp(4));
             blp.topMargin = act.dp(MainActivity.SPACE_XS);
             wrap.addView(syncBar, blp);
-            syncLabel = line("", 0xFFFF8A80, 12);
+            syncLabel = line("", M3Dialog.ERROR, 12);
             wrap.addView(syncLabel);
-            wrap.addView(act.settingsPanel.settingsSwitchItem(R.drawable.ic_sync, "Live sync", null,
+            wrap.addView(act.settingsPanel.settingsSwitchItem(R.drawable.ic_sync, "Live sync",
+                    "Changes reach the other side within seconds. Off: only with Sync now",
                     PairedHosts.liveSync(act), liveOn -> {
                         PairedHosts.setLiveSync(act, liveOn);
                         if (act.remoteSync != null) act.remoteSync.setLive(liveOn);
@@ -304,6 +381,7 @@ final class Computers {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         glp.topMargin = act.dp(MainActivity.SPACE_SM);
         wrap.addView(guide, glp);
-        return act.settingsPanel.settingsBlock(R.drawable.ic_link, "Remote", null, wrap);
+        return act.settingsPanel.settingsBlock(R.drawable.ic_link, "Your computer",
+                "Keeps a copy of your documents, and runs the AI assistant, scripts and voice", wrap);
     }
 }

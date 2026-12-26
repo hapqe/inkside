@@ -288,7 +288,7 @@ final class StudyNext {
         body.addView(caption, MainActivity.matchWrap());
 
         DurationDialView dial = new DurationDialView(act);
-        dial.setColors(act.M3_SURFACE_CONTAINER_HIGHEST, act.M3_PRIMARY, act.M3_ON_PRIMARY_CONTAINER,
+        dial.setColors(act.M3_SURFACE_CONTAINER_HIGHEST, act.M3_PRIMARY, act.M3_SURFACE,
                 act.M3_ON_SURFACE, act.M3_ON_SURFACE_VARIANT);
         dial.setHours(Math.max(1, Math.min(24, minutes[0] / 60)));
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
